@@ -12,3 +12,16 @@ Cargo.lock
 # OS
 .DS_Store
 Thumbs.db
+
+# Local tooling artifacts
+.github/*instructions*.md
+*.instructions.md
+*.prompt.md
+*.agent.md
+AGENTS.md
+SKILL.md
+.copilot/
+.cursor/
+.claude/
+.windsurf/
+.aider*
