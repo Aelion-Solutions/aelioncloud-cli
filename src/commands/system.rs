@@ -25,11 +25,13 @@ pub async fn status() -> Result<()> {
 
     print_section("System Status");
     println!();
-    println!("  {:<12} {}", "Status:".bright_black(), format!("{} HEALTHY", "●".green()));
+    println!("  {:<12} {} HEALTHY", "Status:".bright_black(), "●".green());
     println!(
         "  {:<12} {}",
         "Version:".bright_black(),
-        health.version.unwrap_or_else(|| "N/A".bright_black().to_string())
+        health
+            .version
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<12} {}",
@@ -51,9 +53,21 @@ pub async fn status() -> Result<()> {
     println!();
 
     if let Some(stats) = health.stats {
-        println!("  {:<12} {}", "Servers:".bright_black(), stats.servers.unwrap_or(0));
-        println!("  {:<12} {}", "Nodes:".bright_black(), stats.nodes.unwrap_or(0));
-        println!("  {:<12} {}", "Users:".bright_black(), stats.users.unwrap_or(0));
+        println!(
+            "  {:<12} {}",
+            "Servers:".bright_black(),
+            stats.servers.unwrap_or(0)
+        );
+        println!(
+            "  {:<12} {}",
+            "Nodes:".bright_black(),
+            stats.nodes.unwrap_or(0)
+        );
+        println!(
+            "  {:<12} {}",
+            "Users:".bright_black(),
+            stats.users.unwrap_or(0)
+        );
         println!();
     }
 
@@ -78,7 +92,11 @@ pub async fn health() -> Result<()> {
     spinner.finish_with_message(format!("{} Health check passed", "✓".green()));
     println!();
     println!("  {:<14} {}", "Status:".bright_black(), "HEALTHY".green());
-    println!("  {:<14} {}", "Response Time:".bright_black(), "< 100ms".bright_black());
+    println!(
+        "  {:<14} {}",
+        "Response Time:".bright_black(),
+        "< 100ms".bright_black()
+    );
     println!();
     Ok(())
 }
@@ -86,8 +104,16 @@ pub async fn health() -> Result<()> {
 pub fn version() {
     print_section("Aelion CLI");
     println!();
-    println!("  {:<12} {}", "Version:".bright_black(), crate::VERSION.bold());
-    println!("  {:<12} {}", "Rust:".bright_black(), env!("CARGO_PKG_RUST_VERSION").bright_black());
+    println!(
+        "  {:<12} {}",
+        "Version:".bright_black(),
+        crate::VERSION.bold()
+    );
+    println!(
+        "  {:<12} {}",
+        "Rust:".bright_black(),
+        env!("CARGO_PKG_RUST_VERSION").bright_black()
+    );
     println!(
         "  {:<12} {}",
         "Platform:".bright_black(),

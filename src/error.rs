@@ -14,9 +14,6 @@ pub enum CliError {
 
     #[error("{} {}", "✗".red(), .0)]
     Network(String),
-
-    #[error("{} {}", "✗".red(), .0)]
-    General(String),
 }
 
 impl From<reqwest::Error> for CliError {
@@ -29,7 +26,8 @@ impl From<reqwest::Error> for CliError {
             if let Some(status) = err.status() {
                 if status == 401 {
                     CliError::Auth(
-                        "Authentication failed. Please run 'aelion login' to log in again.".to_string()
+                        "Authentication failed. Please run 'aelion login' to log in again."
+                            .to_string(),
                     )
                 } else {
                     CliError::Api(format!("API Error: {}", status))

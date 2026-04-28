@@ -32,10 +32,7 @@ pub async fn login(
 
     let password = match password {
         Some(p) => p,
-        None => Password::new()
-            .with_prompt("Password")
-            .interact()
-            .unwrap(),
+        None => Password::new().with_prompt("Password").interact().unwrap(),
     };
 
     // Show spinner
@@ -52,7 +49,10 @@ pub async fn login(
     let client = ApiClient::new(config.clone());
     let request = LoginRequest { username, password };
 
-    match client.post::<LoginResponse, _>("/api/auth/login", &request).await {
+    match client
+        .post::<LoginResponse, _>("/api/auth/login", &request)
+        .await
+    {
         Ok(response) => {
             config.token = Some(response.token);
             config.refresh_token = response.refresh_token;
@@ -98,7 +98,9 @@ pub async fn logout() -> Result<()> {
 
     // Try to call logout endpoint
     let client = ApiClient::new(config.clone());
-    let _ = client.post::<serde_json::Value, _>("/api/auth/logout", &()).await;
+    let _ = client
+        .post::<serde_json::Value, _>("/api/auth/logout", &())
+        .await;
 
     config.clear()?;
     spinner.finish_and_clear();
@@ -130,11 +132,16 @@ pub async fn whoami() -> Result<()> {
             spinner.finish_and_clear();
             print_success("Authenticated");
             println!();
-            println!("  {:<12} {}", "Username:".bright_black(), user.username.bold());
+            println!(
+                "  {:<12} {}",
+                "Username:".bright_black(),
+                user.username.bold()
+            );
             println!(
                 "  {:<12} {}",
                 "Email:".bright_black(),
-                user.email.unwrap_or_else(|| "N/A".bright_black().to_string())
+                user.email
+                    .unwrap_or_else(|| "N/A".bright_black().to_string())
             );
             println!(
                 "  {:<12} {}",

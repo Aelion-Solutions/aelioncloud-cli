@@ -54,7 +54,9 @@ pub async fn list() -> Result<()> {
                 .map(|n| n.name.as_str())
                 .unwrap_or("N/A")
                 .bright_black(),
-            server.server_type.unwrap_or_else(|| "N/A".bright_black().to_string()),
+            server
+                .server_type
+                .unwrap_or_else(|| "N/A".bright_black().to_string()),
             match (server.current_players, server.max_players) {
                 (Some(current), Some(max)) => format!("{}/{}", current, max),
                 _ => "N/A".bright_black().to_string(),
@@ -88,7 +90,11 @@ pub async fn get(id: &str) -> Result<()> {
     println!();
     println!("  {:<12} {}", "ID:".bright_black(), server.id);
     println!("  {:<12} {}", "Name:".bright_black(), server.name.bold());
-    println!("  {:<12} {}", "Status:".bright_black(), format_status(&server.status));
+    println!(
+        "  {:<12} {}",
+        "Status:".bright_black(),
+        format_status(&server.status)
+    );
     println!(
         "  {:<12} {}",
         "Node:".bright_black(),
@@ -102,12 +108,16 @@ pub async fn get(id: &str) -> Result<()> {
     println!(
         "  {:<12} {}",
         "Type:".bright_black(),
-        server.server_type.unwrap_or_else(|| "N/A".bright_black().to_string())
+        server
+            .server_type
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<12} {}",
         "Version:".bright_black(),
-        server.version.unwrap_or_else(|| "N/A".bright_black().to_string())
+        server
+            .version
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<12} {}",
@@ -133,7 +143,11 @@ pub async fn get(id: &str) -> Result<()> {
             .map(|p| p.to_string())
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
-    println!("  {:<12} {}", "Created:".bright_black(), format_date(&server.created_at));
+    println!(
+        "  {:<12} {}",
+        "Created:".bright_black(),
+        format_date(&server.created_at)
+    );
     println!();
     Ok(())
 }
@@ -151,9 +165,15 @@ pub async fn start(id: &str) -> Result<()> {
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let client = ApiClient::new(config);
-    client.post::<serde_json::Value, _>(&format!("/api/servers/{}/start", id), &()).await?;
+    client
+        .post::<serde_json::Value, _>(&format!("/api/servers/{}/start", id), &())
+        .await?;
 
-    spinner.finish_with_message(format!("{} Server {} started successfully", "✓".green(), id));
+    spinner.finish_with_message(format!(
+        "{} Server {} started successfully",
+        "✓".green(),
+        id
+    ));
     Ok(())
 }
 
@@ -170,9 +190,15 @@ pub async fn stop(id: &str) -> Result<()> {
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let client = ApiClient::new(config);
-    client.post::<serde_json::Value, _>(&format!("/api/servers/{}/stop", id), &()).await?;
+    client
+        .post::<serde_json::Value, _>(&format!("/api/servers/{}/stop", id), &())
+        .await?;
 
-    spinner.finish_with_message(format!("{} Server {} stopped successfully", "✓".green(), id));
+    spinner.finish_with_message(format!(
+        "{} Server {} stopped successfully",
+        "✓".green(),
+        id
+    ));
     Ok(())
 }
 
@@ -189,9 +215,15 @@ pub async fn restart(id: &str) -> Result<()> {
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let client = ApiClient::new(config);
-    client.post::<serde_json::Value, _>(&format!("/api/servers/{}/restart", id), &()).await?;
+    client
+        .post::<serde_json::Value, _>(&format!("/api/servers/{}/restart", id), &())
+        .await?;
 
-    spinner.finish_with_message(format!("{} Server {} restarted successfully", "✓".green(), id));
+    spinner.finish_with_message(format!(
+        "{} Server {} restarted successfully",
+        "✓".green(),
+        id
+    ));
     Ok(())
 }
 
@@ -223,6 +255,10 @@ pub async fn delete(id: &str, force: bool) -> Result<()> {
     let client = ApiClient::new(config);
     client.delete(&format!("/api/servers/{}", id)).await?;
 
-    spinner.finish_with_message(format!("{} Server {} deleted successfully", "✓".green(), id));
+    spinner.finish_with_message(format!(
+        "{} Server {} deleted successfully",
+        "✓".green(),
+        id
+    ));
     Ok(())
 }

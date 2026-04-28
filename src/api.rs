@@ -24,7 +24,7 @@ impl ApiClient {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let mut req = self.client.get(&self.url(path));
+        let mut req = self.client.get(self.url(path));
 
         if let Some(token) = &self.config.token {
             req = req.header("Authorization", format!("Bearer {}", token));
@@ -42,12 +42,8 @@ impl ApiClient {
         Ok(data)
     }
 
-    pub async fn post<T: DeserializeOwned, B: Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T> {
-        let mut req = self.client.post(&self.url(path)).json(body);
+    pub async fn post<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
+        let mut req = self.client.post(self.url(path)).json(body);
 
         if let Some(token) = &self.config.token {
             req = req.header("Authorization", format!("Bearer {}", token));
@@ -66,7 +62,7 @@ impl ApiClient {
     }
 
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let mut req = self.client.delete(&self.url(path));
+        let mut req = self.client.delete(self.url(path));
 
         if let Some(token) = &self.config.token {
             req = req.header("Authorization", format!("Bearer {}", token));

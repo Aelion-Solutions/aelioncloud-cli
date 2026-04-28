@@ -2,7 +2,9 @@ use crate::api::ApiClient;
 use crate::config::Config;
 use crate::error::Result;
 use crate::types::{Node, NodeHealth};
-use crate::utils::{format_bytes, format_date, format_status, print_error, print_section, truncate};
+use crate::utils::{
+    format_bytes, format_date, format_status, print_error, print_section, truncate,
+};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use prettytable::{row, Table};
@@ -47,7 +49,8 @@ pub async fn list() -> Result<()> {
             truncate(&node.id, 8).bright_black(),
             node.name,
             format_status(&node.status),
-            node.location.unwrap_or_else(|| "N/A".bright_black().to_string()),
+            node.location
+                .unwrap_or_else(|| "N/A".bright_black().to_string()),
             node.server_count
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
@@ -86,16 +89,22 @@ pub async fn get(id: &str) -> Result<()> {
     println!();
     println!("  {:<14} {}", "ID:".bright_black(), node.id);
     println!("  {:<14} {}", "Name:".bright_black(), node.name.bold());
-    println!("  {:<14} {}", "Status:".bright_black(), format_status(&node.status));
+    println!(
+        "  {:<14} {}",
+        "Status:".bright_black(),
+        format_status(&node.status)
+    );
     println!(
         "  {:<14} {}",
         "Location:".bright_black(),
-        node.location.unwrap_or_else(|| "N/A".bright_black().to_string())
+        node.location
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
         "Host:".bright_black(),
-        node.host.unwrap_or_else(|| "N/A".bright_black().to_string())
+        node.host
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
@@ -131,7 +140,11 @@ pub async fn get(id: &str) -> Result<()> {
             .map(|d| format_date(d))
             .unwrap_or_else(|| "Never".bright_black().to_string())
     );
-    println!("  {:<14} {}", "Created:".bright_black(), format_date(&node.created_at));
+    println!(
+        "  {:<14} {}",
+        "Created:".bright_black(),
+        format_date(&node.created_at)
+    );
     println!();
     Ok(())
 }
@@ -155,7 +168,11 @@ pub async fn health(id: &str) -> Result<()> {
 
     print_section("Node Health");
     println!();
-    println!("  {:<14} {}", "Status:".bright_black(), format_status(&health.status));
+    println!(
+        "  {:<14} {}",
+        "Status:".bright_black(),
+        format_status(&health.status)
+    );
     println!(
         "  {:<14} {}",
         "CPU Usage:".bright_black(),
