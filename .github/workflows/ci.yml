@@ -29,6 +29,9 @@ jobs:
       - name: Cache Cargo registry and build outputs
         uses: Swatinem/rust-cache@v2
 
+      - name: Validate vendored CLI SDK schemas
+        run: bash ./scripts/validate-cli-sdk.sh
+
       - name: Cargo check
         run: cargo check --locked
 

@@ -3,17 +3,23 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum CliError {
-    #[error("{} {}", "✗".red(), .0)]
+    #[error("{} {}", "error".red().bold(), .0)]
     Api(String),
 
-    #[error("{} {}", "✗".red(), .0)]
+    #[error("{} {}", "error".red().bold(), .0)]
     Auth(String),
 
-    #[error("{} {}", "✗".red(), .0)]
+    #[error("{} {}", "error".red().bold(), .0)]
     Config(String),
 
-    #[error("{} {}", "✗".red(), .0)]
+    #[error("{} {}", "error".red().bold(), .0)]
     Network(String),
+
+    #[error("{} {}", "error".red().bold(), .0)]
+    Json(String),
+
+    #[error("{} {}", "warn".yellow().bold(), .0)]
+    NotImplemented(String),
 }
 
 impl From<reqwest::Error> for CliError {
@@ -43,7 +49,7 @@ impl From<reqwest::Error> for CliError {
 
 impl From<serde_json::Error> for CliError {
     fn from(err: serde_json::Error) -> Self {
-        CliError::Config(format!("JSON Error: {}", err))
+        CliError::Json(format!("JSON Error: {}", err))
     }
 }
 

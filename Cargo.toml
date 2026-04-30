@@ -1,13 +1,14 @@
 [package]
 name = "aelion-cli"
-version = "1.0.0"
+version = "0.1.0"
 edition = "2021"
-authors = ["Aelion Cloud"]
+authors = ["Variiuz <variiuz@aelion.cloud>"]
 description = "Command-line interface for Aelion Cloud management"
 license = "MIT"
+build = "build.rs"
 
 [[bin]]
-name = "aelion"
+name = "aecli"
 path = "src/main.rs"
 
 [dependencies]
@@ -18,12 +19,17 @@ serde_json = "1.0"
 clap = { version = "4.5", features = ["derive", "cargo"] }
 colored = "3.0"
 anyhow = "1.0"
+typify = "0.6"
 thiserror = "2.0"
 prettytable = "0.10"
 dirs = "6.0"
 dialoguer = "0.12"
 indicatif = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
+keyring = "3.6"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [profile.release]
 opt-level = "z"

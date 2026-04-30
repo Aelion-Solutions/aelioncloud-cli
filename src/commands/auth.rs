@@ -1,24 +1,65 @@
 use crate::api::ApiClient;
-use crate::config::Config;
+use crate::cli::CommandContext;
+use crate::config::AuthKind;
 use crate::error::Result;
 use crate::types::{LoginRequest, LoginResponse, User};
-use crate::utils::{print_error, print_info, print_success};
+use crate::utils::{create_spinner, print_error, print_info, print_json, print_success};
 use colored::Colorize;
 use dialoguer::{Input, Password};
-use indicatif::{ProgressBar, ProgressStyle};
 
 pub async fn login(
-    host: Option<String>,
+    context: &CommandContext,
     username: Option<String>,
     password: Option<String>,
+    api_key: Option<String>,
 ) -> Result<()> {
-    let mut config = Config::load()?;
+    let mut config = context.load_config()?;
 
-    // Set host if provided
-    if let Some(h) = host {
-        config.host = h.clone();
-        config.save()?;
+    if let Some(h) = context.global().host.as_ref() {
+        config.set_host(h)?;
         print_info(&format!("Host set to: {}", h));
+    }
+
+    if let Some(api_key) = api_key {
+        let spinner = create_spinner(context.spinner_enabled(), "Authenticating with API key...");
+        config.set_auth_kind(AuthKind::ApiKey);
+        config.token = Some(api_key);
+        config.refresh_token = None;
+
+        let client = ApiClient::new(config.clone());
+        match client.get::<User>("/api/auth/me").await {
+            Ok(user) => {
+                config.user_id = Some(user.id);
+                config.username = Some(user.username.clone());
+                context.save_config(&config)?;
+
+                spinner.finish_and_clear();
+                if context.json_output() {
+                    print_json(&serde_json::json!({
+                        "status": "ok",
+                        "message": "API key login successful",
+                        "host": config.host,
+                        "username": config.username,
+                        "authMethod": "api_key",
+                    }));
+                    return Ok(());
+                }
+
+                print_success("API key login successful");
+                print_info(&format!(
+                    "Logged in as {}",
+                    config.username.as_deref().unwrap_or("unknown").bold()
+                ));
+                print_info(&format!("Host: {}", config.host.bright_black()));
+                print_info("Auth method: api_key");
+                return Ok(());
+            }
+            Err(error) => {
+                spinner.finish_and_clear();
+                print_error("API key login failed");
+                return Err(error);
+            }
+        }
     }
 
     // Get credentials
@@ -36,14 +77,7 @@ pub async fn login(
     };
 
     // Show spinner
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
-    );
-    spinner.set_message("Authenticating...");
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let spinner = create_spinner(context.spinner_enabled(), "Authenticating...");
 
     // Login
     let client = ApiClient::new(config.clone());
@@ -54,21 +88,33 @@ pub async fn login(
         .await
     {
         Ok(response) => {
-            config.token = Some(response.token);
+            config.set_auth_kind(AuthKind::Jwt);
+            config.token = Some(response.access_token);
             config.refresh_token = response.refresh_token;
             if let Some(user) = response.user {
                 config.user_id = Some(user.id);
                 config.username = Some(user.username.clone());
             }
-            config.save()?;
+            context.save_config(&config)?;
 
             spinner.finish_and_clear();
+            if context.json_output() {
+                print_json(&serde_json::json!({
+                    "status": "ok",
+                    "message": "Login successful",
+                    "host": config.host,
+                    "username": config.username,
+                }));
+                return Ok(());
+            }
+
             print_success("Login successful!");
             print_info(&format!(
                 "Logged in as {}",
                 config.username.as_deref().unwrap_or("unknown").bold()
             ));
             print_info(&format!("Host: {}", config.host.bright_black()));
+            print_info("Auth method: jwt");
             Ok(())
         }
         Err(e) => {
@@ -79,57 +125,52 @@ pub async fn login(
     }
 }
 
-pub async fn logout() -> Result<()> {
-    let mut config = Config::load()?;
+pub async fn logout(context: &CommandContext) -> Result<()> {
+    let mut config = context.load_config()?;
 
     if !config.is_authenticated() {
-        print_info("You are not logged in");
+        if context.json_output() {
+            print_json(&serde_json::json!({ "authenticated": false }));
+        } else {
+            print_info("You are not logged in");
+        }
         return Ok(());
     }
 
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
-    );
-    spinner.set_message("Logging out...");
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let spinner = create_spinner(context.spinner_enabled(), "Logging out...");
 
-    // Try to call logout endpoint
-    let client = ApiClient::new(config.clone());
-    let _ = client
-        .post::<serde_json::Value, _>("/api/auth/logout", &())
-        .await;
+    if !config.is_api_key_auth() {
+        let client = ApiClient::new(config.clone());
+        let _ = client
+            .post::<serde_json::Value, _>("/api/auth/logout", &())
+            .await;
+    }
 
-    config.clear()?;
+    config.clear_with_path(context.config_path())?;
     spinner.finish_and_clear();
+    if context.json_output() {
+        print_json(&serde_json::json!({ "status": "ok", "message": "Logged out" }));
+        return Ok(());
+    }
+
     print_success("Logged out successfully");
     Ok(())
 }
 
-pub async fn whoami() -> Result<()> {
-    let config = Config::load()?;
+pub async fn whoami(context: &CommandContext) -> Result<()> {
+    let config = context.require_auth()?;
 
-    if !config.is_authenticated() {
-        print_info("You are not logged in");
-        print_info("Run 'aelion login' to authenticate");
-        return Ok(());
-    }
-
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
-    );
-    spinner.set_message("Fetching user info...");
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let spinner = create_spinner(context.spinner_enabled(), "Fetching user info...");
 
     let client = ApiClient::new(config.clone());
     match client.get::<User>("/api/auth/me").await {
         Ok(user) => {
             spinner.finish_and_clear();
+            if context.json_output() {
+                print_json(&user);
+                return Ok(());
+            }
+
             print_success("Authenticated");
             println!();
             println!(
@@ -147,7 +188,7 @@ pub async fn whoami() -> Result<()> {
                 "  {:<12} {}",
                 "Role:".bright_black(),
                 user.role
-                    .map(|r| r.name)
+                    .or(user.role_name)
                     .unwrap_or_else(|| "N/A".bright_black().to_string())
             );
             println!(
@@ -161,6 +202,14 @@ pub async fn whoami() -> Result<()> {
                 "Host:".bright_black(),
                 config.host.bright_black()
             );
+            println!(
+                "  {:<12} {}",
+                "Auth:".bright_black(),
+                match config.auth_kind() {
+                    AuthKind::Jwt => "jwt".bright_black(),
+                    AuthKind::ApiKey => "api_key".bright_black(),
+                }
+            );
             Ok(())
         }
         Err(e) => {
@@ -169,4 +218,16 @@ pub async fn whoami() -> Result<()> {
             Err(e)
         }
     }
+}
+
+pub async fn list_sessions(context: &CommandContext) -> Result<()> {
+    crate::commands::sessions::list(context).await
+}
+
+pub async fn revoke_session(context: &CommandContext, id: &str) -> Result<()> {
+    crate::commands::sessions::revoke(context, id).await
+}
+
+pub async fn revoke_all_sessions(context: &CommandContext) -> Result<()> {
+    crate::commands::sessions::revoke_all(context).await
 }

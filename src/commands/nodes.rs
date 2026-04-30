@@ -1,30 +1,28 @@
 use crate::api::ApiClient;
-use crate::config::Config;
+use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::{Node, NodeHealth};
 use crate::utils::{
-    format_bytes, format_date, format_status, print_error, print_section, truncate,
+    create_spinner, format_bytes, format_date, format_status, print_error, print_json,
+    print_section, truncate,
 };
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
 use prettytable::{row, Table};
 
-pub async fn list() -> Result<()> {
-    let config = Config::require_auth()?;
+pub async fn list(context: &CommandContext) -> Result<()> {
+    let config = context.require_auth()?;
 
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
-    );
-    spinner.set_message("Fetching nodes...");
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let spinner = create_spinner(context.spinner_enabled(), "Fetching nodes...");
 
     let client = ApiClient::new(config);
     let nodes: Vec<Node> = client.get("/api/nodes").await?;
 
     spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&nodes);
+        return Ok(());
+    }
 
     if nodes.is_empty() {
         print_error("No nodes found");
@@ -38,8 +36,7 @@ pub async fn list() -> Result<()> {
         "ID".cyan(),
         "Name".cyan(),
         "Status".cyan(),
-        "Location".cyan(),
-        "Servers".cyan(),
+        "Host".cyan(),
         "Memory".cyan(),
         "Last Seen".cyan()
     ]);
@@ -49,13 +46,12 @@ pub async fn list() -> Result<()> {
             truncate(&node.id, 8).bright_black(),
             node.name,
             format_status(&node.status),
-            node.location
+            node.hostname
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
-            node.server_count
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "N/A".bright_black().to_string()),
-            node.total_memory
-                .map(|m| format_bytes(m * 1024 * 1024))
+            node.resources
+                .as_ref()
+                .and_then(|resources| resources.memory)
+                .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
             node.last_heartbeat
                 .as_ref()
@@ -68,22 +64,23 @@ pub async fn list() -> Result<()> {
     Ok(())
 }
 
-pub async fn get(id: &str) -> Result<()> {
-    let config = Config::require_auth()?;
+pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let config = context.require_auth()?;
 
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Fetching node {}...", id),
     );
-    spinner.set_message(format!("Fetching node {}...", id));
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let client = ApiClient::new(config);
     let node: Node = client.get(&format!("/api/nodes/{}", id)).await?;
 
     spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&node);
+        return Ok(());
+    }
 
     print_section("Node Details");
     println!();
@@ -103,33 +100,39 @@ pub async fn get(id: &str) -> Result<()> {
     println!(
         "  {:<14} {}",
         "Host:".bright_black(),
-        node.host
+        node.hostname
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
         "Port:".bright_black(),
         node.port
-            .map(|p| p.to_string())
+            .map(|p: f64| (p as i64).to_string())
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
-        "Servers:".bright_black(),
-        node.server_count.unwrap_or(0)
+        "Connected:".bright_black(),
+        node.is_connected
+            .map(|connected| if connected { "Yes" } else { "No" }.to_string())
+            .unwrap_or_else(|| "Unknown".to_string())
     );
     println!(
         "  {:<14} {}",
         "Memory:".bright_black(),
-        node.total_memory
-            .map(|m| format_bytes(m * 1024 * 1024))
+        node.resources
+            .as_ref()
+            .and_then(|resources| resources.memory)
+            .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
         "CPU Cores:".bright_black(),
-        node.cpu_cores
-            .map(|c| c.to_string())
+        node.resources
+            .as_ref()
+            .and_then(|resources| resources.cpu_cores)
+            .map(|cores: f64| (cores as i64).to_string())
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
@@ -149,22 +152,23 @@ pub async fn get(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn health(id: &str) -> Result<()> {
-    let config = Config::require_auth()?;
+pub async fn health(context: &CommandContext, id: &str) -> Result<()> {
+    let config = context.require_auth()?;
 
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Fetching health for node {}...", id),
     );
-    spinner.set_message(format!("Fetching health for node {}...", id));
-    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let client = ApiClient::new(config);
     let health: NodeHealth = client.get(&format!("/api/nodes/{}/health", id)).await?;
 
     spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&health);
+        return Ok(());
+    }
 
     print_section("Node Health");
     println!();
@@ -202,7 +206,7 @@ pub async fn health(id: &str) -> Result<()> {
         "Uptime:".bright_black(),
         health
             .uptime
-            .map(|u| format!("{}h", u / 3600))
+            .map(|u: f64| format!("{}h", (u / 3600.0).floor() as i64))
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!();

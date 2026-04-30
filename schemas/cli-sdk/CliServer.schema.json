@@ -1,0 +1,177 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "groupId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "group": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CliServerGroup"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nodeId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "type": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "managementType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "currentPlayers": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "maxPlayers": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "memory": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "disk": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "cores": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "port": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "templateId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "javaPath": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "jvmArgs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "serverArgs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "environment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "autoStart": {
+      "type": "boolean"
+    },
+    "restartOnCrash": {
+      "type": "boolean"
+    },
+    "maxRestarts": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "startedAt": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "stoppedAt": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "createdAt": {
+      "type": "string"
+    },
+    "updatedAt": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "type",
+    "status",
+    "createdAt"
+  ],
+  "additionalProperties": false,
+  "definitions": {
+    "CliServerGroup": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "title": "Root"
+}

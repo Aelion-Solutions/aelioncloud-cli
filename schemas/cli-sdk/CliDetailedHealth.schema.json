@@ -1,0 +1,120 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string"
+    },
+    "uptime": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nodeVersion": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "database": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CliDetailedHealthDatabase"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "connectedNodes": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "totalNodes": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "activeServers": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "totalServers": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "statusIssues": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CliDetailedHealthIssue"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "additionalProperties": false,
+  "definitions": {
+    "CliDetailedHealthDatabase": {
+      "type": "object",
+      "properties": {
+        "connected": {
+          "type": "boolean"
+        },
+        "responseTime": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CliDetailedHealthIssue": {
+      "type": "object",
+      "properties": {
+        "severity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "title": "Root"
+}

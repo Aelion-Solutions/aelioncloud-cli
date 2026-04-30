@@ -1,94 +1,101 @@
+mod api_error_envelope {
+    typify::import_types!(schema = "schemas/cli-sdk/CliApiErrorEnvelope.schema.json");
+}
+
+mod login_request {
+    typify::import_types!(schema = "schemas/cli-sdk/CliLoginRequest.schema.json");
+}
+
+mod login_response {
+    typify::import_types!(schema = "schemas/cli-sdk/CliLoginResponse.schema.json");
+}
+
+mod user {
+    typify::import_types!(schema = "schemas/cli-sdk/CliUser.schema.json");
+}
+
+mod server {
+    typify::import_types!(schema = "schemas/cli-sdk/CliServer.schema.json");
+}
+
+mod node {
+    typify::import_types!(schema = "schemas/cli-sdk/CliNode.schema.json");
+}
+
+mod node_health {
+    typify::import_types!(schema = "schemas/cli-sdk/CliNodeHealth.schema.json");
+}
+
+mod public_health {
+    typify::import_types!(schema = "schemas/cli-sdk/CliPublicHealth.schema.json");
+}
+
+mod detailed_health {
+    typify::import_types!(schema = "schemas/cli-sdk/CliDetailedHealth.schema.json");
+}
+
+pub use api_error_envelope::Root as ApiErrorEnvelope;
+pub use detailed_health::Root as DetailedHealth;
+pub use login_request::Root as LoginRequest;
+pub use login_response::Root as LoginResponse;
+pub use node::Root as Node;
+pub use node_health::Root as NodeHealth;
+pub use public_health::Root as PublicHealth;
+pub use server::Root as Server;
+pub use user::Root as User;
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
-pub struct LoginResponse {
-    pub token: String,
-    #[serde(rename = "refreshToken")]
-    pub refresh_token: Option<String>,
-    pub user: Option<User>,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SessionInfo {
+    pub id: String,
+    #[serde(rename = "deviceName")]
+    pub device_name: Option<String>,
+    #[serde(rename = "ipAddress")]
+    pub ip_address: Option<String>,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct User {
-    pub id: String,
-    pub username: String,
-    pub email: Option<String>,
-    pub role: Option<Role>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Role {
-    pub name: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Server {
+pub struct ApiKeyInfo {
     pub id: String,
     pub name: String,
-    pub status: String,
-    pub node: Option<Node>,
-    #[serde(rename = "type")]
-    pub server_type: Option<String>,
-    pub version: Option<String>,
-    #[serde(rename = "currentPlayers")]
-    pub current_players: Option<i32>,
-    #[serde(rename = "maxPlayers")]
-    pub max_players: Option<i32>,
-    pub memory: Option<i32>,
-    pub port: Option<i32>,
+    #[serde(rename = "keyPrefix")]
+    pub key_prefix: String,
+    pub permissions: Vec<String>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Option<String>,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Node {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreatedApiKeyInfo {
     pub id: String,
     pub name: String,
-    pub status: String,
-    pub location: Option<String>,
-    pub host: Option<String>,
-    pub port: Option<i32>,
-    #[serde(rename = "serverCount")]
-    pub server_count: Option<i32>,
-    #[serde(rename = "totalMemory")]
-    pub total_memory: Option<i64>,
-    #[serde(rename = "cpuCores")]
-    pub cpu_cores: Option<i32>,
-    #[serde(rename = "lastHeartbeat")]
-    pub last_heartbeat: Option<String>,
+    pub key: String,
+    #[serde(rename = "keyPrefix")]
+    pub key_prefix: String,
+    pub permissions: Vec<String>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Option<String>,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NodeHealth {
-    pub status: String,
-    #[serde(rename = "cpuUsage")]
-    pub cpu_usage: Option<f64>,
-    #[serde(rename = "memoryUsage")]
-    pub memory_usage: Option<f64>,
-    #[serde(rename = "diskUsage")]
-    pub disk_usage: Option<f64>,
-    pub uptime: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Health {
-    pub version: Option<String>,
-    pub uptime: Option<i64>,
-    pub database: Option<bool>,
-    pub stats: Option<HealthStats>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HealthStats {
-    pub servers: Option<i32>,
-    pub nodes: Option<i32>,
-    pub users: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct LoginRequest {
-    pub username: String,
-    pub password: String,
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    pub permissions: Vec<String>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Option<String>,
 }
