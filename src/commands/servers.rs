@@ -289,7 +289,12 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    client.delete(&format!("/api/servers/{}", id)).await?;
+    let path = if force || context.skip_confirmations() {
+        format!("/api/servers/{}?force=true", id)
+    } else {
+        format!("/api/servers/{}", id)
+    };
+    client.delete(&path).await?;
 
     spinner.finish_and_clear();
     if context.json_output() {

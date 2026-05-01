@@ -58,8 +58,8 @@ ref = data.get("ref")
 if not ref:
     raise SystemExit("CLI SDK metadata is missing the ref field.")
 
-if ref == "HEAD":
-    raise SystemExit("CLI SDK metadata uses ref=HEAD. Re-sync with an explicit tag or commit SHA before committing.")
+if ref in {"HEAD", "WORKTREE"}:
+  raise SystemExit("CLI SDK metadata uses ref=HEAD or ref=WORKTREE. Re-sync with an explicit tag or commit SHA before committing.")
 PY
 
 echo "[validate-cli-sdk] Vendored CLI SDK schemas and metadata look valid."

@@ -39,7 +39,6 @@ pub use detailed_health::Root as DetailedHealth;
 pub use login_request::Root as LoginRequest;
 pub use login_response::Root as LoginResponse;
 pub use node::Root as Node;
-pub use node_health::Root as NodeHealth;
 pub use public_health::Root as PublicHealth;
 pub use server::Root as Server;
 pub use user::Root as User;
@@ -99,3 +98,34 @@ pub struct CreateApiKeyRequest {
     #[serde(rename = "expiresAt")]
     pub expires_at: Option<String>,
 }
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SystemLogList {
+    pub logs: Vec<SystemLogEntry>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SystemLogEntry {
+    pub id: String,
+    pub source: String,
+    pub level: String,
+    pub message: String,
+    pub context: Option<serde_json::Value>,
+    #[serde(rename = "stackTrace", alias = "stack")]
+    pub stack_trace: Option<String>,
+    #[serde(rename = "nodeId")]
+    pub node_id: Option<String>,
+    #[serde(rename = "serverId")]
+    pub server_id: Option<String>,
+    #[serde(rename = "userId")]
+    pub user_id: Option<String>,
+    #[serde(rename = "sessionId")]
+    pub session_id: Option<String>,
+    pub timestamp: String,
+}
+

@@ -89,6 +89,22 @@
             "null"
           ]
         },
+        "roleId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roleDetails": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CliRoleDetails"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "roleName": {
           "type": [
             "string",
@@ -135,6 +151,38 @@
       "required": [
         "id",
         "username"
+      ],
+      "additionalProperties": false
+    },
+    "CliRoleDetails": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hierarchy": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "slug",
+        "name"
       ],
       "additionalProperties": false
     }

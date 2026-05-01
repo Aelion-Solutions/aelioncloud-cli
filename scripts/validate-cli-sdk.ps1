@@ -50,8 +50,8 @@ if (-not $metadata.ref) {
     throw 'CLI SDK metadata is missing the ref field.'
 }
 
-if ($metadata.ref -eq 'HEAD') {
-    throw 'CLI SDK metadata uses ref=HEAD. Re-sync with an explicit tag or commit SHA before committing.'
+if ($metadata.ref -in @('HEAD', 'WORKTREE')) {
+    throw 'CLI SDK metadata uses ref=HEAD or ref=WORKTREE. Re-sync with an explicit tag or commit SHA before committing.'
 }
 
 Write-Host '[validate-cli-sdk] Vendored CLI SDK schemas and metadata look valid.'

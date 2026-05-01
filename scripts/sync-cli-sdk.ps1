@@ -2,6 +2,7 @@ param(
     [string]$Repo,
     [string]$Ref,
     [string]$SourcePath = "shared/sdk/cli",
+    [switch]$Worktree,
     [switch]$Build,
     [switch]$KeepTemp,
     [string]$MetadataFile = "schemas/cli-sdk/source.json",
@@ -89,7 +90,11 @@ if (-not $Repo) {
     }
 }
 
-if (-not $Ref) {
+if ($Worktree -and $Ref) {
+    throw 'Do not combine -Worktree with -Ref. Worktree mode always uses the current local working tree.'
+}
+
+if (-not $Worktree -and -not $Ref) {
     Write-Warning 'No -Ref was provided. The sync metadata will record HEAD. For committed schema updates, prefer a pinned tag or commit SHA.'
 }
 
@@ -97,24 +102,45 @@ New-Item -ItemType Directory -Force -Path $schemaDir | Out-Null
 $beforeSnapshot = Get-SchemaSnapshot -Directory $schemaDir
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aelion-cli-sdk-" + [System.Guid]::NewGuid().ToString('N'))
-Write-Step "Cloning $Repo"
+
+$sourceDir = $null
+$resolvedRef = $null
+$refValue = $null
+$repoMetadataValue = $Repo
 
 try {
-    git clone --quiet $Repo $tempDir | Out-Null
-
-    if ($Ref) {
-        Write-Step "Checking out ref $Ref"
-        Push-Location $tempDir
-        try {
-            git checkout --quiet $Ref
-        } finally {
-            Pop-Location
+    if ($Worktree) {
+        $sourceRepoRoot = (Resolve-Path $Repo).Path
+        $sourceDir = Join-Path $sourceRepoRoot $SourcePath
+        if (-not (Test-Path $sourceDir)) {
+            throw "Schema source path not found in worktree repo: $SourcePath"
         }
-    }
 
-    $sourceDir = Join-Path $tempDir $SourcePath
-    if (-not (Test-Path $sourceDir)) {
-        throw "Schema source path not found in cloned repo: $SourcePath"
+        Write-Step "Using worktree source from $sourceRepoRoot"
+        $resolvedRef = (git -C $sourceRepoRoot rev-parse HEAD).Trim()
+        $refValue = 'WORKTREE'
+        $repoMetadataValue = $sourceRepoRoot
+    } else {
+        Write-Step "Cloning $Repo"
+        git clone --quiet $Repo $tempDir | Out-Null
+
+        if ($Ref) {
+            Write-Step "Checking out ref $Ref"
+            Push-Location $tempDir
+            try {
+                git checkout --quiet $Ref
+            } finally {
+                Pop-Location
+            }
+        }
+
+        $sourceDir = Join-Path $tempDir $SourcePath
+        if (-not (Test-Path $sourceDir)) {
+            throw "Schema source path not found in cloned repo: $SourcePath"
+        }
+
+        $resolvedRef = (git -C $tempDir rev-parse HEAD).Trim()
+        $refValue = if ($Ref) { $Ref } else { 'HEAD' }
     }
 
     $schemaFiles = Get-ChildItem -Path $sourceDir -Filter '*.schema.json' -File
@@ -162,12 +188,10 @@ try {
         }
     }
 
-    $resolvedRef = git -C $tempDir rev-parse HEAD
-    $refValue = if ($Ref) { $Ref } else { 'HEAD' }
     $metadata = [ordered]@{
-        repo = $Repo
+        repo = $repoMetadataValue
         ref = $refValue
-        resolvedRef = $resolvedRef.Trim()
+        resolvedRef = $resolvedRef
         sourcePath = $SourcePath
         syncedAtUtc = [DateTime]::UtcNow.ToString('o')
     } | ConvertTo-Json
@@ -181,7 +205,7 @@ try {
             New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
         }
 
-        $reportText = New-ReportText -RepoValue $Repo -RefValue $refValue -ResolvedRefValue $resolvedRef.Trim() -SourcePathValue $SourcePath -Added $added.ToArray() -Changed $changed.ToArray() -Removed $removed.ToArray() -Unchanged $unchanged.ToArray()
+        $reportText = New-ReportText -RepoValue $repoMetadataValue -RefValue $refValue -ResolvedRefValue $resolvedRef -SourcePathValue $SourcePath -Added $added.ToArray() -Changed $changed.ToArray() -Removed $removed.ToArray() -Unchanged $unchanged.ToArray()
         Set-Content -Path $reportPath -Value $reportText
         Write-Step "Wrote sync report to $ReportFile"
     }

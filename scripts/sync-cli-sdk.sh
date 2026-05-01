@@ -4,6 +4,7 @@ set -euo pipefail
 REPO="${AELION_CLOUD_REPO:-}"
 REF=""
 SOURCE_PATH="shared/sdk/cli"
+WORKTREE=0
 BUILD=0
 KEEP_TEMP=0
 METADATA_FILE="schemas/cli-sdk/source.json"
@@ -22,6 +23,10 @@ while [[ $# -gt 0 ]]; do
     --source-path)
       SOURCE_PATH="$2"
       shift 2
+      ;;
+    --worktree)
+      WORKTREE=1
+      shift
       ;;
     --build)
       BUILD=1
@@ -51,7 +56,12 @@ if [[ -z "$REPO" ]]; then
   exit 1
 fi
 
-if [[ -z "$REF" ]]; then
+if [[ "$WORKTREE" -eq 1 && -n "$REF" ]]; then
+  echo "do not combine --worktree with --ref; worktree mode always uses the current local working tree" >&2
+  exit 1
+fi
+
+if [[ "$WORKTREE" -eq 0 && -z "$REF" ]]; then
   echo "[sync-cli-sdk] warning: no --ref was provided; metadata will record HEAD. For committed schema updates, prefer a pinned tag or commit SHA." >&2
 fi
 
@@ -64,26 +74,45 @@ if [[ -n "$REPORT_FILE" ]]; then
   REPORT_PATH="$REPO_ROOT/$REPORT_FILE"
 fi
 
-TEMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t aelion-cli-sdk)"
+TEMP_DIR=""
 cleanup() {
-  if [[ "$KEEP_TEMP" -eq 0 && -d "$TEMP_DIR" ]]; then
+  if [[ "$KEEP_TEMP" -eq 0 && -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
     rm -rf "$TEMP_DIR"
   fi
 }
 trap cleanup EXIT
 
-echo "[sync-cli-sdk] Cloning $REPO"
-git clone --quiet "$REPO" "$TEMP_DIR"
+if [[ "$WORKTREE" -eq 1 ]]; then
+  SOURCE_REPO_ROOT="$(cd "$REPO" && pwd)"
+  SOURCE_DIR="$SOURCE_REPO_ROOT/$SOURCE_PATH"
+  if [[ ! -d "$SOURCE_DIR" ]]; then
+    echo "schema source path not found in worktree repo: $SOURCE_PATH" >&2
+    exit 1
+  fi
 
-if [[ -n "$REF" ]]; then
-  echo "[sync-cli-sdk] Checking out ref $REF"
-  git -C "$TEMP_DIR" checkout --quiet "$REF"
-fi
+  echo "[sync-cli-sdk] Using worktree source from $SOURCE_REPO_ROOT"
+  RESOLVED_REF="$(git -C "$SOURCE_REPO_ROOT" rev-parse HEAD)"
+  REF_VALUE="WORKTREE"
+  REPO_VALUE="$SOURCE_REPO_ROOT"
+else
+  TEMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t aelion-cli-sdk)"
+  echo "[sync-cli-sdk] Cloning $REPO"
+  git clone --quiet "$REPO" "$TEMP_DIR"
 
-SOURCE_DIR="$TEMP_DIR/$SOURCE_PATH"
-if [[ ! -d "$SOURCE_DIR" ]]; then
-  echo "schema source path not found in cloned repo: $SOURCE_PATH" >&2
-  exit 1
+  if [[ -n "$REF" ]]; then
+    echo "[sync-cli-sdk] Checking out ref $REF"
+    git -C "$TEMP_DIR" checkout --quiet "$REF"
+  fi
+
+  SOURCE_DIR="$TEMP_DIR/$SOURCE_PATH"
+  if [[ ! -d "$SOURCE_DIR" ]]; then
+    echo "schema source path not found in cloned repo: $SOURCE_PATH" >&2
+    exit 1
+  fi
+
+  RESOLVED_REF="$(git -C "$TEMP_DIR" rev-parse HEAD)"
+  REF_VALUE="${REF:-HEAD}"
+  REPO_VALUE="$REPO"
 fi
 
 shopt -s nullglob
@@ -94,10 +123,7 @@ if [[ ${#SCHEMA_FILES[@]} -eq 0 ]]; then
   exit 1
 fi
 
-RESOLVED_REF="$(git -C "$TEMP_DIR" rev-parse HEAD)"
-REF_VALUE="${REF:-HEAD}"
-
-python3 - <<'PY' "$SCHEMA_DIR" "$SOURCE_DIR" "$REPO_ROOT/$METADATA_FILE" "$REPO" "$REF_VALUE" "$RESOLVED_REF" "$SOURCE_PATH" "$REPORT_PATH"
+python3 - <<'PY' "$SCHEMA_DIR" "$SOURCE_DIR" "$REPO_ROOT/$METADATA_FILE" "$REPO_VALUE" "$REF_VALUE" "$RESOLVED_REF" "$SOURCE_PATH" "$REPORT_PATH"
 import hashlib
 import json
 import shutil

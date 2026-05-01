@@ -84,7 +84,7 @@ pub async fn login(
     let request = LoginRequest { username, password };
 
     match client
-        .post::<LoginResponse, _>("/api/auth/login", &request)
+        .post::<LoginResponse, _>("/api/auth/cli/login", &request)
         .await
     {
         Ok(response) => {

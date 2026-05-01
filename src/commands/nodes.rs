@@ -1,7 +1,7 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::error::Result;
-use crate::types::{Node, NodeHealth};
+use crate::types::Node;
 use crate::utils::{
     create_spinner, format_bytes, format_date, format_status, print_error, print_json,
     print_section, truncate,
@@ -161,12 +161,12 @@ pub async fn health(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let health: NodeHealth = client.get(&format!("/api/nodes/{}/health", id)).await?;
+    let node: Node = client.get(&format!("/api/nodes/{}", id)).await?;
 
     spinner.finish_and_clear();
 
     if context.json_output() {
-        print_json(&health);
+        print_json(&node);
         return Ok(());
     }
 
@@ -175,38 +175,41 @@ pub async fn health(context: &CommandContext, id: &str) -> Result<()> {
     println!(
         "  {:<14} {}",
         "Status:".bright_black(),
-        format_status(&health.status)
+        format_status(&node.status)
     );
     println!(
         "  {:<14} {}",
-        "CPU Usage:".bright_black(),
-        health
-            .cpu_usage
-            .map(|u| format!("{:.1}%", u))
+        "Connected:".bright_black(),
+        node.is_connected
+            .map(|connected| if connected { "Yes" } else { "No" })
+            .unwrap_or("Unknown")
+    );
+    println!(
+        "  {:<14} {}",
+        "Draining:".bright_black(),
+        if node.status.eq_ignore_ascii_case("maintenance") { "Yes" } else { "No" }
+    );
+    println!(
+        "  {:<14} {}",
+        "Heartbeat:".bright_black(),
+        node.last_heartbeat
+            .as_deref()
+            .map(format_date)
+            .unwrap_or_else(|| "Never".bright_black().to_string())
+    );
+    println!(
+        "  {:<14} {}",
+        "Host:".bright_black(),
+        node.hostname
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",
-        "Memory Usage:".bright_black(),
-        health
-            .memory_usage
-            .map(|u| format!("{:.1}%", u))
-            .unwrap_or_else(|| "N/A".bright_black().to_string())
-    );
-    println!(
-        "  {:<14} {}",
-        "Disk Usage:".bright_black(),
-        health
-            .disk_usage
-            .map(|u| format!("{:.1}%", u))
-            .unwrap_or_else(|| "N/A".bright_black().to_string())
-    );
-    println!(
-        "  {:<14} {}",
-        "Uptime:".bright_black(),
-        health
-            .uptime
-            .map(|u: f64| format!("{}h", (u / 3600.0).floor() as i64))
+        "Memory:".bright_black(),
+        node.resources
+            .as_ref()
+            .and_then(|resources| resources.memory)
+            .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!();

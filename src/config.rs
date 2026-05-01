@@ -219,7 +219,7 @@ impl Config {
 
         let content = serde_json::to_string_pretty(&normalized)?;
         Self::atomic_write(&path, &content)?;
-        normalized.save_secure_tokens(path.as_path())?;
+        self.save_secure_tokens(path.as_path())?;
         Ok(())
     }
 

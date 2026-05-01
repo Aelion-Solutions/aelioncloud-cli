@@ -46,10 +46,15 @@ impl ApiClient {
             return if status == StatusCode::UNAUTHORIZED {
                 CliError::Auth(message)
             } else if status == StatusCode::FORBIDDEN {
-                CliError::Api(format!(
-                    "Permission denied: {}. The current account or API key is missing required permissions.",
-                    message
-                ))
+                let lowered = message.to_ascii_lowercase();
+                if lowered.contains("permission") || lowered.contains("access denied") {
+                    CliError::Api(format!(
+                        "Permission denied: {}. The current account or API key is missing required permissions.",
+                        message
+                    ))
+                } else {
+                    CliError::Api(format!("Request forbidden: {}", message))
+                }
             } else {
                 CliError::Api(format!("API Error {}: {}", status, message))
             };
@@ -59,10 +64,15 @@ impl ApiClient {
         if status == StatusCode::UNAUTHORIZED {
             CliError::Auth(format!("Authentication failed: {}", body))
         } else if status == StatusCode::FORBIDDEN {
-            CliError::Api(format!(
-                "Permission denied: {}. The current account or API key is missing required permissions.",
-                body
-            ))
+            let lowered = body.to_ascii_lowercase();
+            if lowered.contains("permission") || lowered.contains("access denied") {
+                CliError::Api(format!(
+                    "Permission denied: {}. The current account or API key is missing required permissions.",
+                    body
+                ))
+            } else {
+                CliError::Api(format!("Request forbidden: {}", body))
+            }
         } else {
             CliError::Api(format!("API Error {}: {}", status, body))
         }

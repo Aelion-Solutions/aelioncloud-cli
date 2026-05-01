@@ -41,7 +41,7 @@ fn validate_cli_sdk_schemas() {
         let schema_path = local_schema_dir.join(file_name);
         if !schema_path.is_file() {
             panic!(
-                "missing CLI SDK schema {}; a maintainer must vendor schema snapshots with `scripts\\sync-cli-sdk.ps1 -Repo <repo> -Ref <tag-or-sha>` or `scripts/sync-cli-sdk.sh --repo <repo> --ref <tag-or-sha>` before building the CLI",
+                "missing CLI SDK schema {}; vendor schema snapshots with `scripts\\sync-cli-sdk.ps1 -Repo <repo> -Ref <tag-or-sha>` or `scripts\\sync-cli-sdk.ps1 -Repo <local-repo> -Worktree`, or `scripts/sync-cli-sdk.sh --repo <repo> --ref <tag-or-sha>` or `scripts/sync-cli-sdk.sh --repo <local-repo> --worktree` before building the CLI",
                 schema_path.display()
             );
         }
