@@ -60,3 +60,7 @@ impl From<std::io::Error> for CliError {
 }
 
 pub type Result<T> = std::result::Result<T, CliError>;
+
+#[cfg(test)]
+#[path = "error.tests.rs"]
+mod tests;

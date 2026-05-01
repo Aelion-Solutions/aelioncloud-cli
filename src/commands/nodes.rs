@@ -215,3 +215,7 @@ pub async fn health(context: &CommandContext, id: &str) -> Result<()> {
     println!();
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "nodes.tests.rs"]
+mod tests;

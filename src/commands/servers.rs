@@ -304,3 +304,7 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "servers.tests.rs"]
+mod tests;

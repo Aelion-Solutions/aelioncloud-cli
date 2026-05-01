@@ -204,3 +204,7 @@ fn label_warn() -> colored::ColoredString {
 fn label_wait() -> colored::ColoredString {
     "wait".cyan().bold()
 }
+
+#[cfg(test)]
+#[path = "utils.tests.rs"]
+mod tests;

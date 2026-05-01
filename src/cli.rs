@@ -340,3 +340,7 @@ impl CommandContext {
         self.global.yes
     }
 }
+
+#[cfg(test)]
+#[path = "cli.tests.rs"]
+mod tests;

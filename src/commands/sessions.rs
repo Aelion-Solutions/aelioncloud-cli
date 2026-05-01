@@ -129,3 +129,7 @@ pub async fn revoke_all(context: &CommandContext) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "sessions.tests.rs"]
+mod tests;

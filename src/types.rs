@@ -129,3 +129,43 @@ pub struct SystemLogEntry {
     pub timestamp: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct JobInfo {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub status: String,
+    pub priority: i32,
+    pub payload: serde_json::Value,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    #[serde(rename = "resourceType")]
+    pub resource_type: Option<String>,
+    #[serde(rename = "resourceId")]
+    pub resource_id: Option<String>,
+    pub progress: i32,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "startedAt")]
+    pub started_at: Option<String>,
+    #[serde(rename = "completedAt")]
+    pub completed_at: Option<String>,
+    #[serde(rename = "createdBy")]
+    pub created_by: Option<String>,
+    pub attempts: i32,
+    #[serde(rename = "maxAttempts")]
+    pub max_attempts: i32,
+    #[serde(rename = "queueName")]
+    pub queue_name: String,
+    #[serde(rename = "cancelRequestedAt")]
+    pub cancel_requested_at: Option<String>,
+    #[serde(rename = "cancelRequestedBy")]
+    pub cancel_requested_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct JobCleanupResult {
+    pub message: String,
+    pub count: i32,
+}
+

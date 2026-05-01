@@ -89,12 +89,6 @@
             "null"
           ]
         },
-        "roleId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "roleDetails": {
           "anyOf": [
             {
@@ -103,18 +97,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "roleName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "roleColor": {
-          "type": [
-            "string",
-            "null"
           ]
         },
         "permissions": {

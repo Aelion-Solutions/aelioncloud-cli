@@ -187,8 +187,10 @@ pub async fn whoami(context: &CommandContext) -> Result<()> {
             println!(
                 "  {:<12} {}",
                 "Role:".bright_black(),
-                user.role
-                    .or(user.role_name)
+                user.role_details
+                    .as_ref()
+                    .map(|role| role.name.clone())
+                    .or(user.role)
                     .unwrap_or_else(|| "N/A".bright_black().to_string())
             );
             println!(
@@ -231,3 +233,7 @@ pub async fn revoke_session(context: &CommandContext, id: &str) -> Result<()> {
 pub async fn revoke_all_sessions(context: &CommandContext) -> Result<()> {
     crate::commands::sessions::revoke_all(context).await
 }
+
+#[cfg(test)]
+#[path = "auth.tests.rs"]
+mod tests;

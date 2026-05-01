@@ -280,50 +280,5 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AuthKind, Config};
-    use std::path::Path;
-
-    #[test]
-    fn normalize_host_trims_trailing_slash() {
-        let normalized = Config::normalize_host("http://localhost:3001/").unwrap();
-        assert_eq!(normalized, "http://localhost:3001");
-    }
-
-    #[test]
-    fn normalize_host_rejects_non_https_remote_hosts() {
-        let error = Config::normalize_host("http://example.com").unwrap_err();
-        assert!(error.to_string().contains("Use https for non-local hosts"));
-    }
-
-    #[test]
-    fn secure_storage_key_uses_host_and_path() {
-        let mut config = Config::default();
-        config.set_host("http://localhost:3001/").unwrap();
-
-        let key = config
-            .secure_storage_key(Path::new("C:/temp/aelion/config.json"))
-            .unwrap();
-
-        assert_eq!(key, "http://localhost:3001::C:/temp/aelion/config.json");
-    }
-
-    #[test]
-    fn config_json_does_not_serialize_tokens() {
-        let config = Config {
-            host: "http://localhost:3001".to_string(),
-            auth_kind: AuthKind::Jwt,
-            token: Some("secret-access-token".to_string()),
-            refresh_token: Some("secret-refresh-token".to_string()),
-            user_id: Some("user_123".to_string()),
-            username: Some("alex".to_string()),
-        };
-
-        let serialized = serde_json::to_string(&config).unwrap();
-
-        assert!(!serialized.contains("secret-access-token"));
-        assert!(!serialized.contains("secret-refresh-token"));
-        assert!(!serialized.contains("token"));
-        assert!(!serialized.contains("refresh_token"));
-    }
-}
+#[path = "config.tests.rs"]
+mod tests;

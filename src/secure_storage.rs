@@ -312,3 +312,7 @@ fn unprotect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     }
     Ok(decrypted)
 }
+
+#[cfg(test)]
+#[path = "secure_storage.tests.rs"]
+mod tests;
