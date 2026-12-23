@@ -13,7 +13,7 @@ pub async fn login(
     password: Option<String>,
     api_key: Option<String>,
 ) -> Result<()> {
-    let mut config = context.load_config()?;
+    let mut config = context.load_config_for_login()?;
 
     if let Some(h) = context.global().host.as_ref() {
         config.set_host(h)?;
@@ -142,7 +142,7 @@ pub async fn logout(context: &CommandContext) -> Result<()> {
     if !config.is_api_key_auth() {
         let client = ApiClient::new(config.clone());
         let _ = client
-            .post::<serde_json::Value, _>("/api/auth/logout", &())
+            .post::<serde_json::Value, _>("/api/auth/logout", &serde_json::json!({}))
             .await;
     }
 
@@ -204,6 +204,13 @@ pub async fn whoami(context: &CommandContext) -> Result<()> {
                 "Host:".bright_black(),
                 config.host.bright_black()
             );
+            if let Some(profile) = &config.selected_profile {
+                println!(
+                    "  {:<12} {}",
+                    "Profile:".bright_black(),
+                    profile.bright_black()
+                );
+            }
             println!(
                 "  {:<12} {}",
                 "Auth:".bright_black(),

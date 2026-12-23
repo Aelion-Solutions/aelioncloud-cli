@@ -37,7 +37,9 @@ pub async fn system(context: &CommandContext, lines: usize, follow: bool) -> Res
     let spinner = create_spinner(context.spinner_enabled(), "Fetching system logs...");
 
     let client = ApiClient::new(config);
-    let logs: SystemLogList = client.get(&format!("/api/logs/system?limit={}", lines)).await?;
+    let logs: SystemLogList = client
+        .get(&format!("/api/logs/system?limit={}", lines))
+        .await?;
 
     spinner.finish_and_clear();
 

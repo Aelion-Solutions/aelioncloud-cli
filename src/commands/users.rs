@@ -36,7 +36,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
         table.add_row(row![
             truncate(&user.id, 8).bright_black(),
             user.username,
-            user.email.unwrap_or_else(|| "N/A".bright_black().to_string()),
+            user.email
+                .unwrap_or_else(|| "N/A".bright_black().to_string()),
             user.role_details
                 .as_ref()
                 .map(|role| role.name.clone())
@@ -60,7 +61,10 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     let config = context.require_auth()?;
-    let spinner = create_spinner(context.spinner_enabled(), format!("Fetching user {}...", id));
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Fetching user {}...", id),
+    );
 
     let client = ApiClient::new(config);
     let user: User = client.get(&format!("/api/users/{}", id)).await?;
@@ -75,11 +79,16 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     print_section("User Details");
     println!();
     println!("  {:<14} {}", "ID:".bright_black(), user.id.bright_black());
-    println!("  {:<14} {}", "Username:".bright_black(), user.username.bold());
+    println!(
+        "  {:<14} {}",
+        "Username:".bright_black(),
+        user.username.bold()
+    );
     println!(
         "  {:<14} {}",
         "Email:".bright_black(),
-        user.email.unwrap_or_else(|| "N/A".bright_black().to_string())
+        user.email
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
         "  {:<14} {}",

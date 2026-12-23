@@ -29,6 +29,10 @@ pub struct GlobalArgs {
     #[arg(global = true, short = 'H', long, value_name = "URL")]
     pub host: Option<String>,
 
+    /// Named remote context profile
+    #[arg(global = true, long, value_name = "NAME")]
+    pub profile: Option<String>,
+
     /// Alternate config file path
     #[arg(global = true, long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -60,6 +64,10 @@ pub struct GlobalArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Manage multi-profile remote panel contexts
+    #[command(subcommand)]
+    Context(ContextCommands),
+
     /// Login to Aelion Cloud
     Login(LoginArgs),
 
@@ -81,6 +89,18 @@ pub enum Commands {
     #[command(subcommand)]
     Servers(ServersCommands),
 
+    /// Manage server templates
+    #[command(subcommand)]
+    Templates(TemplatesCommands),
+
+    /// Manage auto-scaling server groups
+    #[command(subcommand)]
+    Groups(GroupsCommands),
+
+    /// Manage remote server or template files
+    #[command(subcommand)]
+    Files(FilesCommands),
+
     /// Manage API keys
     #[command(subcommand)]
     ApiKeys(ApiKeyCommands),
@@ -88,6 +108,22 @@ pub enum Commands {
     /// Manage nodes
     #[command(subcommand)]
     Nodes(NodesCommands),
+
+    /// Manage platform settings
+    #[command(subcommand)]
+    Settings(SettingsCommands),
+
+    /// Check or complete initial panel setup
+    #[command(subcommand)]
+    Setup(SetupCommands),
+
+    /// Inspect audit logs
+    #[command(subcommand)]
+    Audit(AuditCommands),
+
+    /// Manage server snapshots and panel backups
+    #[command(subcommand)]
+    Backups(BackupsCommands),
 
     /// Attach to server consoles
     #[command(subcommand)]
@@ -112,6 +148,49 @@ pub enum Commands {
 
     /// Display version information
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContextCommands {
+    /// List configured remote panel profiles
+    #[command(alias = "ls")]
+    List,
+
+    /// Add or update a remote panel profile
+    Add {
+        /// Profile name (e.g. staging, prod, local)
+        name: String,
+
+        /// Panel host URL (falls back to --host if omitted)
+        host: Option<String>,
+
+        /// Immediately set this profile as active
+        #[arg(long = "use")]
+        activate: bool,
+    },
+
+    /// Set the active remote panel profile
+    Use {
+        /// Profile name
+        name: String,
+    },
+
+    /// Remove a remote panel profile and clear its stored credentials
+    #[command(alias = "rm")]
+    Remove {
+        /// Profile name
+        name: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Show details of the active or named context
+    Show {
+        /// Optional profile name (defaults to active/--profile)
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -158,13 +237,134 @@ pub struct ServerCreateArgs {
     #[arg(long)]
     pub name: String,
 
-    /// Runtime image or software identifier
+    /// Target node ID (auto-selected if omitted)
     #[arg(long)]
-    pub image: String,
+    pub node: Option<String>,
 
-    /// Requested size or preset
+    /// Server software (paper, velocity, purpur, vanilla, fabric, forge, bungeecord, custom)
     #[arg(long)]
-    pub size: String,
+    pub software: Option<String>,
+
+    /// Software or Minecraft version
+    #[arg(long)]
+    pub version: Option<String>,
+
+    /// Server port (auto-allocated if omitted)
+    #[arg(long)]
+    pub port: Option<i32>,
+
+    /// Memory allocation in MB (512-16384)
+    #[arg(long)]
+    pub memory: Option<i32>,
+
+    /// Disk allocation in MB
+    #[arg(long)]
+    pub disk: Option<i64>,
+
+    /// CPU core allocation
+    #[arg(long)]
+    pub cores: Option<f64>,
+
+    /// Maximum player slots
+    #[arg(long)]
+    pub max_players: Option<i32>,
+
+    /// Seed template ID
+    #[arg(long)]
+    pub template: Option<String>,
+
+    /// Enable backend proxy mode
+    #[arg(long)]
+    pub proxy_mode: bool,
+
+    /// Path to Java executable
+    #[arg(long)]
+    pub java_path: Option<String>,
+
+    /// JVM argument (repeatable)
+    #[arg(long = "jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub jvm_args: Vec<String>,
+
+    /// Server argument (repeatable)
+    #[arg(long = "server-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub server_args: Vec<String>,
+
+    /// Start immediately after provisioning
+    #[arg(long)]
+    pub auto_start: bool,
+
+    /// Start automatically when daemon boots
+    #[arg(long)]
+    pub auto_start_on_boot: bool,
+
+    /// Automatically restart on crash
+    #[arg(long)]
+    pub restart_on_crash: bool,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct ServerListArgs {
+    /// Filter by node ID
+    #[arg(long)]
+    pub node: Option<String>,
+
+    /// Filter by group ID
+    #[arg(long)]
+    pub group: Option<String>,
+
+    /// Filter by server type
+    #[arg(long = "type")]
+    pub server_type: Option<String>,
+
+    /// Filter by status
+    #[arg(long)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProxyChildrenCommands {
+    /// List backends attached to a proxy server
+    #[command(alias = "ls")]
+    List {
+        /// Proxy server ID
+        proxy_id: String,
+    },
+
+    /// Attach a backend server to a proxy server
+    Attach {
+        /// Proxy server ID
+        proxy_id: String,
+
+        /// Backend child server ID
+        child_id: String,
+
+        /// Relation role (backend, lobby, try)
+        #[arg(long)]
+        role: Option<String>,
+
+        /// Custom server name in proxy configuration
+        #[arg(long)]
+        config_name: Option<String>,
+    },
+
+    /// Detach a backend server from a proxy server
+    Detach {
+        /// Proxy server ID
+        proxy_id: String,
+
+        /// Backend child server ID
+        child_id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Force resync proxy backend configuration
+    Resync {
+        /// Proxy server ID
+        proxy_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -174,7 +374,7 @@ pub enum ServersCommands {
 
     /// List all servers
     #[command(alias = "ls")]
-    List,
+    List(ServerListArgs),
 
     /// Get server details
     Get { id: String },
@@ -188,6 +388,23 @@ pub enum ServersCommands {
     /// Restart a server
     Restart { id: String },
 
+    /// Force-kill a server process
+    Kill { id: String },
+
+    /// Send a console command to a running server
+    Command {
+        /// Server ID
+        id: String,
+
+        /// Console command tokens
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Manage proxy-to-backend server topology
+    #[command(subcommand)]
+    ProxyChildren(ProxyChildrenCommands),
+
     /// Delete a server
     #[command(alias = "rm")]
     Delete {
@@ -199,6 +416,499 @@ pub enum ServersCommands {
     },
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct TemplateCreateArgs {
+    /// Template display name
+    #[arg(long)]
+    pub name: String,
+
+    /// Optional template description
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Server software (paper, velocity, purpur, vanilla, fabric, forge, bungeecord, custom)
+    #[arg(long)]
+    pub software: Option<String>,
+
+    /// Minecraft or software version
+    #[arg(long, alias = "version")]
+    pub mc_version: Option<String>,
+
+    /// Template category (lobby, proxy, minigame, survival, custom)
+    #[arg(long)]
+    pub category: Option<String>,
+
+    /// Template type (java, proxy, lobby)
+    #[arg(long = "type")]
+    pub template_type: Option<String>,
+
+    /// Default memory allocation in MB (>= 512)
+    #[arg(long, default_value_t = 2048)]
+    pub memory: i32,
+
+    /// Default max players
+    #[arg(long)]
+    pub max_players: Option<i32>,
+
+    /// Default Java executable path
+    #[arg(long)]
+    pub java_path: Option<String>,
+
+    /// Default JVM argument (repeatable)
+    #[arg(long = "jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub jvm_args: Vec<String>,
+
+    /// Default server argument (repeatable)
+    #[arg(long = "server-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub server_args: Vec<String>,
+
+    /// Restrict template to specific node IDs (repeatable)
+    #[arg(long = "allowed-node", value_name = "NODE_ID")]
+    pub allowed_nodes: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TemplatesCommands {
+    /// List all templates
+    #[command(alias = "ls")]
+    List,
+
+    /// Get template details
+    Get { id: String },
+
+    /// Create a new template
+    Create(TemplateCreateArgs),
+
+    /// Delete a template
+    #[command(alias = "rm")]
+    Delete {
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Upload and extract a ZIP archive into a template
+    UploadZip {
+        /// Template ID
+        id: String,
+
+        /// Local ZIP archive path
+        zip_path: PathBuf,
+
+        /// Clear existing template files before extracting
+        #[arg(long)]
+        clear: bool,
+    },
+
+    /// Set or clear a template's entry point JAR
+    Entrypoint {
+        /// Template ID
+        id: String,
+
+        /// Relative path to server JAR inside template
+        jar: Option<String>,
+
+        /// Clear the configured entry point JAR
+        #[arg(long)]
+        clear: bool,
+    },
+
+    /// Sync template files to daemons
+    Sync {
+        /// Template ID
+        id: String,
+
+        /// Sync to all eligible nodes
+        #[arg(long)]
+        all: bool,
+
+        /// Specific node ID to sync (repeatable)
+        #[arg(long = "node", value_name = "NODE_ID")]
+        nodes: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct GroupCreateArgs {
+    /// Group name
+    #[arg(long)]
+    pub name: String,
+
+    /// Group server type (game, lobby, java, proxy)
+    #[arg(long = "type", default_value = "game")]
+    pub group_type: String,
+
+    /// Template ID backing this group
+    #[arg(long)]
+    pub template: String,
+
+    /// Optional group description
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Minimum running instances
+    #[arg(long, default_value_t = 1)]
+    pub min: i32,
+
+    /// Maximum running instances
+    #[arg(long, default_value_t = 3)]
+    pub max: i32,
+
+    /// Minimum non-empty instances to retain
+    #[arg(long, default_value_t = 0)]
+    pub min_non_empty: i32,
+
+    /// Target players per server
+    #[arg(long)]
+    pub target_players: Option<i32>,
+
+    /// Create group with autoscaling paused
+    #[arg(long)]
+    pub disabled: bool,
+
+    /// Scale-up utilization threshold percentage
+    #[arg(long, default_value_t = 75)]
+    pub scale_up_threshold: i32,
+
+    /// Scale-down utilization threshold percentage
+    #[arg(long, default_value_t = 25)]
+    pub scale_down_threshold: i32,
+
+    /// Scaling cooldown period in seconds
+    #[arg(long, default_value_t = 60)]
+    pub cooldown: i32,
+
+    /// Per-instance memory in MB
+    #[arg(long, default_value_t = 2048)]
+    pub memory: i32,
+
+    /// Per-instance max players
+    #[arg(long, default_value_t = 20)]
+    pub max_players: i32,
+
+    /// Parent proxy server ID to register instances with
+    #[arg(long)]
+    pub proxy_server: Option<String>,
+
+    /// Player distribution strategy (balance, fill, random)
+    #[arg(long, default_value = "balance")]
+    pub player_distribution: String,
+
+    /// Required node selector tag (repeatable)
+    #[arg(long = "node-tag", value_name = "TAG")]
+    pub node_tags: Vec<String>,
+
+    /// Preferred node ID (repeatable)
+    #[arg(long = "preferred-node", value_name = "NODE_ID")]
+    pub preferred_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct GroupUpdateArgs {
+    /// Group ID
+    pub id: String,
+
+    /// New group name
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New group description
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Group server type
+    #[arg(long = "type")]
+    pub group_type: Option<String>,
+
+    /// Template ID
+    #[arg(long)]
+    pub template: Option<String>,
+
+    /// Group status (active, paused)
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Player distribution strategy
+    #[arg(long)]
+    pub player_distribution: Option<String>,
+
+    /// Minimum instances
+    #[arg(long)]
+    pub min: Option<i32>,
+
+    /// Maximum instances
+    #[arg(long)]
+    pub max: Option<i32>,
+
+    /// Minimum non-empty instances
+    #[arg(long)]
+    pub min_non_empty: Option<i32>,
+
+    /// Enable or disable autoscaling
+    #[arg(long)]
+    pub enabled: Option<bool>,
+
+    /// Per-instance memory in MB
+    #[arg(long)]
+    pub memory: Option<i32>,
+
+    /// Per-instance max players
+    #[arg(long)]
+    pub max_players: Option<i32>,
+
+    /// Parent proxy server ID
+    #[arg(long)]
+    pub proxy_server: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct GroupScaleArgs {
+    /// Group ID
+    pub id: String,
+
+    /// Minimum instances
+    #[arg(long)]
+    pub min: Option<i32>,
+
+    /// Maximum instances
+    #[arg(long)]
+    pub max: Option<i32>,
+
+    /// Minimum non-empty instances
+    #[arg(long)]
+    pub min_non_empty: Option<i32>,
+
+    /// Enable or disable autoscaling
+    #[arg(long)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupsCommands {
+    /// List all server groups
+    #[command(alias = "ls")]
+    List,
+
+    /// Get server group details
+    Get { id: String },
+
+    /// Create an auto-scaling server group
+    Create(GroupCreateArgs),
+
+    /// Update a server group
+    Update(GroupUpdateArgs),
+
+    /// Scale a server group's instance bounds
+    Scale(GroupScaleArgs),
+
+    /// Delete a server group
+    #[command(alias = "rm")]
+    Delete {
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FileTargetArgs {
+    /// Target server ID
+    #[arg(long, conflicts_with = "template")]
+    pub server: Option<String>,
+
+    /// Target template ID
+    #[arg(long, conflicts_with = "server")]
+    pub template: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FilesCommands {
+    /// List files in a remote server or template directory
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote directory path (defaults to /)
+        path: Option<String>,
+    },
+
+    /// Read a remote text file to stdout
+    Read {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote file path
+        path: String,
+    },
+
+    /// Write text content to a remote file
+    Write {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote file path
+        path: String,
+
+        /// Inline text content
+        #[arg(long, conflicts_with_all = ["file", "stdin"], allow_hyphen_values = true)]
+        content: Option<String>,
+
+        /// Read content from a local file
+        #[arg(long, conflicts_with_all = ["content", "stdin"])]
+        file: Option<PathBuf>,
+
+        /// Read content from stdin
+        #[arg(long, conflicts_with_all = ["content", "file"])]
+        stdin: bool,
+    },
+
+    /// Upload a local file to a remote server or template
+    Upload {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Local file path to upload
+        local_path: PathBuf,
+
+        /// Optional remote target directory
+        remote_dir: Option<String>,
+    },
+
+    /// Download a remote file to local disk
+    Download {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote file path
+        remote_path: String,
+
+        /// Local destination file path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Delete a remote file or directory
+    #[command(alias = "rm")]
+    Delete {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote path to delete
+        path: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Create a remote directory
+    Mkdir {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Relative remote directory path
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NodeCreateArgs {
+    /// Node name
+    #[arg(long)]
+    pub name: String,
+
+    /// Node hostname or IP address
+    #[arg(long)]
+    pub hostname: String,
+
+    /// Total memory capacity in MB (>= 512)
+    #[arg(long, default_value_t = 8192)]
+    pub memory: i64,
+
+    /// Total disk capacity in MB (>= 1024)
+    #[arg(long, default_value_t = 51200)]
+    pub disk: i64,
+
+    /// Optional datacenter or location label
+    #[arg(long)]
+    pub location: Option<String>,
+
+    /// Node tag (repeatable)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NodeUpdateArgs {
+    /// Node ID
+    pub id: String,
+
+    /// Updated node name
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Updated node hostname
+    #[arg(long)]
+    pub hostname: Option<String>,
+
+    /// Updated node location
+    #[arg(long)]
+    pub location: Option<String>,
+
+    /// Override persisted status (maintenance, error)
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Total memory capacity in MB
+    #[arg(long)]
+    pub memory: Option<i64>,
+
+    /// Total disk capacity in MB
+    #[arg(long)]
+    pub disk: Option<i64>,
+
+    /// Port allocation range start (1024-65535)
+    #[arg(long)]
+    pub port_start: Option<i32>,
+
+    /// Port allocation range end (1024-65535)
+    #[arg(long)]
+    pub port_end: Option<i32>,
+
+    /// Maximum allocatable RAM in MB
+    #[arg(long)]
+    pub max_ram: Option<i64>,
+
+    /// Maximum allocatable disk in MB
+    #[arg(long)]
+    pub max_disk: Option<i64>,
+
+    /// Maximum allocatable CPU cores
+    #[arg(long)]
+    pub max_cores: Option<f64>,
+
+    /// Reserved RAM in MB
+    #[arg(long)]
+    pub reserved_ram: Option<i64>,
+
+    /// Reserved disk in MB
+    #[arg(long)]
+    pub reserved_disk: Option<i64>,
+
+    /// Reserved CPU cores
+    #[arg(long)]
+    pub reserved_cores: Option<f64>,
+
+    /// Replace node tags (repeatable)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum NodesCommands {
     /// List all nodes
@@ -208,8 +918,246 @@ pub enum NodesCommands {
     /// Get node details
     Get { id: String },
 
-    /// Check node health
-    Health { id: String },
+    /// Register a new node record
+    Create(NodeCreateArgs),
+
+    /// Update node settings or resource limits
+    Update(NodeUpdateArgs),
+
+    /// Delete a node
+    #[command(alias = "rm")]
+    Delete {
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Generate a daemon registration token for a node
+    Token { id: String },
+
+    /// Run a live daemon health check on a node
+    Health {
+        id: String,
+
+        /// Request a deep daemon health check
+        #[arg(long)]
+        deep: bool,
+    },
+
+    /// Show live daemon connection status across all nodes
+    Connections,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettingsCommands {
+    /// List platform settings
+    #[command(alias = "ls")]
+    List {
+        /// Filter by settings category (branding, ui, mail, security, servers, features, roles, nodes, aero, urls)
+        #[arg(long)]
+        category: Option<String>,
+    },
+
+    /// Get a single platform setting by key
+    Get { key: String },
+
+    /// Update a platform setting by key
+    Set {
+        /// Setting key (e.g. features.maintenanceMode)
+        key: String,
+
+        /// New value (parsed as JSON bool/number/object/array or string)
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+
+        /// Force value to be stored as a string
+        #[arg(long)]
+        string: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SetupCompleteArgs {
+    /// One-time bootstrap setup token (X-Setup-Token)
+    #[arg(long)]
+    pub token: String,
+
+    /// Admin username
+    #[arg(long, default_value = "admin")]
+    pub admin_username: String,
+
+    /// Admin email address
+    #[arg(long)]
+    pub admin_email: String,
+
+    /// Admin password (minimum 8 chars; generated if omitted)
+    #[arg(long)]
+    pub admin_password: Option<String>,
+
+    /// Existing admin password if an initial admin already exists
+    #[arg(long)]
+    pub current_password: Option<String>,
+
+    /// Site display name
+    #[arg(long)]
+    pub site_name: Option<String>,
+
+    /// Site description
+    #[arg(long)]
+    pub site_description: Option<String>,
+
+    /// Public frontend URL
+    #[arg(long)]
+    pub frontend_url: Option<String>,
+
+    /// Public backend URL
+    #[arg(long)]
+    pub backend_url: Option<String>,
+
+    /// Enable self-registration
+    #[arg(long)]
+    pub allow_registration: Option<bool>,
+
+    /// Enforce two-factor authentication
+    #[arg(long)]
+    pub two_factor: Option<bool>,
+
+    /// Maximum failed login attempts before lockout (1-20)
+    #[arg(long)]
+    pub max_login_attempts: Option<i32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SetupCommands {
+    /// Check first-run panel setup status
+    Status,
+
+    /// Complete first-run panel setup remotely
+    Complete(Box<SetupCompleteArgs>),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuditListArgs {
+    /// Maximum number of entries to return
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+
+    /// Filter by action (repeatable)
+    #[arg(long = "action", value_name = "ACTION")]
+    pub actions: Vec<String>,
+
+    /// Filter by resource type (e.g. servers, nodes, templates, settings)
+    #[arg(long)]
+    pub resource: Option<String>,
+
+    /// Filter by resource ID
+    #[arg(long)]
+    pub resource_id: Option<String>,
+
+    /// Filter by actor user ID
+    #[arg(long)]
+    pub user_id: Option<String>,
+
+    /// Free-text search filter
+    #[arg(long)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommands {
+    /// List audit log entries
+    #[command(alias = "ls")]
+    List(AuditListArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BackupCreateArgs {
+    /// Server ID
+    #[arg(short = 's', long)]
+    pub server: String,
+
+    /// Exclude world directories from snapshot
+    #[arg(long)]
+    pub no_worlds: bool,
+
+    /// Include log files in snapshot
+    #[arg(long)]
+    pub include_logs: bool,
+
+    /// Include cache directories in snapshot
+    #[arg(long)]
+    pub include_cache: bool,
+
+    /// Disable snapshot compression
+    #[arg(long)]
+    pub no_compress: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BackupRestoreArgs {
+    /// Server ID
+    #[arg(short = 's', long)]
+    pub server: String,
+
+    /// Snapshot ID to restore
+    pub snapshot_id: String,
+
+    /// Skip taking a safety pre-restore snapshot
+    #[arg(long)]
+    pub no_pre_snapshot: bool,
+
+    /// Do not automatically restart the server if it was running
+    #[arg(long)]
+    pub no_auto_start: bool,
+
+    /// Skip confirmation for this command
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupsCommands {
+    /// List snapshots for a server
+    #[command(alias = "ls")]
+    List {
+        /// Server ID
+        #[arg(short = 's', long)]
+        server: String,
+    },
+
+    /// Create a snapshot for a server
+    Create(BackupCreateArgs),
+
+    /// Restore a server snapshot
+    Restore(BackupRestoreArgs),
+
+    /// Delete a server snapshot
+    #[command(alias = "rm")]
+    Delete {
+        /// Server ID
+        #[arg(short = 's', long)]
+        server: String,
+
+        /// Snapshot ID to delete
+        snapshot_id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Export a full panel configuration backup JSON
+    PanelExport {
+        /// Optional destination file path (prints to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -301,7 +1249,46 @@ impl CommandContext {
     }
 
     pub fn load_config(&self) -> Result<Config> {
-        let mut config = Config::load_with_path(self.config_path())?;
+        let resolved_path = Config::resolved_path(self.config_path())?;
+        let mut config = Config::load_with_profile(
+            Some(resolved_path.as_path()),
+            self.global.profile.as_deref(),
+        )?;
+        if let Some(host) = &self.global.host {
+            config.override_host_and_reload_tokens(host, resolved_path.as_path())?;
+        }
+        Ok(config)
+    }
+
+    pub fn load_config_for_login(&self) -> Result<Config> {
+        let resolved_path = Config::resolved_path(self.config_path())?;
+        if let Some(profile) = self.global.profile.as_deref() {
+            Config::validate_profile_name(profile)?;
+            let mut config = Config::load_raw_with_path(Some(resolved_path.as_path()))?;
+            if let Some(existing) = config.profiles.get(profile).cloned() {
+                config.selected_profile = Some(profile.to_string());
+                config.host = existing.host;
+                config.auth_kind = existing.auth_kind;
+                config.user_id = existing.user_id;
+                config.username = existing.username;
+                if let Some(host) = &self.global.host {
+                    config.set_host(host)?;
+                }
+                return Ok(config);
+            }
+            if let Some(host) = &self.global.host {
+                config.upsert_profile(profile, host, config.active_profile.is_none())?;
+                config.selected_profile = Some(profile.to_string());
+                config.set_host(host)?;
+                return Ok(config);
+            }
+            return Err(CliError::Config(format!(
+                "Profile '{}' not found. Pass --host <url> or run 'aecli context add {} <url>' first.",
+                profile, profile
+            )));
+        }
+
+        let mut config = Config::load_with_profile(Some(resolved_path.as_path()), None)?;
         if let Some(host) = &self.global.host {
             config.set_host(host)?;
         }

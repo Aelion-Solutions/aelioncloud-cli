@@ -49,6 +49,18 @@ pub(crate) fn confirmed_test_context(host: String, config_path: PathBuf) -> Comm
     })
 }
 
+pub(crate) fn dry_run_test_context(host: String, config_path: PathBuf) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host: Some(host),
+        config: Some(config_path),
+        json: true,
+        quiet: true,
+        no_color: true,
+        dry_run: true,
+        ..Default::default()
+    })
+}
+
 pub(crate) fn live_backend_url() -> Option<String> {
     read_env("AELION_CLI_TEST_BACKEND_URL")
 }

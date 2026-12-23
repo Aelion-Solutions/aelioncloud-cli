@@ -1,0 +1,517 @@
+use crate::api::ApiClient;
+use crate::cli::{CommandContext, GroupCreateArgs, GroupScaleArgs, GroupUpdateArgs};
+use crate::error::{CliError, Result};
+use crate::types::{GroupNodeSelector, GroupScalingConfig, ServerGroup};
+use crate::utils::{
+    create_spinner, format_date, format_status, print_info, print_json, print_section,
+    print_success, truncate,
+};
+use colored::Colorize;
+use dialoguer::Confirm;
+use prettytable::{row, Table};
+
+pub async fn list(context: &CommandContext) -> Result<()> {
+    let config = context.require_auth()?;
+    let spinner = create_spinner(context.spinner_enabled(), "Fetching server groups...");
+
+    let client = ApiClient::new(config);
+    let groups: Vec<ServerGroup> = client.get("/api/groups").await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&groups);
+        return Ok(());
+    }
+
+    if groups.is_empty() {
+        print_info("No server groups found");
+        return Ok(());
+    }
+
+    print_section(&format!("Server Groups ({})", groups.len()));
+
+    let mut table = Table::new();
+    table.add_row(row![
+        "ID".cyan(),
+        "Name".cyan(),
+        "Type".cyan(),
+        "Status".cyan(),
+        "Mode".cyan(),
+        "Instances".cyan(),
+        "Min/Max".cyan(),
+        "Template".cyan(),
+    ]);
+
+    for group in groups {
+        let template_label = group
+            .template
+            .as_ref()
+            .map(|tpl| tpl.name.clone())
+            .unwrap_or_else(|| truncate(&group.template_id, 10));
+        table.add_row(row![
+            truncate(&group.id, 10).bright_black(),
+            group.name,
+            group.type_,
+            format_status(&group.status),
+            group.mode,
+            group.servers.len().to_string(),
+            format!(
+                "{}/{}",
+                group.scaling.min_instances, group.scaling.max_instances
+            ),
+            template_label,
+        ]);
+    }
+
+    table.printstd();
+    Ok(())
+}
+
+pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Fetching server group {}...", id),
+    );
+
+    let client = ApiClient::new(config);
+    let group: ServerGroup = client.get(&format!("/api/groups/{}", id)).await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&group);
+        return Ok(());
+    }
+
+    print_section("Server Group Details");
+    println!();
+    println!("  {:<18} {}", "ID:".bright_black(), group.id);
+    println!("  {:<18} {}", "Name:".bright_black(), group.name.bold());
+    if let Some(desc) = &group.description {
+        println!("  {:<18} {}", "Description:".bright_black(), desc);
+    }
+    println!("  {:<18} {}", "Type:".bright_black(), group.type_);
+    println!(
+        "  {:<18} {}",
+        "Status:".bright_black(),
+        format_status(&group.status)
+    );
+    println!("  {:<18} {}", "Mode:".bright_black(), group.mode);
+    println!(
+        "  {:<18} {}",
+        "Template:".bright_black(),
+        group
+            .template
+            .as_ref()
+            .map(|tpl| format!("{} ({})", tpl.name, tpl.id))
+            .unwrap_or(group.template_id)
+    );
+    println!(
+        "  {:<18} {}",
+        "Autoscaling:".bright_black(),
+        if group.scaling.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
+        "  {:<18} {}..{} (min non-empty: {})",
+        "Scale Bounds:".bright_black(),
+        group.scaling.min_instances,
+        group.scaling.max_instances,
+        group.scaling.min_non_empty
+    );
+    println!(
+        "  {:<18} {} active",
+        "Servers:".bright_black(),
+        group.servers.len()
+    );
+    println!(
+        "  {:<18} {}",
+        "Distribution:".bright_black(),
+        group.player_distribution
+    );
+    if let Some(memory) = group.server_config.get("memory").and_then(|v| v.as_i64()) {
+        println!("  {:<18} {} MB", "Memory:".bright_black(), memory);
+    }
+    if let Some(max_players) = group
+        .server_config
+        .get("maxPlayers")
+        .and_then(|v| v.as_i64())
+    {
+        println!("  {:<18} {}", "Max Players:".bright_black(), max_players);
+    }
+    println!(
+        "  {:<18} {}",
+        "Created:".bright_black(),
+        format_date(&group.created_at)
+    );
+    println!();
+    Ok(())
+}
+
+pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<()> {
+    if args.min > args.max {
+        return Err(CliError::Config(
+            "--min cannot be greater than --max".to_string(),
+        ));
+    }
+
+    let scaling = GroupScalingConfig {
+        enabled: !args.disabled,
+        min_instances: args.min,
+        max_instances: args.max,
+        min_non_empty: args.min_non_empty,
+        target_players_per_server: args.target_players,
+        scaling_metric: Some("utilization".to_string()),
+        scale_up_threshold: Some(args.scale_up_threshold),
+        scale_down_threshold: Some(args.scale_down_threshold),
+        evaluation_period: Some(60),
+        cooldown_period: Some(args.cooldown),
+        scale_up_increment: Some(1),
+        scale_down_increment: Some(1),
+    };
+
+    let mut server_config = serde_json::Map::new();
+    server_config.insert("memory".to_string(), serde_json::json!(args.memory));
+    server_config.insert(
+        "maxPlayers".to_string(),
+        serde_json::json!(args.max_players),
+    );
+    if let Some(proxy_id) = &args.proxy_server {
+        server_config.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("name".to_string(), serde_json::json!(args.name));
+    payload.insert("type".to_string(), serde_json::json!(args.group_type));
+    payload.insert("templateId".to_string(), serde_json::json!(args.template));
+    payload.insert("scaling".to_string(), serde_json::to_value(&scaling)?);
+    payload.insert(
+        "serverConfig".to_string(),
+        serde_json::Value::Object(server_config),
+    );
+    payload.insert(
+        "playerDistribution".to_string(),
+        serde_json::json!(args.player_distribution),
+    );
+    if let Some(desc) = &args.description {
+        payload.insert("description".to_string(), serde_json::json!(desc));
+    }
+    if !args.node_tags.is_empty() || !args.preferred_nodes.is_empty() {
+        let selector = GroupNodeSelector {
+            tags: args.node_tags.clone(),
+            exclude_nodes: Vec::new(),
+            preferred_nodes: args.preferred_nodes.clone(),
+        };
+        payload.insert("nodeSelector".to_string(), serde_json::to_value(&selector)?);
+    }
+
+    let body = serde_json::Value::Object(payload);
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "groups.create",
+            "payload": body,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(context.spinner_enabled(), "Creating server group...");
+
+    let client = ApiClient::new(config);
+    let created: ServerGroup = client.post("/api/groups", &body).await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&created);
+        return Ok(());
+    }
+
+    print_success(&format!(
+        "Server group '{}' created (ID: {})",
+        created.name, created.id
+    ));
+    Ok(())
+}
+
+pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<()> {
+    let has_scaling_change = args.min.is_some()
+        || args.max.is_some()
+        || args.min_non_empty.is_some()
+        || args.enabled.is_some();
+    let has_server_cfg_change =
+        args.memory.is_some() || args.max_players.is_some() || args.proxy_server.is_some();
+    let has_top_level_change = args.name.is_some()
+        || args.description.is_some()
+        || args.group_type.is_some()
+        || args.template.is_some()
+        || args.status.is_some()
+        || args.player_distribution.is_some();
+
+    if !has_scaling_change && !has_server_cfg_change && !has_top_level_change {
+        return Err(CliError::Config(
+            "Provide at least one field to update".to_string(),
+        ));
+    }
+
+    if let (Some(min), Some(max)) = (args.min, args.max) {
+        if min > max {
+            return Err(CliError::Config(
+                "--min cannot be greater than --max".to_string(),
+            ));
+        }
+    }
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "groups.update",
+            "id": args.id,
+            "updates": {
+                "name": args.name,
+                "description": args.description,
+                "type": args.group_type,
+                "templateId": args.template,
+                "status": args.status,
+                "playerDistribution": args.player_distribution,
+                "min": args.min,
+                "max": args.max,
+                "minNonEmpty": args.min_non_empty,
+                "enabled": args.enabled,
+                "memory": args.memory,
+                "maxPlayers": args.max_players,
+                "proxyServerId": args.proxy_server,
+            },
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let client = ApiClient::new(config);
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating server group {}...", args.id),
+    );
+
+    let mut payload = serde_json::Map::new();
+    if let Some(name) = &args.name {
+        payload.insert("name".to_string(), serde_json::json!(name));
+    }
+    if let Some(desc) = &args.description {
+        payload.insert("description".to_string(), serde_json::json!(desc));
+    }
+    if let Some(group_type) = &args.group_type {
+        payload.insert("type".to_string(), serde_json::json!(group_type));
+    }
+    if let Some(template) = &args.template {
+        payload.insert("templateId".to_string(), serde_json::json!(template));
+    }
+    if let Some(status) = &args.status {
+        payload.insert("status".to_string(), serde_json::json!(status));
+    }
+    if let Some(pd) = &args.player_distribution {
+        payload.insert("playerDistribution".to_string(), serde_json::json!(pd));
+    }
+
+    if has_scaling_change || has_server_cfg_change {
+        let existing: ServerGroup = client.get(&format!("/api/groups/{}", args.id)).await?;
+
+        if has_scaling_change {
+            let mut scaling = existing.scaling;
+            if let Some(min) = args.min {
+                scaling.min_instances = min;
+            }
+            if let Some(max) = args.max {
+                scaling.max_instances = max;
+            }
+            if let Some(min_non_empty) = args.min_non_empty {
+                scaling.min_non_empty = min_non_empty;
+            }
+            if let Some(enabled) = args.enabled {
+                scaling.enabled = enabled;
+            }
+            if scaling.min_instances > scaling.max_instances {
+                spinner.finish_and_clear();
+                return Err(CliError::Config(format!(
+                    "Resulting minInstances ({}) exceeds maxInstances ({})",
+                    scaling.min_instances, scaling.max_instances
+                )));
+            }
+            payload.insert("scaling".to_string(), serde_json::to_value(&scaling)?);
+        }
+
+        if has_server_cfg_change {
+            let mut cfg = existing
+                .server_config
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(memory) = args.memory {
+                cfg.insert("memory".to_string(), serde_json::json!(memory));
+            }
+            if let Some(max_players) = args.max_players {
+                cfg.insert("maxPlayers".to_string(), serde_json::json!(max_players));
+            }
+            if let Some(proxy_id) = &args.proxy_server {
+                cfg.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
+            }
+            payload.insert("serverConfig".to_string(), serde_json::Value::Object(cfg));
+        }
+    }
+
+    let body = serde_json::Value::Object(payload);
+    let updated: ServerGroup = client
+        .put(&format!("/api/groups/{}", args.id), &body)
+        .await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&updated);
+        return Ok(());
+    }
+
+    print_success(&format!("Server group '{}' updated", updated.name));
+    Ok(())
+}
+
+pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()> {
+    if args.min.is_none()
+        && args.max.is_none()
+        && args.min_non_empty.is_none()
+        && args.enabled.is_none()
+    {
+        return Err(CliError::Config(
+            "Provide at least one of --min, --max, --min-non-empty, or --enabled".to_string(),
+        ));
+    }
+
+    if let (Some(min), Some(max)) = (args.min, args.max) {
+        if min > max {
+            return Err(CliError::Config(
+                "--min cannot be greater than --max".to_string(),
+            ));
+        }
+    }
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "groups.scale",
+            "id": args.id,
+            "minInstances": args.min,
+            "maxInstances": args.max,
+            "minNonEmpty": args.min_non_empty,
+            "enabled": args.enabled,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Scaling server group {}...", args.id),
+    );
+
+    let client = ApiClient::new(config);
+    let existing: ServerGroup = client.get(&format!("/api/groups/{}", args.id)).await?;
+    let mut scaling = existing.scaling;
+    if let Some(min) = args.min {
+        scaling.min_instances = min;
+    }
+    if let Some(max) = args.max {
+        scaling.max_instances = max;
+    }
+    if let Some(min_non_empty) = args.min_non_empty {
+        scaling.min_non_empty = min_non_empty;
+    }
+    if let Some(enabled) = args.enabled {
+        scaling.enabled = enabled;
+    }
+    if scaling.min_instances > scaling.max_instances {
+        spinner.finish_and_clear();
+        return Err(CliError::Config(format!(
+            "Resulting minInstances ({}) exceeds maxInstances ({})",
+            scaling.min_instances, scaling.max_instances
+        )));
+    }
+
+    let body = serde_json::json!({ "scaling": scaling });
+    let updated: ServerGroup = client
+        .put(&format!("/api/groups/{}", args.id), &body)
+        .await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&updated);
+        return Ok(());
+    }
+
+    print_success(&format!(
+        "Group '{}' scaled to {}-{} instances (autoscaling: {})",
+        updated.name,
+        updated.scaling.min_instances,
+        updated.scaling.max_instances,
+        if updated.scaling.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    Ok(())
+}
+
+pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "groups.delete",
+            "id": id,
+        }));
+        return Ok(());
+    }
+
+    if !force && !context.skip_confirmations() {
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Are you sure you want to delete server group {}?",
+                id
+            ))
+            .default(false)
+            .interact()
+            .unwrap_or(false);
+        if !confirmed {
+            return Ok(());
+        }
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Deleting server group {}...", id),
+    );
+
+    let client = ApiClient::new(config);
+    client.delete(&format!("/api/groups/{}", id)).await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
+    } else {
+        print_success(&format!("Server group {} deleted", id));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "groups.tests.rs"]
+mod tests;

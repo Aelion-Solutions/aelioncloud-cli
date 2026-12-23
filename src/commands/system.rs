@@ -32,6 +32,7 @@ struct DoctorReport {
     version: &'static str,
     release: &'static str,
     rust: &'static str,
+    profile: Option<String>,
     host: String,
     host_override: bool,
     config_path: String,
@@ -199,6 +200,7 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
         version: crate::VERSION,
         release: env!("AELION_RELEASE_TYPE"),
         rust: env!("AELION_RUSTC_VERSION"),
+        profile: config.selected_profile.clone(),
         host: config.host.clone(),
         host_override: context.global().host.is_some(),
         config_path: config_path.display().to_string(),
@@ -231,6 +233,9 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
         "Rust:".bright_black(),
         report.rust.bright_black()
     );
+    if let Some(profile) = &report.profile {
+        println!("  {:<16} {}", "Profile:".bright_black(), profile.bold());
+    }
     println!("  {:<16} {}", "Host:".bright_black(), report.host);
     println!(
         "  {:<16} {}",

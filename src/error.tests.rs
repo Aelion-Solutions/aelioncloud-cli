@@ -5,11 +5,7 @@ fn reqwest_connect_error_maps_to_network() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let error = runtime.block_on(async {
         let client = reqwest::Client::new();
-        client
-            .get("http://127.0.0.1:9")
-            .send()
-            .await
-            .unwrap_err()
+        client.get("http://127.0.0.1:9").send().await.unwrap_err()
     });
 
     let mapped = CliError::from(error);

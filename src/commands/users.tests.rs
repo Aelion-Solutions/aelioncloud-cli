@@ -1,7 +1,7 @@
 use super::{get, list};
 use crate::commands::test_support::{
-    cleanup_config, cli_user_fixture, init_test_output, live_backend_jwt_token,
-    live_backend_url, save_authenticated_config, test_context,
+    cleanup_config, cli_user_fixture, init_test_output, live_backend_jwt_token, live_backend_url,
+    save_authenticated_config, test_context,
 };
 use tempfile::tempdir;
 use wiremock::matchers::{header, method, path};
@@ -15,7 +15,12 @@ async fn list_fetches_users_from_stub_server() {
         let jwt = live_backend_jwt_token().expect("AELION_CLI_TEST_JWT is required when AELION_CLI_TEST_BACKEND_URL is set for authenticated command tests");
         let temp_dir = tempdir().unwrap();
         let config_path = temp_dir.path().join("config.json");
-        save_authenticated_config(config_path.as_path(), &base_url, crate::config::AuthKind::Jwt, &jwt);
+        save_authenticated_config(
+            config_path.as_path(),
+            &base_url,
+            crate::config::AuthKind::Jwt,
+            &jwt,
+        );
 
         let context = test_context(base_url.clone(), config_path.clone());
         list(&context).await.unwrap();
@@ -55,7 +60,12 @@ async fn get_fetches_user_details_from_stub_server() {
         let jwt = live_backend_jwt_token().expect("AELION_CLI_TEST_JWT is required when AELION_CLI_TEST_BACKEND_URL is set for authenticated command tests");
         let temp_dir = tempdir().unwrap();
         let config_path = temp_dir.path().join("config.json");
-        save_authenticated_config(config_path.as_path(), &base_url, crate::config::AuthKind::Jwt, &jwt);
+        save_authenticated_config(
+            config_path.as_path(),
+            &base_url,
+            crate::config::AuthKind::Jwt,
+            &jwt,
+        );
 
         let context = test_context(base_url.clone(), config_path.clone());
         get(&context, "user_cli").await.unwrap();

@@ -1,10 +1,12 @@
 use crate::config::{AuthKind, Config};
 use crate::error::{CliError, Result};
 use crate::types::ApiErrorEnvelope;
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::multipart::Form;
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::time::Duration;
 
 pub struct ApiClient {
     client: Client,
@@ -14,12 +16,40 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(config: Config) -> Self {
         let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .user_agent(format!("aelion-cli/{}", crate::VERSION))
             .build()
             .unwrap();
 
         Self { client, config }
+    }
+
+    pub fn build_query_path(path: &str, params: &[(&str, String)]) -> Result<String> {
+        let mut url = Url::parse(&format!("http://aelion.local{}", path))
+            .map_err(|err| CliError::Config(format!("Invalid request path '{}': {}", path, err)))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in params {
+                pairs.append_pair(key, value);
+            }
+        }
+        let mut result = url.path().to_string();
+        if let Some(query) = url.query() {
+            result.push('?');
+            result.push_str(query);
+        }
+        Ok(result)
+    }
+
+    pub fn encode_path_segments(relative_path: &str) -> String {
+        let mut url = Url::parse("http://aelion.local/").unwrap();
+        {
+            let mut segments = url.path_segments_mut().unwrap();
+            for segment in relative_path.split('/').filter(|part| !part.is_empty()) {
+                segments.push(segment);
+            }
+        }
+        url.path().trim_start_matches('/').to_string()
     }
 
     fn url(&self, path: &str) -> String {
@@ -154,8 +184,63 @@ impl ApiClient {
         Self::decode_json_response(response).await
     }
 
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let response = self
+            .request(Method::GET, path)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await?;
+        let status = response.status();
+        tracing::debug!(path, status = %status, "received binary api response");
+        if status.is_success() {
+            return Ok(response.bytes().await?.to_vec());
+        }
+
+        let text = response.text().await?;
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            return Err(Self::parse_error_value(status, &value, &text));
+        }
+        Err(CliError::Api(format!(
+            "API Error {}: {}",
+            status,
+            text.trim()
+        )))
+    }
+
     pub async fn post<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
         let response = self.request(Method::POST, path).json(body).send().await?;
+        tracing::debug!(path, status = %response.status(), "received api response");
+        Self::decode_json_response(response).await
+    }
+
+    pub async fn post_with_headers<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        let mut req = self.request(Method::POST, path).json(body);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let response = req.send().await?;
+        tracing::debug!(path, status = %response.status(), "received api response");
+        Self::decode_json_response(response).await
+    }
+
+    pub async fn post_multipart<T: DeserializeOwned>(&self, path: &str, form: Form) -> Result<T> {
+        let response = self
+            .request(Method::POST, path)
+            .timeout(Duration::from_secs(300))
+            .multipart(form)
+            .send()
+            .await?;
+        tracing::debug!(path, status = %response.status(), "received multipart api response");
+        Self::decode_json_response(response).await
+    }
+
+    pub async fn put<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
+        let response = self.request(Method::PUT, path).json(body).send().await?;
         tracing::debug!(path, status = %response.status(), "received api response");
         Self::decode_json_response(response).await
     }
@@ -164,6 +249,61 @@ impl ApiClient {
         let response = self.request(Method::DELETE, path).send().await?;
         tracing::debug!(path, status = %response.status(), "received api response");
         Self::decode_empty_response(response).await
+    }
+
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self.request(Method::DELETE, path).send().await?;
+        tracing::debug!(path, status = %response.status(), "received api response");
+        Self::decode_json_response(response).await
+    }
+
+    pub async fn post_connect_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let response = self
+            .request(Method::POST, path)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        tracing::debug!(path, status = %status, "received connect-rpc response");
+
+        if status.is_success() {
+            let trimmed = text.trim();
+            let json_text = if trimmed.is_empty() { "{}" } else { trimmed };
+            return serde_json::from_str(json_text)
+                .map_err(|err| CliError::Api(format!("Failed to decode RPC response: {}", err)));
+        }
+
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            let code = value
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let message = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| text.trim());
+
+            if status == StatusCode::UNAUTHORIZED || code == "unauthenticated" {
+                return Err(CliError::Auth(message.to_string()));
+            }
+            if status == StatusCode::FORBIDDEN || code == "permission_denied" {
+                return Err(CliError::Api(format!("Permission denied: {}", message)));
+            }
+            return Err(CliError::Api(format!("RPC Error {}: {}", status, message)));
+        }
+
+        Err(CliError::Api(format!(
+            "RPC Error {}: {}",
+            status,
+            text.trim()
+        )))
     }
 }
 

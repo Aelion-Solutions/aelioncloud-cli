@@ -40,27 +40,33 @@ impl SecureStorage {
 
         #[cfg(not(windows))]
         {
-        let access_entry = Entry::new(SERVICE_NAME, &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX))
-        .expect("failed to create access token keyring entry");
-        let refresh_entry = Entry::new(SERVICE_NAME, &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX))
-        .expect("failed to create refresh token keyring entry");
-        let legacy_access_entry = Entry::new(
-            SERVICE_NAME,
-            &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
-        )
-        .expect("failed to create legacy access token keyring entry");
-        let legacy_refresh_entry = Entry::new(
-            SERVICE_NAME,
-            &format!("{}::{}", target, REFRESH_TOKEN_SUFFIX),
-        )
-        .expect("failed to create legacy refresh token keyring entry");
+            let access_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX),
+            )
+            .expect("failed to create access token keyring entry");
+            let refresh_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX),
+            )
+            .expect("failed to create refresh token keyring entry");
+            let legacy_access_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
+            )
+            .expect("failed to create legacy access token keyring entry");
+            let legacy_refresh_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", target, REFRESH_TOKEN_SUFFIX),
+            )
+            .expect("failed to create legacy refresh token keyring entry");
 
-        Self {
-            access_entry,
-            refresh_entry,
-            legacy_access_entry,
-            legacy_refresh_entry,
-        }
+            Self {
+                access_entry,
+                refresh_entry,
+                legacy_access_entry,
+                legacy_refresh_entry,
+            }
         }
 
         #[cfg(windows)]
@@ -68,7 +74,8 @@ impl SecureStorage {
             let base_path = secure_store_dir();
             Self {
                 access_path: base_path.join(format!("{}-{}.bin", storage_key, ACCESS_TOKEN_SUFFIX)),
-                refresh_path: base_path.join(format!("{}-{}.bin", storage_key, REFRESH_TOKEN_SUFFIX)),
+                refresh_path: base_path
+                    .join(format!("{}-{}.bin", storage_key, REFRESH_TOKEN_SUFFIX)),
             }
         }
     }
@@ -76,7 +83,11 @@ impl SecureStorage {
     pub fn get_access_token(&self) -> Result<Option<String>> {
         #[cfg(not(windows))]
         {
-        self.read_entry(&self.access_entry, &self.legacy_access_entry, "access token")
+            self.read_entry(
+                &self.access_entry,
+                &self.legacy_access_entry,
+                "access token",
+            )
         }
 
         #[cfg(windows)]
@@ -88,7 +99,11 @@ impl SecureStorage {
     pub fn get_refresh_token(&self) -> Result<Option<String>> {
         #[cfg(not(windows))]
         {
-        self.read_entry(&self.refresh_entry, &self.legacy_refresh_entry, "refresh token")
+            self.read_entry(
+                &self.refresh_entry,
+                &self.legacy_refresh_entry,
+                "refresh token",
+            )
         }
 
         #[cfg(windows)]
@@ -100,12 +115,12 @@ impl SecureStorage {
     pub fn set_access_token(&self, value: Option<&str>) -> Result<()> {
         #[cfg(not(windows))]
         {
-        self.write_entry(
-            &self.access_entry,
-            &self.legacy_access_entry,
-            value,
-            "access token",
-        )
+            self.write_entry(
+                &self.access_entry,
+                &self.legacy_access_entry,
+                value,
+                "access token",
+            )
         }
 
         #[cfg(windows)]
@@ -117,12 +132,12 @@ impl SecureStorage {
     pub fn set_refresh_token(&self, value: Option<&str>) -> Result<()> {
         #[cfg(not(windows))]
         {
-        self.write_entry(
-            &self.refresh_entry,
-            &self.legacy_refresh_entry,
-            value,
-            "refresh token",
-        )
+            self.write_entry(
+                &self.refresh_entry,
+                &self.legacy_refresh_entry,
+                value,
+                "refresh token",
+            )
         }
 
         #[cfg(windows)]
@@ -132,7 +147,12 @@ impl SecureStorage {
     }
 
     #[cfg(not(windows))]
-    fn read_entry(&self, entry: &Entry, legacy_entry: &Entry, label: &str) -> Result<Option<String>> {
+    fn read_entry(
+        &self,
+        entry: &Entry,
+        legacy_entry: &Entry,
+        label: &str,
+    ) -> Result<Option<String>> {
         match entry.get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => match legacy_entry.get_password() {
@@ -151,7 +171,13 @@ impl SecureStorage {
     }
 
     #[cfg(not(windows))]
-    fn write_entry(&self, entry: &Entry, legacy_entry: &Entry, value: Option<&str>, label: &str) -> Result<()> {
+    fn write_entry(
+        &self,
+        entry: &Entry,
+        legacy_entry: &Entry,
+        value: Option<&str>,
+        label: &str,
+    ) -> Result<()> {
         match value {
             Some(secret) => {
                 entry.set_password(secret).map_err(|err| {
@@ -184,16 +210,25 @@ impl SecureStorage {
         }
 
         let encrypted = fs::read(path).map_err(|err| {
-            CliError::Config(format!("Failed to read {} from secure storage: {}", label, err))
+            CliError::Config(format!(
+                "Failed to read {} from secure storage: {}",
+                label, err
+            ))
         })?;
 
         let decrypted = unprotect_bytes(&encrypted).map_err(|err| {
-            CliError::Config(format!("Failed to read {} from secure storage: {}", label, err))
+            CliError::Config(format!(
+                "Failed to read {} from secure storage: {}",
+                label, err
+            ))
         })?;
 
-        String::from_utf8(decrypted)
-            .map(Some)
-            .map_err(|err| CliError::Config(format!("Failed to decode {} from secure storage: {}", label, err)))
+        String::from_utf8(decrypted).map(Some).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to decode {} from secure storage: {}",
+                label, err
+            ))
+        })
     }
 
     #[cfg(windows)]
@@ -201,16 +236,25 @@ impl SecureStorage {
         if let Some(secret) = value {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
-                    CliError::Config(format!("Failed to prepare secure storage for {}: {}", label, err))
+                    CliError::Config(format!(
+                        "Failed to prepare secure storage for {}: {}",
+                        label, err
+                    ))
                 })?;
             }
 
             let encrypted = protect_bytes(secret.as_bytes()).map_err(|err| {
-                CliError::Config(format!("Failed to store {} in secure storage: {}", label, err))
+                CliError::Config(format!(
+                    "Failed to store {} in secure storage: {}",
+                    label, err
+                ))
             })?;
 
             fs::write(path, encrypted).map_err(|err| {
-                CliError::Config(format!("Failed to store {} in secure storage: {}", label, err))
+                CliError::Config(format!(
+                    "Failed to store {} in secure storage: {}",
+                    label, err
+                ))
             })?;
             return Ok(());
         }
@@ -272,7 +316,8 @@ fn protect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
         return Err("Windows DPAPI encryption failed".to_string());
     }
 
-    let encrypted = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
         LocalFree(output.pbData.cast());
     }
@@ -306,7 +351,8 @@ fn unprotect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
         return Err("Windows DPAPI decryption failed".to_string());
     }
 
-    let decrypted = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let decrypted =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
         LocalFree(output.pbData.cast());
     }

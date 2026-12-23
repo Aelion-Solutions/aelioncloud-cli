@@ -22,7 +22,9 @@ async fn login_with_password_uses_stub_cli_login_and_persists_session() {
         let config_path = temp_dir.path().join("config.json");
         let context = test_context(base_url.clone(), config_path.clone());
 
-        login(&context, Some(username), Some(password), None).await.unwrap();
+        login(&context, Some(username), Some(password), None)
+            .await
+            .unwrap();
 
         cleanup_config(config_path.as_path());
         return;
@@ -142,7 +144,12 @@ async fn whoami_uses_saved_bearer_token_against_stub_server() {
 
     let temp_dir = tempdir().unwrap();
     let config_path = temp_dir.path().join("config.json");
-    save_authenticated_config(config_path.as_path(), &server.uri(), AuthKind::Jwt, "stub-access-token");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
 
     let context = test_context(server.uri(), config_path.clone());
     whoami(&context).await.unwrap();

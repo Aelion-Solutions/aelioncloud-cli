@@ -30,8 +30,8 @@ fn decode_value_unwraps_success_envelope() {
 
 #[test]
 fn decode_value_accepts_raw_payloads() {
-    let parsed = ApiClient::decode_value::<Example>(StatusCode::OK, json!({ "value": "ok" }), "")
-        .unwrap();
+    let parsed =
+        ApiClient::decode_value::<Example>(StatusCode::OK, json!({ "value": "ok" }), "").unwrap();
 
     assert_eq!(
         parsed,
@@ -105,5 +105,27 @@ fn decode_value_reports_decode_failures_from_envelope_data() {
     )
     .unwrap_err();
 
-    assert!(error.to_string().contains("Failed to decode API response data"));
+    assert!(error
+        .to_string()
+        .contains("Failed to decode API response data"));
+}
+
+#[test]
+fn build_query_path_encodes_query_values() {
+    let path = ApiClient::build_query_path(
+        "/api/servers/srv_1/files",
+        &[("path", "plugins/my config.yml".to_string())],
+    )
+    .unwrap();
+
+    assert_eq!(
+        path,
+        "/api/servers/srv_1/files?path=plugins%2Fmy+config.yml"
+    );
+}
+
+#[test]
+fn encode_path_segments_preserves_slashes_and_encodes_spaces() {
+    let encoded = ApiClient::encode_path_segments("plugins/My Plugin/config.yml");
+    assert_eq!(encoded, "plugins/My%20Plugin/config.yml");
 }

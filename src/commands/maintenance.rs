@@ -2,7 +2,9 @@ use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::{JobCleanupResult, JobInfo};
-use crate::utils::{create_spinner, format_date, print_json, print_section, print_success, truncate};
+use crate::utils::{
+    create_spinner, format_date, print_json, print_section, print_success, truncate,
+};
 use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
@@ -79,7 +81,9 @@ pub async fn cleanup(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Cleaning up jobs...");
 
     let client = ApiClient::new(config);
-    let result: JobCleanupResult = client.post("/api/jobs/cleanup", &serde_json::json!({})).await?;
+    let result: JobCleanupResult = client
+        .post("/api/jobs/cleanup", &serde_json::json!({}))
+        .await?;
 
     spinner.finish_and_clear();
 
@@ -88,7 +92,12 @@ pub async fn cleanup(context: &CommandContext) -> Result<()> {
         return Ok(());
     }
 
-    print_success(&result.message);
+    print_success(
+        result
+            .message
+            .as_deref()
+            .unwrap_or(&format!("Cleaned up {} old jobs", result.count)),
+    );
     Ok(())
 }
 

@@ -102,6 +102,7 @@ pub fn not_implemented(
     )))
 }
 
+#[cfg(test)]
 pub fn dry_run_or_not_implemented(
     context: &CommandContext,
     command: &str,

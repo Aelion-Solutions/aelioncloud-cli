@@ -1,8 +1,7 @@
 {
-  "repo": "I:\\InfiniteAether\\Projects\\aelion-cloud",
-  "ref": "WORKTREE",
+  "repo": "https://github.com/Aelion-Solutions/aelion-cloud.git",
+  "ref": "6f5b138f3f013eca5d13eadb8676ec4b54128fe4",
   "resolvedRef": "6f5b138f3f013eca5d13eadb8676ec4b54128fe4",
   "sourcePath": "shared/sdk/cli",
   "syncedAtUtc": "2026-05-01T10:46:36.6645900Z"
 }
-

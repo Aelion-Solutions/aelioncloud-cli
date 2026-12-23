@@ -1,12 +1,16 @@
 use crate::api::ApiClient;
-use crate::cli::CommandContext;
-use crate::error::Result;
-use crate::types::Node;
+use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs};
+use crate::error::{CliError, Result};
+use crate::types::{
+    CreateNodeRequest, CreateNodeResources, DaemonHealthResult, Node, NodeConnectionsStatus,
+    NodeRegistrationToken,
+};
 use crate::utils::{
-    create_spinner, format_bytes, format_date, format_status, print_error, print_json,
-    print_section, truncate,
+    create_spinner, format_bytes, format_date, format_status, print_info, print_json,
+    print_section, print_success, truncate,
 };
 use colored::Colorize;
+use dialoguer::Confirm;
 use prettytable::{row, Table};
 
 pub async fn list(context: &CommandContext) -> Result<()> {
@@ -25,7 +29,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     }
 
     if nodes.is_empty() {
-        print_error("No nodes found");
+        print_info("No nodes found");
         return Ok(());
     }
 
@@ -38,14 +42,21 @@ pub async fn list(context: &CommandContext) -> Result<()> {
         "Status".cyan(),
         "Host".cyan(),
         "Memory".cyan(),
+        "Ports".cyan(),
         "Last Seen".cyan()
     ]);
 
     for node in nodes {
+        let port_range = match (node.port_range_start, node.port_range_end) {
+            (Some(start), Some(end)) if start > 0.0 && end > 0.0 => {
+                format!("{}-{}", start as i64, end as i64)
+            }
+            _ => "N/A".bright_black().to_string(),
+        };
         table.add_row(row![
-            truncate(&node.id, 8).bright_black(),
+            truncate(&node.id, 10).bright_black(),
             node.name,
-            format_status(&node.status),
+            format_status(node.effective_status()),
             node.hostname
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
             node.resources
@@ -53,6 +64,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
                 .and_then(|resources| resources.memory)
                 .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
+            port_range,
             node.last_heartbeat
                 .as_ref()
                 .map(|d| format_date(d))
@@ -89,7 +101,7 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     println!(
         "  {:<14} {}",
         "Status:".bright_black(),
-        format_status(&node.status)
+        format_status(node.effective_status())
     );
     println!(
         "  {:<14} {}",
@@ -103,19 +115,31 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
         node.hostname
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
-    println!(
-        "  {:<14} {}",
-        "Port:".bright_black(),
-        node.port
-            .map(|p: f64| (p as i64).to_string())
-            .unwrap_or_else(|| "N/A".bright_black().to_string())
-    );
+    if let (Some(start), Some(end)) = (node.port_range_start, node.port_range_end) {
+        println!(
+            "  {:<14} {}-{}",
+            "Port Range:".bright_black(),
+            start as i64,
+            end as i64
+        );
+    } else if let Some(port) = node.port {
+        println!("  {:<14} {}", "Port:".bright_black(), port as i64);
+    }
     println!(
         "  {:<14} {}",
         "Connected:".bright_black(),
         node.is_connected
             .map(|connected| if connected { "Yes" } else { "No" }.to_string())
             .unwrap_or_else(|| "Unknown".to_string())
+    );
+    println!(
+        "  {:<14} {}",
+        "Draining:".bright_black(),
+        if node.is_draining.unwrap_or(false) {
+            "Yes".yellow().to_string()
+        } else {
+            "No".to_string()
+        }
     );
     println!(
         "  {:<14} {}",
@@ -128,10 +152,19 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
     println!(
         "  {:<14} {}",
+        "Disk:".bright_black(),
+        node.resources
+            .as_ref()
+            .and_then(|resources| resources.disk)
+            .map(|disk| format_bytes((disk * 1024.0 * 1024.0) as i64))
+            .unwrap_or_else(|| "N/A".bright_black().to_string())
+    );
+    println!(
+        "  {:<14} {}",
         "CPU Cores:".bright_black(),
         node.resources
             .as_ref()
-            .and_then(|resources| resources.cpu_cores)
+            .and_then(|resources| resources.cpu_cores.or(resources.cpu))
             .map(|cores: f64| (cores as i64).to_string())
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
@@ -152,67 +185,330 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn health(context: &CommandContext, id: &str) -> Result<()> {
-    let config = context.require_auth()?;
+pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<()> {
+    if args.memory < 512 {
+        return Err(CliError::Config(
+            "Memory must be at least 512 MB".to_string(),
+        ));
+    }
+    if args.disk < 1024 {
+        return Err(CliError::Config(
+            "Disk must be at least 1024 MB".to_string(),
+        ));
+    }
 
+    let request = CreateNodeRequest {
+        name: args.name.clone(),
+        hostname: args.hostname.clone(),
+        resources: CreateNodeResources {
+            memory: args.memory,
+            disk: args.disk,
+        },
+        location: args.location.clone(),
+        tags: args.tags.clone(),
+    };
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "nodes.create",
+            "payload": request,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
-        format!("Fetching health for node {}...", id),
+        format!("Creating node '{}'...", args.name),
     );
 
     let client = ApiClient::new(config);
-    let node: Node = client.get(&format!("/api/nodes/{}", id)).await?;
+    let created: Node = client.post("/api/nodes", &request).await?;
 
     spinner.finish_and_clear();
 
     if context.json_output() {
-        print_json(&node);
+        print_json(&created);
         return Ok(());
     }
 
-    print_section("Node Health");
+    print_success(&format!(
+        "Node '{}' created (ID: {})",
+        created.name, created.id
+    ));
+    print_info(&format!(
+        "Generate a registration token with: aecli nodes token {}",
+        created.id
+    ));
+    Ok(())
+}
+
+pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<()> {
+    let mut payload = serde_json::Map::new();
+    if let Some(name) = &args.name {
+        payload.insert("name".to_string(), serde_json::json!(name));
+    }
+    if let Some(hostname) = &args.hostname {
+        payload.insert("hostname".to_string(), serde_json::json!(hostname));
+    }
+    if let Some(location) = &args.location {
+        payload.insert("location".to_string(), serde_json::json!(location));
+    }
+    if let Some(status) = &args.status {
+        payload.insert("status".to_string(), serde_json::json!(status));
+    }
+    if args.memory.is_some() || args.disk.is_some() {
+        let mut resources = serde_json::Map::new();
+        if let Some(memory) = args.memory {
+            resources.insert("memory".to_string(), serde_json::json!(memory));
+        }
+        if let Some(disk) = args.disk {
+            resources.insert("disk".to_string(), serde_json::json!(disk));
+        }
+        payload.insert(
+            "resources".to_string(),
+            serde_json::Value::Object(resources),
+        );
+    }
+    if let Some(port_start) = args.port_start {
+        payload.insert("portRangeStart".to_string(), serde_json::json!(port_start));
+    }
+    if let Some(port_end) = args.port_end {
+        payload.insert("portRangeEnd".to_string(), serde_json::json!(port_end));
+    }
+    if let Some(max_ram) = args.max_ram {
+        payload.insert("maxAllocatableRam".to_string(), serde_json::json!(max_ram));
+    }
+    if let Some(max_disk) = args.max_disk {
+        payload.insert(
+            "maxAllocatableDisk".to_string(),
+            serde_json::json!(max_disk),
+        );
+    }
+    if let Some(max_cores) = args.max_cores {
+        payload.insert(
+            "maxAllocatableCores".to_string(),
+            serde_json::json!(max_cores),
+        );
+    }
+    if let Some(reserved_ram) = args.reserved_ram {
+        payload.insert("reservedRam".to_string(), serde_json::json!(reserved_ram));
+    }
+    if let Some(reserved_disk) = args.reserved_disk {
+        payload.insert("reservedDisk".to_string(), serde_json::json!(reserved_disk));
+    }
+    if let Some(reserved_cores) = args.reserved_cores {
+        payload.insert(
+            "reservedCores".to_string(),
+            serde_json::json!(reserved_cores),
+        );
+    }
+    if !args.tags.is_empty() {
+        payload.insert("tags".to_string(), serde_json::json!(args.tags));
+    }
+
+    if payload.is_empty() {
+        return Err(CliError::Config(
+            "Provide at least one field to update".to_string(),
+        ));
+    }
+
+    let body = serde_json::Value::Object(payload);
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "nodes.update",
+            "id": args.id,
+            "payload": body,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating node {}...", args.id),
+    );
+
+    let client = ApiClient::new(config);
+    let updated: Node = client
+        .put(&format!("/api/nodes/{}", args.id), &body)
+        .await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&updated);
+        return Ok(());
+    }
+
+    print_success(&format!("Node '{}' updated", updated.name));
+    Ok(())
+}
+
+pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "nodes.delete",
+            "id": id,
+        }));
+        return Ok(());
+    }
+
+    if !force && !context.skip_confirmations() {
+        let confirmed = Confirm::new()
+            .with_prompt(format!("Are you sure you want to delete node {}?", id))
+            .default(false)
+            .interact()
+            .unwrap_or(false);
+        if !confirmed {
+            return Ok(());
+        }
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Deleting node {}...", id),
+    );
+
+    let client = ApiClient::new(config);
+    client.delete(&format!("/api/nodes/{}", id)).await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
+    } else {
+        print_success(&format!("Node {} deleted", id));
+    }
+    Ok(())
+}
+
+pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "nodes.token",
+            "id": id,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Generating registration token for node {}...", id),
+    );
+
+    let client = ApiClient::new(config);
+    let result: NodeRegistrationToken = client
+        .post(
+            &format!("/api/nodes/{}/registration-token", id),
+            &serde_json::json!({}),
+        )
+        .await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&result);
+        return Ok(());
+    }
+
+    print_success("Registration token generated");
+    println!();
+    println!("  {:<14} {}", "Token:".bright_black(), result.token.bold());
+    if let Some(expires_at) = &result.expires_at {
+        println!(
+            "  {:<14} {}",
+            "Expires At:".bright_black(),
+            format_date(expires_at)
+        );
+    }
+    if let Some(instructions) = &result.instructions {
+        println!("  {:<14} {}", "Next Step:".bright_black(), instructions);
+    }
+    println!();
+    Ok(())
+}
+
+pub async fn health(context: &CommandContext, id: &str, deep: bool) -> Result<()> {
+    let config = context.require_auth()?;
+
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Running live daemon health check on node {}...", id),
+    );
+
+    let client = ApiClient::new(config);
+    let result: DaemonHealthResult = client
+        .post(
+            &format!("/api/nodes/{}/daemon-health", id),
+            &serde_json::json!({ "deep": deep }),
+        )
+        .await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&result);
+        return Ok(());
+    }
+
+    print_section("Node Daemon Health");
     println!();
     println!(
         "  {:<14} {}",
-        "Status:".bright_black(),
-        format_status(&node.status)
+        "Healthy:".bright_black(),
+        if result.healthy {
+            "HEALTHY".green().bold().to_string()
+        } else {
+            "UNHEALTHY".red().bold().to_string()
+        }
     );
-    println!(
-        "  {:<14} {}",
-        "Connected:".bright_black(),
-        node.is_connected
-            .map(|connected| if connected { "Yes" } else { "No" })
-            .unwrap_or("Unknown")
-    );
-    println!(
-        "  {:<14} {}",
-        "Draining:".bright_black(),
-        if node.status.eq_ignore_ascii_case("maintenance") { "Yes" } else { "No" }
-    );
-    println!(
-        "  {:<14} {}",
-        "Heartbeat:".bright_black(),
-        node.last_heartbeat
-            .as_deref()
-            .map(format_date)
-            .unwrap_or_else(|| "Never".bright_black().to_string())
-    );
-    println!(
-        "  {:<14} {}",
-        "Host:".bright_black(),
-        node.hostname
-            .unwrap_or_else(|| "N/A".bright_black().to_string())
-    );
-    println!(
-        "  {:<14} {}",
-        "Memory:".bright_black(),
-        node.resources
-            .as_ref()
-            .and_then(|resources| resources.memory)
-            .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
-            .unwrap_or_else(|| "N/A".bright_black().to_string())
-    );
+    if let Some(checks) = result.checks.as_object() {
+        for (name, value) in checks {
+            println!("  {:<14} {}", format!("{}:", name).bright_black(), value);
+        }
+    }
     println!();
+    Ok(())
+}
+
+pub async fn connections(context: &CommandContext) -> Result<()> {
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        "Fetching node connection status...",
+    );
+
+    let client = ApiClient::new(config);
+    let status: NodeConnectionsStatus = client.get("/api/nodes/connections/status").await?;
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&status);
+        return Ok(());
+    }
+
+    print_section(&format!("Connected Nodes ({})", status.total_connected));
+
+    if status.connections.is_empty() {
+        print_info("No daemons currently connected");
+        return Ok(());
+    }
+
+    let mut table = Table::new();
+    table.add_row(row!["Node ID".cyan(), "Last Heartbeat".cyan()]);
+    for entry in status.connections {
+        table.add_row(row![entry.node_id, format_date(&entry.last_heartbeat)]);
+    }
+    table.printstd();
     Ok(())
 }
 

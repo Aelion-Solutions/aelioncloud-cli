@@ -2,6 +2,7 @@ use crate::error::{CliError, Result};
 use crate::secure_storage::SecureStorage;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,17 @@ pub enum AuthKind {
     #[default]
     Jwt,
     ApiKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ProfileConfig {
+    pub host: String,
+    #[serde(default)]
+    pub auth_kind: AuthKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -27,6 +39,12 @@ pub struct Config {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+    #[serde(skip)]
+    pub selected_profile: Option<String>,
 }
 
 impl Config {
@@ -48,6 +66,24 @@ impl Config {
 
     pub fn resolved_path(path: Option<&Path>) -> Result<PathBuf> {
         Self::resolve_path(path)
+    }
+
+    pub fn validate_profile_name(name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(CliError::Config(
+                "Profile name must be 1 to 64 characters long".to_string(),
+            ));
+        }
+        if !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+        {
+            return Err(CliError::Config(
+                "Profile name may only contain letters, digits, '-', '_', and '.'".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_parent_dir(path: &Path) -> Result<()> {
@@ -115,6 +151,10 @@ impl Config {
         Ok(normalized)
     }
 
+    pub fn normalize_host_url(host: &str) -> Result<String> {
+        Self::normalize_host(host)
+    }
+
     fn apply_security_permissions(path: &Path) -> Result<()> {
         #[cfg(unix)]
         {
@@ -168,9 +208,53 @@ impl Config {
         Ok(())
     }
 
-    pub fn load_with_path(path: Option<&Path>) -> Result<Self> {
+    pub fn override_host_and_reload_tokens(&mut self, host: &str, path: &Path) -> Result<()> {
+        let normalized = Self::normalize_host(host)?;
+        if normalized != self.host {
+            self.host = normalized;
+            self.load_secure_tokens(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_raw_with_path(path: Option<&Path>) -> Result<Self> {
         let path = Self::resolve_path(path)?;
         if !path.exists() {
+            return Ok(Self {
+                host: Self::default_host(),
+                ..Default::default()
+            });
+        }
+
+        let content = fs::read_to_string(&path)?;
+        let mut config: Config = serde_json::from_str(&content)?;
+        if config.host.trim().is_empty() {
+            config.host = Self::default_host();
+        }
+        config.host = Self::normalize_host(&config.host)?;
+        for profile in config.profiles.values_mut() {
+            if !profile.host.trim().is_empty() {
+                profile.host = Self::normalize_host(&profile.host)?;
+            }
+        }
+        Ok(config)
+    }
+
+    #[cfg(test)]
+    pub fn load_with_path(path: Option<&Path>) -> Result<Self> {
+        Self::load_with_profile(path, None)
+    }
+
+    pub fn load_with_profile(path: Option<&Path>, requested_profile: Option<&str>) -> Result<Self> {
+        let path = Self::resolve_path(path)?;
+        if !path.exists() {
+            if let Some(name) = requested_profile {
+                Self::validate_profile_name(name)?;
+                return Err(CliError::Config(format!(
+                    "Profile '{}' not found. Add it with 'aecli context add {} <url>'.",
+                    name, name
+                )));
+            }
             let mut config = Self {
                 host: Self::default_host(),
                 ..Default::default()
@@ -185,37 +269,158 @@ impl Config {
             config.host = Self::default_host();
         }
         config.host = Self::normalize_host(&config.host)?;
+        for profile in config.profiles.values_mut() {
+            if !profile.host.trim().is_empty() {
+                profile.host = Self::normalize_host(&profile.host)?;
+            }
+        }
 
         let legacy_token = config.token.take();
         let legacy_refresh_token = config.refresh_token.take();
         let had_legacy_token = legacy_token.is_some();
         let had_legacy_refresh_token = legacy_refresh_token.is_some();
 
+        if let Some(name) = requested_profile {
+            Self::validate_profile_name(name)?;
+            let profile = config.profiles.get(name).cloned().ok_or_else(|| {
+                CliError::Config(format!(
+                    "Profile '{}' not found. Add it with 'aecli context add {} <url>'.",
+                    name, name
+                ))
+            })?;
+            config.selected_profile = Some(name.to_string());
+            config.apply_profile(&profile);
+        } else if let Some(active_name) = config.active_profile.clone() {
+            if let Some(profile) = config.profiles.get(&active_name).cloned() {
+                config.selected_profile = Some(active_name);
+                config.apply_profile(&profile);
+            }
+        }
+
         config.load_secure_tokens(path.as_path())?;
 
-        if config.token.is_none() && legacy_token.is_some() {
-            config.token = legacy_token;
-        }
-
-        if config.refresh_token.is_none() && legacy_refresh_token.is_some() {
-            config.refresh_token = legacy_refresh_token;
-        }
-
-        if had_legacy_token || had_legacy_refresh_token {
-            config.save_with_path(Some(path.as_path()))?;
+        if config.selected_profile.is_none() {
+            if config.token.is_none() && legacy_token.is_some() {
+                config.token = legacy_token;
+            }
+            if config.refresh_token.is_none() && legacy_refresh_token.is_some() {
+                config.refresh_token = legacy_refresh_token;
+            }
+            if had_legacy_token || had_legacy_refresh_token {
+                config.save_with_path(Some(path.as_path()))?;
+            }
         }
 
         Ok(config)
     }
 
-    pub fn save_with_path(&self, path: Option<&Path>) -> Result<()> {
-        let path = path
-            .map(|value| value.to_path_buf())
-            .unwrap_or(Self::home_config_path()?);
+    fn apply_profile(&mut self, profile: &ProfileConfig) {
+        self.host = profile.host.clone();
+        self.auth_kind = profile.auth_kind;
+        self.user_id = profile.user_id.clone();
+        self.username = profile.username.clone();
+    }
+
+    pub fn upsert_profile(&mut self, name: &str, host: &str, activate: bool) -> Result<()> {
+        Self::validate_profile_name(name)?;
+        let normalized_host = Self::normalize_host(host)?;
+
+        let entry = self
+            .profiles
+            .entry(name.to_string())
+            .or_insert_with(|| ProfileConfig {
+                host: normalized_host.clone(),
+                ..Default::default()
+            });
+        entry.host = normalized_host.clone();
+
+        if activate {
+            self.active_profile = Some(name.to_string());
+            self.selected_profile = Some(name.to_string());
+            let cloned = entry.clone();
+            self.apply_profile(&cloned);
+        }
+
+        Ok(())
+    }
+
+    pub fn set_active_profile(&mut self, name: &str) -> Result<()> {
+        Self::validate_profile_name(name)?;
+        let profile = self.profiles.get(name).cloned().ok_or_else(|| {
+            CliError::Config(format!(
+                "Profile '{}' not found. Add it with 'aecli context add {} <url>'.",
+                name, name
+            ))
+        })?;
+        self.active_profile = Some(name.to_string());
+        self.selected_profile = Some(name.to_string());
+        self.apply_profile(&profile);
+        Ok(())
+    }
+
+    pub fn remove_profile_with_path(&mut self, name: &str, path: Option<&Path>) -> Result<()> {
+        Self::validate_profile_name(name)?;
+        let path = Self::resolve_path(path)?;
+        let removed = self
+            .profiles
+            .remove(name)
+            .ok_or_else(|| CliError::Config(format!("Profile '{}' not found.", name)))?;
+
+        let key = Self::profile_storage_key(Some(name), &removed.host, path.as_path())?;
+        let storage = SecureStorage::new(&key);
+        storage.set_access_token(None)?;
+        storage.set_refresh_token(None)?;
+
+        if self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+            self.selected_profile = None;
+            self.auth_kind = AuthKind::Jwt;
+            self.user_id = None;
+            self.username = None;
+            self.token = None;
+            self.refresh_token = None;
+        }
+
+        self.save_metadata_with_path(Some(path.as_path()))
+    }
+
+    pub fn save_metadata_with_path(&self, path: Option<&Path>) -> Result<()> {
+        let path = Self::resolve_path(path)?;
         let mut normalized = self.clone();
         normalized.host = Self::normalize_host(&normalized.host)?;
         normalized.token = None;
         normalized.refresh_token = None;
+        let content = serde_json::to_string_pretty(&normalized)?;
+        Self::atomic_write(&path, &content)?;
+        Ok(())
+    }
+
+    pub fn save_with_path(&self, path: Option<&Path>) -> Result<()> {
+        let path = Self::resolve_path(path)?;
+        let mut normalized = self.clone();
+        normalized.host = Self::normalize_host(&normalized.host)?;
+        normalized.token = None;
+        normalized.refresh_token = None;
+
+        if let Some(selected) = &self.selected_profile {
+            let updated_profile = ProfileConfig {
+                host: normalized.host.clone(),
+                auth_kind: self.auth_kind,
+                user_id: self.user_id.clone(),
+                username: self.username.clone(),
+            };
+            normalized
+                .profiles
+                .insert(selected.clone(), updated_profile);
+
+            if let Some(active) = &normalized.active_profile {
+                if active != selected {
+                    if let Some(active_profile) = normalized.profiles.get(active).cloned() {
+                        normalized.apply_profile(&active_profile);
+                    }
+                }
+            }
+        }
 
         let content = serde_json::to_string_pretty(&normalized)?;
         Self::atomic_write(&path, &content)?;
@@ -241,25 +446,46 @@ impl Config {
 
     pub fn clear_with_path(&mut self, path: Option<&Path>) -> Result<()> {
         let host = self.host.clone();
+        let active_profile = self.active_profile.clone();
+        let profiles = self.profiles.clone();
+        let selected_profile = self.selected_profile.clone();
+
         *self = Config {
             host,
+            active_profile,
+            profiles,
+            selected_profile,
             ..Default::default()
         };
         self.save_with_path(path)
     }
 
-    pub fn secure_storage_key(&self, path: &Path) -> Result<String> {
+    pub fn profile_storage_key(profile: Option<&str>, host: &str, path: &Path) -> Result<String> {
         let resolved_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
             std::env::current_dir()?.join(path)
         };
+        let normalized_host = Self::normalize_host(host)?;
+        let normalized_path = resolved_path.to_string_lossy().replace('\\', "/");
 
-        Ok(format!(
-            "{}::{}",
-            Self::normalize_host(&self.host)?,
-            resolved_path.to_string_lossy().replace('\\', "/")
-        ))
+        match profile {
+            Some(name) => Ok(format!(
+                "profile::{}::{}::{}",
+                name, normalized_host, normalized_path
+            )),
+            None => Ok(format!("{}::{}", normalized_host, normalized_path)),
+        }
+    }
+
+    pub fn profile_has_token(name: &str, host: &str, path: &Path) -> Result<bool> {
+        let key = Self::profile_storage_key(Some(name), host, path)?;
+        let storage = SecureStorage::new(&key);
+        Ok(storage.get_access_token()?.is_some())
+    }
+
+    pub fn secure_storage_key(&self, path: &Path) -> Result<String> {
+        Self::profile_storage_key(self.selected_profile.as_deref(), &self.host, path)
     }
 
     fn load_secure_tokens(&mut self, path: &Path) -> Result<()> {

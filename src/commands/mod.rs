@@ -1,12 +1,20 @@
 pub mod api_keys;
+pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod console;
+pub mod context;
+pub mod files;
+pub mod groups;
 pub mod logs;
 pub mod maintenance;
 pub mod nodes;
 pub mod servers;
 pub mod sessions;
+pub mod settings;
+pub mod setup;
 pub mod system;
+pub mod templates;
 pub mod users;
 
 #[cfg(test)]

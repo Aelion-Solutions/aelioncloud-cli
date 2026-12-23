@@ -10,8 +10,10 @@ mod utils;
 
 use clap::Parser;
 use cli::{
-    ApiKeyCommands, Cli, CommandContext, Commands, ConsoleCommands, LogsCommands,
-    MaintenanceCommands, NodesCommands, ServersCommands, SessionsCommands, UsersCommands,
+    ApiKeyCommands, AuditCommands, BackupsCommands, Cli, CommandContext, Commands, ConsoleCommands,
+    ContextCommands, FilesCommands, GroupsCommands, LogsCommands, MaintenanceCommands,
+    NodesCommands, ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands,
+    SetupCommands, TemplatesCommands, UsersCommands,
 };
 use commands::*;
 use error::CliError;
@@ -34,6 +36,19 @@ async fn main() {
     let context = CommandContext::new(cli.global.clone());
 
     let result = match cli.command {
+        Commands::Context(cmd) => match cmd {
+            ContextCommands::List => context::list(&context).await,
+            ContextCommands::Add {
+                name,
+                host,
+                activate,
+            } => context::add(&context, &name, host, activate).await,
+            ContextCommands::Use { name } => context::use_profile(&context, &name).await,
+            ContextCommands::Remove { name, force } => {
+                context::remove(&context, &name, force).await
+            }
+            ContextCommands::Show { name } => context::show(&context, name).await,
+        },
         Commands::Login(args) => {
             auth::login(&context, args.username, args.password, args.api_key).await
         }
@@ -49,15 +64,99 @@ async fn main() {
             UsersCommands::Get { id } => users::get(&context, &id).await,
         },
         Commands::Servers(cmd) => match cmd {
-            ServersCommands::Create(args) => {
-                servers::create(&context, &args.name, &args.image, &args.size).await
-            }
-            ServersCommands::List => servers::list(&context).await,
+            ServersCommands::Create(args) => servers::create(&context, &args).await,
+            ServersCommands::List(args) => servers::list_filtered(&context, &args).await,
             ServersCommands::Get { id } => servers::get(&context, &id).await,
             ServersCommands::Start { id } => servers::start(&context, &id).await,
             ServersCommands::Stop { id } => servers::stop(&context, &id).await,
             ServersCommands::Restart { id } => servers::restart(&context, &id).await,
+            ServersCommands::Kill { id } => servers::kill(&context, &id).await,
+            ServersCommands::Command { id, command } => {
+                servers::command(&context, &id, &command).await
+            }
+            ServersCommands::ProxyChildren(sub) => match sub {
+                ProxyChildrenCommands::List { proxy_id } => {
+                    servers::proxy_children_list(&context, &proxy_id).await
+                }
+                ProxyChildrenCommands::Attach {
+                    proxy_id,
+                    child_id,
+                    role,
+                    config_name,
+                } => {
+                    servers::proxy_children_attach(
+                        &context,
+                        &proxy_id,
+                        &child_id,
+                        role,
+                        config_name,
+                    )
+                    .await
+                }
+                ProxyChildrenCommands::Detach {
+                    proxy_id,
+                    child_id,
+                    force,
+                } => servers::proxy_children_detach(&context, &proxy_id, &child_id, force).await,
+                ProxyChildrenCommands::Resync { proxy_id } => {
+                    servers::proxy_children_resync(&context, &proxy_id).await
+                }
+            },
             ServersCommands::Delete { id, force } => servers::delete(&context, &id, force).await,
+        },
+        Commands::Templates(cmd) => match cmd {
+            TemplatesCommands::List => templates::list(&context).await,
+            TemplatesCommands::Get { id } => templates::get(&context, &id).await,
+            TemplatesCommands::Create(args) => templates::create(&context, &args).await,
+            TemplatesCommands::Delete { id, force } => {
+                templates::delete(&context, &id, force).await
+            }
+            TemplatesCommands::UploadZip {
+                id,
+                zip_path,
+                clear,
+            } => templates::upload_zip(&context, &id, &zip_path, clear).await,
+            TemplatesCommands::Entrypoint { id, jar, clear } => {
+                templates::entrypoint(&context, &id, jar, clear).await
+            }
+            TemplatesCommands::Sync { id, all, nodes } => {
+                templates::sync(&context, &id, all, &nodes).await
+            }
+        },
+        Commands::Groups(cmd) => match cmd {
+            GroupsCommands::List => groups::list(&context).await,
+            GroupsCommands::Get { id } => groups::get(&context, &id).await,
+            GroupsCommands::Create(args) => groups::create(&context, &args).await,
+            GroupsCommands::Update(args) => groups::update(&context, &args).await,
+            GroupsCommands::Scale(args) => groups::scale(&context, &args).await,
+            GroupsCommands::Delete { id, force } => groups::delete(&context, &id, force).await,
+        },
+        Commands::Files(cmd) => match cmd {
+            FilesCommands::List { target, path } => files::list(&context, &target, path).await,
+            FilesCommands::Read { target, path } => files::read(&context, &target, &path).await,
+            FilesCommands::Write {
+                target,
+                path,
+                content,
+                file,
+                stdin,
+            } => files::write(&context, &target, &path, content, file, stdin).await,
+            FilesCommands::Upload {
+                target,
+                local_path,
+                remote_dir,
+            } => files::upload(&context, &target, &local_path, remote_dir).await,
+            FilesCommands::Download {
+                target,
+                remote_path,
+                output,
+            } => files::download(&context, &target, &remote_path, output).await,
+            FilesCommands::Delete {
+                target,
+                path,
+                force,
+            } => files::delete(&context, &target, &path, force).await,
+            FilesCommands::Mkdir { target, path } => files::mkdir(&context, &target, &path).await,
         },
         Commands::ApiKeys(cmd) => match cmd {
             ApiKeyCommands::List => api_keys::list(&context).await,
@@ -75,7 +174,39 @@ async fn main() {
         Commands::Nodes(cmd) => match cmd {
             NodesCommands::List => nodes::list(&context).await,
             NodesCommands::Get { id } => nodes::get(&context, &id).await,
-            NodesCommands::Health { id } => nodes::health(&context, &id).await,
+            NodesCommands::Create(args) => nodes::create(&context, &args).await,
+            NodesCommands::Update(args) => nodes::update(&context, &args).await,
+            NodesCommands::Delete { id, force } => nodes::delete(&context, &id, force).await,
+            NodesCommands::Token { id } => nodes::token(&context, &id).await,
+            NodesCommands::Health { id, deep } => nodes::health(&context, &id, deep).await,
+            NodesCommands::Connections => nodes::connections(&context).await,
+        },
+        Commands::Settings(cmd) => match cmd {
+            SettingsCommands::List { category } => settings::list(&context, category).await,
+            SettingsCommands::Get { key } => settings::get(&context, &key).await,
+            SettingsCommands::Set { key, value, string } => {
+                settings::set(&context, &key, &value, string).await
+            }
+        },
+        Commands::Setup(cmd) => match cmd {
+            SetupCommands::Status => setup::status(&context).await,
+            SetupCommands::Complete(args) => setup::complete(&context, &args).await,
+        },
+        Commands::Audit(cmd) => match cmd {
+            AuditCommands::List(args) => audit::list(&context, &args).await,
+        },
+        Commands::Backups(cmd) => match cmd {
+            BackupsCommands::List { server } => backups::list(&context, &server).await,
+            BackupsCommands::Create(args) => backups::create(&context, &args).await,
+            BackupsCommands::Restore(args) => backups::restore(&context, &args).await,
+            BackupsCommands::Delete {
+                server,
+                snapshot_id,
+                force,
+            } => backups::delete(&context, &server, &snapshot_id, force).await,
+            BackupsCommands::PanelExport { output } => {
+                backups::panel_export(&context, output.as_deref()).await
+            }
         },
         Commands::Console(cmd) => match cmd {
             ConsoleCommands::Attach { id } => console::attach(&context, &id).await,
