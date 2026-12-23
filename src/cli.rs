@@ -477,7 +477,7 @@ pub enum TemplatesCommands {
     Get { id: String },
 
     /// Create a new template
-    Create(TemplateCreateArgs),
+    Create(Box<TemplateCreateArgs>),
 
     /// Delete a template
     #[command(alias = "rm")]
