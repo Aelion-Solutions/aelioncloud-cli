@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const HELP_ABOUT: &str = concat!(
     "Aelion Cloud CLI - Command-line interface for Aelion Cloud management\n",
     "Version: ",
-    env!("CARGO_PKG_VERSION"),
+    env!("AELION_BUILD_VERSION"),
     " | Release: ",
     env!("AELION_RELEASE_TYPE")
 );

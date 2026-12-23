@@ -1,8 +1,8 @@
 name: Release
 
-# release-please opens a Release PR on main after CI passes.
-# Merging the Release PR creates the tag + GitHub Release, then this workflow
-# builds cross-platform archives, SHA256SUMS.txt, and provenance attestations.
+# Automatically tags vMAJOR.MINOR.<commit-count> and publishes cross-platform archives,
+# SHA256SUMS.txt, and provenance attestations after every green push to main.
+# To start a new minor/major line, tag v<MAJOR>.<MINOR>.0 and update version in Cargo.toml.
 
 on:
   workflow_run:
@@ -12,66 +12,59 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional existing git tag to rebuild and upload assets for (e.g. v0.1.0)"
+        description: "Optional existing git tag to rebuild and upload assets for (e.g. v0.1.36)"
         required: false
         default: ""
         type: string
 
 permissions:
   contents: write
-  pull-requests: write
   id-token: write
   attestations: write
 
+concurrency:
+  group: cli-release-${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
+  cancel-in-progress: false
+
 jobs:
-  release-please:
-    if: >-
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
-      (github.event_name == 'workflow_dispatch' && inputs.tag == '')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      releases_created: ${{ steps.release.outputs.releases_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - name: Generate Aelion Bot token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Run release-please
-        id: release
-        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          config-file: .github/release-please-config.json
-          manifest-file: .github/release-please-manifest.json
-          target-branch: main
-
   resolve-tag:
-    needs: release-please
     if: >-
-      always() && (
-        needs.release-please.outputs.releases_created == 'true' ||
-        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
-      )
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      ref: ${{ steps.tag.outputs.ref }}
     steps:
-      - name: Resolve target tag
+      - name: Check out full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.tag || github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve target tag and version
         id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            VERSION="${TAG#v}"
+            REF="$INPUT_TAG"
           else
-            echo "tag=${{ needs.release-please.outputs.tag_name }}" >> "$GITHUB_OUTPUT"
+            BASE="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+            VERSION="$(bash scripts/resolve_version.sh "$BASE")"
+            TAG="v${VERSION}"
+            REF="$EVENT_REF"
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $VERSION (tag $TAG)"
 
   build:
     needs: resolve-tag
@@ -109,10 +102,11 @@ jobs:
             archive_ext: tar.gz
 
     steps:
-      - name: Check out tag
+      - name: Check out target ref
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.resolve-tag.outputs.tag }}
+          ref: ${{ needs.resolve-tag.outputs.ref }}
+          fetch-depth: 0
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -125,6 +119,8 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          AECLI_VERSION: ${{ needs.resolve-tag.outputs.version }}
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package release archive
@@ -160,6 +156,12 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      - name: Check out target ref
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.ref }}
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -178,18 +180,27 @@ jobs:
         with:
           subject-path: dist/aecli-*
 
-      - name: Generate Aelion Bot token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-contents: write
+      - name: Create git tag if missing
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin; refreshing release assets."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
 
       - name: Upload release assets
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
-          token: ${{ steps.app-token.outputs.token }}
           tag_name: ${{ needs.resolve-tag.outputs.tag }}
-          files: dist/*
+          name: Aelion Cloud CLI ${{ needs.resolve-tag.outputs.tag }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

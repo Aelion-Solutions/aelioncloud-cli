@@ -20,8 +20,8 @@ use error::CliError;
 use logging::init_logging;
 use utils::init_output;
 
-// Version is synced from shared/src/project.ts via sync-versions script
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+// Auto-resolved MAJOR.MINOR.<commit-count> injected by build.rs (fallback: Cargo.toml version).
+const VERSION: &str = env!("AELION_BUILD_VERSION");
 
 #[tokio::main]
 async fn main() {

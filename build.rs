@@ -26,8 +26,70 @@ fn main() {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "rustc (unknown)".to_string());
 
+    let build_version = resolve_build_version();
+    println!("cargo:rustc-env=AELION_BUILD_VERSION={}", build_version);
     println!("cargo:rustc-env=AELION_RELEASE_TYPE={}", profile);
     println!("cargo:rustc-env=AELION_RUSTC_VERSION={}", rustc_version);
+    println!("cargo:rerun-if-env-changed=AECLI_VERSION");
+    println!("cargo:rerun-if-env-changed=AELION_VERSION");
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs");
+}
+
+fn resolve_build_version() -> String {
+    for key in ["AECLI_VERSION", "AELION_VERSION"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    let fallback = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let mut parts = fallback.trim_start_matches('v').split('.');
+    let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+        return fallback;
+    };
+    let major_minor = format!("{}.{}", major, minor);
+
+    let is_shallow = git_stdout(&["rev-parse", "--is-shallow-repository"]);
+    if is_shallow.as_deref() != Some("false") {
+        return fallback;
+    }
+
+    let base_tag = format!("refs/tags/v{}.0", major_minor);
+    let has_base = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", &base_tag])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let count = if has_base {
+        git_stdout(&["rev-list", "--count", &format!("{}..HEAD", base_tag)])
+    } else {
+        git_stdout(&["rev-list", "--count", "HEAD"])
+    };
+
+    match count {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+            format!("{}.{}", major_minor, n)
+        }
+        _ => fallback,
+    }
+}
+
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn validate_cli_sdk_schemas() {
