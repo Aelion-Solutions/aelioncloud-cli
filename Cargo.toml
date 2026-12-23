@@ -2,8 +2,12 @@
 name = "aelion-cli"
 version = "0.1.0"
 edition = "2021"
-authors = ["Variiuz <variiuz@aelion.cloud>"]
+authors = ["Variiuz"]
 description = "Command-line interface for Aelion Cloud management"
+readme = "README.md"
+repository = "https://github.com/Aelion-Solutions/aelioncloud-cli"
+keywords = ["minecraft", "cloud", "cli", "aelion"]
+categories = ["command-line-utilities"]
 license = "MIT"
 build = "build.rs"
 
