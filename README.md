@@ -1,5 +1,8 @@
 # Aelion Cloud CLI (`aecli`)
 
+[![CI](https://github.com/Aelion-Solutions/aelioncloud-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Aelion-Solutions/aelioncloud-cli/actions/workflows/ci.yml)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
 Rust CLI for remote management of Aelion Cloud panels, daemons, servers, templates, auto-scaling groups, files, settings, audit logs, and backups.
 
 ## Build
@@ -11,9 +14,17 @@ cargo build --release
 
 Release binary lives at `target/release/aecli` (`target/release/aecli.exe` on Windows).
 
+Prebuilt archives (`linux-x64`, `linux-arm64`, `windows-x64`, `macos-arm64`, `macos-x64`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/Aelion-Solutions/aelioncloud-cli/releases).
+
 ## Multi-Profile Contexts
 
-Manage multiple remote Aelion Cloud panels without mixing credentials. Host URLs and profile metadata live in `~/.aelion/config.json`; tokens and API keys are stored per-profile in the OS keyring (Linux/macOS) or Windows DPAPI and are never written to config files or printed.
+Manage multiple remote Aelion Cloud panels without mixing credentials. Host URLs and profile metadata live in `~/.aelion/config.json`; tokens and API keys are stored per-profile in the OS keyring (macOS Keychain / Linux Secret Service with an automatic `0600` file fallback in `~/.aelion/secure-store/` on headless servers) or Windows DPAPI, and are never written to `config.json` or printed.
+
+For CI or non-interactive automation, you can also pass environment variables:
+
+- `AELION_HOST`: panel base URL (overridden by `--host`)
+- `AELION_API_KEY`: API key for stateless authentication
+- `AELION_TOKEN`: bearer JWT token (ignored if `AELION_API_KEY` is set)
 
 ```bash
 aecli context add staging https://staging.example.com --use

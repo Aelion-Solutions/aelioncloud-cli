@@ -1,70 +1,195 @@
 name: Release
 
+# release-please opens a Release PR on main after CI passes.
+# Merging the Release PR creates the tag + GitHub Release, then this workflow
+# builds cross-platform archives, SHA256SUMS.txt, and provenance attestations.
+
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
+    inputs:
+      tag:
+        description: "Optional existing git tag to rebuild and upload assets for (e.g. v0.1.0)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
+  pull-requests: write
+  id-token: write
+  attestations: write
 
 jobs:
+  release-please:
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && inputs.tag == '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Generate Aelion Bot token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+          target-branch: main
+
+  resolve-tag:
+    needs: release-please
+    if: >-
+      always() && (
+        needs.release-please.outputs.releases_created == 'true' ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve target tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ needs.release-please.outputs.tag_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: resolve-tag
+    if: needs.resolve-tag.outputs.tag != ''
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: aecli-linux-x64
-            bin_path: target/release/aecli
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+            bin_name: aecli
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+            bin_name: aecli
+            archive_ext: tar.gz
           - os: windows-latest
-            artifact_name: aecli-windows-x64.exe
-            bin_path: target/release/aecli.exe
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+            bin_name: aecli.exe
+            archive_ext: zip
           - os: macos-latest
-            artifact_name: aecli-macos-x64
-            bin_path: target/release/aecli
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            bin_name: aecli
+            archive_ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x64
+            bin_name: aecli
+            archive_ext: tar.gz
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
+      - name: Check out tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build outputs
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --locked --release
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
-      - name: Copy binary to artifact name
+      - name: Package release archive
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
         run: |
-          cp "${{ matrix.bin_path }}" "${{ matrix.artifact_name }}"
+          set -euo pipefail
+          STAGE="stage"
+          ARCHIVE="aecli-${TAG}-${PLATFORM}.${ARCHIVE_EXT}"
+          mkdir -p "$STAGE" dist
+          cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE}/${BIN_NAME}"
+          cp LICENSE README.md "$STAGE/"
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'dist/${ARCHIVE}' -Force"
+          else
+            tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
+          fi
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
+          name: aecli-${{ matrix.platform }}
+          path: dist/*
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [resolve-tag, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
+          merge-multiple: true
 
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum aecli-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          files: |
-            dist/aecli-linux-x64/aecli-linux-x64
-            dist/aecli-windows-x64.exe/aecli-windows-x64.exe
-            dist/aecli-macos-x64/aecli-macos-x64
+          subject-path: dist/aecli-*
+
+      - name: Generate Aelion Bot token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: dist/*
+          fail_on_unmatched_files: true

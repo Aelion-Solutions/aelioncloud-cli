@@ -1,11 +1,8 @@
 use crate::error::{CliError, Result};
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(test)))]
 use keyring::Entry;
-
-#[cfg(windows)]
 use std::fs;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use winapi::um::dpapi::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
@@ -14,197 +11,305 @@ use winapi::um::winbase::LocalFree;
 #[cfg(windows)]
 use winapi::um::wincrypt::DATA_BLOB;
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(test)))]
 const SERVICE_NAME: &str = "aelion-cli";
 const ACCESS_TOKEN_SUFFIX: &str = "access-token";
 const REFRESH_TOKEN_SUFFIX: &str = "refresh-token";
 
 pub struct SecureStorage {
-    #[cfg(not(windows))]
-    access_entry: Entry,
-    #[cfg(not(windows))]
-    refresh_entry: Entry,
-    #[cfg(not(windows))]
-    legacy_access_entry: Entry,
-    #[cfg(not(windows))]
-    legacy_refresh_entry: Entry,
-    #[cfg(windows)]
+    #[cfg(all(not(windows), not(test)))]
+    access_entry: Option<Entry>,
+    #[cfg(all(not(windows), not(test)))]
+    refresh_entry: Option<Entry>,
+    #[cfg(all(not(windows), not(test)))]
+    legacy_access_entry: Option<Entry>,
+    #[cfg(all(not(windows), not(test)))]
+    legacy_refresh_entry: Option<Entry>,
     access_path: PathBuf,
-    #[cfg(windows)]
     refresh_path: PathBuf,
 }
 
 impl SecureStorage {
     pub fn new(target: &str) -> Self {
         let storage_key = storage_key(target);
-
-        #[cfg(not(windows))]
-        {
-            let access_entry = Entry::new(
-                SERVICE_NAME,
-                &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX),
-            )
-            .expect("failed to create access token keyring entry");
-            let refresh_entry = Entry::new(
-                SERVICE_NAME,
-                &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX),
-            )
-            .expect("failed to create refresh token keyring entry");
-            let legacy_access_entry = Entry::new(
-                SERVICE_NAME,
-                &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
-            )
-            .expect("failed to create legacy access token keyring entry");
-            let legacy_refresh_entry = Entry::new(
-                SERVICE_NAME,
-                &format!("{}::{}", target, REFRESH_TOKEN_SUFFIX),
-            )
-            .expect("failed to create legacy refresh token keyring entry");
-
-            Self {
-                access_entry,
-                refresh_entry,
-                legacy_access_entry,
-                legacy_refresh_entry,
-            }
-        }
+        let base_path = secure_store_dir();
 
         #[cfg(windows)]
         {
-            let base_path = secure_store_dir();
             Self {
                 access_path: base_path.join(format!("{}-{}.bin", storage_key, ACCESS_TOKEN_SUFFIX)),
                 refresh_path: base_path
                     .join(format!("{}-{}.bin", storage_key, REFRESH_TOKEN_SUFFIX)),
             }
         }
+
+        #[cfg(all(not(windows), test))]
+        {
+            Self {
+                access_path: base_path
+                    .join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX)),
+                refresh_path: base_path
+                    .join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX)),
+            }
+        }
+
+        #[cfg(all(not(windows), not(test)))]
+        {
+            let access_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX),
+            )
+            .ok();
+            let refresh_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX),
+            )
+            .ok();
+            let legacy_access_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
+            )
+            .ok();
+            let legacy_refresh_entry = Entry::new(
+                SERVICE_NAME,
+                &format!("{}::{}", target, REFRESH_TOKEN_SUFFIX),
+            )
+            .ok();
+
+            Self {
+                access_entry,
+                refresh_entry,
+                legacy_access_entry,
+                legacy_refresh_entry,
+                access_path: base_path
+                    .join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX)),
+                refresh_path: base_path
+                    .join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX)),
+            }
+        }
     }
 
     pub fn get_access_token(&self) -> Result<Option<String>> {
-        #[cfg(not(windows))]
-        {
-            self.read_entry(
-                &self.access_entry,
-                &self.legacy_access_entry,
-                "access token",
-            )
-        }
-
         #[cfg(windows)]
         {
             self.read_file_secret(&self.access_path, "access token")
         }
+
+        #[cfg(all(not(windows), test))]
+        {
+            self.read_unix_file_secret(&self.access_path, "access token")
+        }
+
+        #[cfg(all(not(windows), not(test)))]
+        {
+            self.read_entry_with_fallback(
+                self.access_entry.as_ref(),
+                self.legacy_access_entry.as_ref(),
+                &self.access_path,
+                "access token",
+            )
+        }
     }
 
     pub fn get_refresh_token(&self) -> Result<Option<String>> {
-        #[cfg(not(windows))]
-        {
-            self.read_entry(
-                &self.refresh_entry,
-                &self.legacy_refresh_entry,
-                "refresh token",
-            )
-        }
-
         #[cfg(windows)]
         {
             self.read_file_secret(&self.refresh_path, "refresh token")
         }
+
+        #[cfg(all(not(windows), test))]
+        {
+            self.read_unix_file_secret(&self.refresh_path, "refresh token")
+        }
+
+        #[cfg(all(not(windows), not(test)))]
+        {
+            self.read_entry_with_fallback(
+                self.refresh_entry.as_ref(),
+                self.legacy_refresh_entry.as_ref(),
+                &self.refresh_path,
+                "refresh token",
+            )
+        }
     }
 
     pub fn set_access_token(&self, value: Option<&str>) -> Result<()> {
-        #[cfg(not(windows))]
-        {
-            self.write_entry(
-                &self.access_entry,
-                &self.legacy_access_entry,
-                value,
-                "access token",
-            )
-        }
-
         #[cfg(windows)]
         {
             self.write_file_secret(&self.access_path, value, "access token")
         }
+
+        #[cfg(all(not(windows), test))]
+        {
+            self.write_unix_file_secret(&self.access_path, value, "access token")
+        }
+
+        #[cfg(all(not(windows), not(test)))]
+        {
+            self.write_entry_with_fallback(
+                self.access_entry.as_ref(),
+                self.legacy_access_entry.as_ref(),
+                &self.access_path,
+                value,
+                "access token",
+            )
+        }
     }
 
     pub fn set_refresh_token(&self, value: Option<&str>) -> Result<()> {
-        #[cfg(not(windows))]
-        {
-            self.write_entry(
-                &self.refresh_entry,
-                &self.legacy_refresh_entry,
-                value,
-                "refresh token",
-            )
-        }
-
         #[cfg(windows)]
         {
             self.write_file_secret(&self.refresh_path, value, "refresh token")
         }
-    }
 
-    #[cfg(not(windows))]
-    fn read_entry(
-        &self,
-        entry: &Entry,
-        legacy_entry: &Entry,
-        label: &str,
-    ) -> Result<Option<String>> {
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => match legacy_entry.get_password() {
-                Ok(value) => Ok(Some(value)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(err) => Err(CliError::Config(format!(
-                    "Failed to read {} from secure storage: {}",
-                    label, err
-                ))),
-            },
-            Err(err) => Err(CliError::Config(format!(
-                "Failed to read {} from secure storage: {}",
-                label, err
-            ))),
+        #[cfg(all(not(windows), test))]
+        {
+            self.write_unix_file_secret(&self.refresh_path, value, "refresh token")
+        }
+
+        #[cfg(all(not(windows), not(test)))]
+        {
+            self.write_entry_with_fallback(
+                self.refresh_entry.as_ref(),
+                self.legacy_refresh_entry.as_ref(),
+                &self.refresh_path,
+                value,
+                "refresh token",
+            )
         }
     }
 
-    #[cfg(not(windows))]
-    fn write_entry(
+    #[cfg(all(not(windows), not(test)))]
+    fn read_entry_with_fallback(
         &self,
-        entry: &Entry,
-        legacy_entry: &Entry,
+        entry: Option<&Entry>,
+        legacy_entry: Option<&Entry>,
+        fallback_path: &Path,
+        label: &str,
+    ) -> Result<Option<String>> {
+        if let Some(primary) = entry {
+            match primary.get_password() {
+                Ok(value) => return Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => {
+                    if let Some(legacy) = legacy_entry {
+                        if let Ok(value) = legacy.get_password() {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "OS keyring unavailable while reading {}; falling back to 0600 file store",
+                        label
+                    );
+                }
+            }
+        }
+
+        self.read_unix_file_secret(fallback_path, label)
+    }
+
+    #[cfg(all(not(windows), not(test)))]
+    fn write_entry_with_fallback(
+        &self,
+        entry: Option<&Entry>,
+        legacy_entry: Option<&Entry>,
+        fallback_path: &Path,
         value: Option<&str>,
         label: &str,
     ) -> Result<()> {
         match value {
             Some(secret) => {
-                entry.set_password(secret).map_err(|err| {
-                    CliError::Config(format!(
-                        "Failed to store {} in secure storage: {}",
-                        label, err
-                    ))
-                })?;
-
-                let _ = legacy_entry.delete_credential();
-                Ok(())
-            }
-            None => match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {
-                    let _ = legacy_entry.delete_credential();
-                    Ok(())
+                if let Some(primary) = entry {
+                    match primary.set_password(secret) {
+                        Ok(()) => {
+                            if let Some(legacy) = legacy_entry {
+                                let _ = legacy.delete_credential();
+                            }
+                            let _ = remove_file_if_exists(fallback_path);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "OS keyring unavailable while storing {}; falling back to 0600 file store",
+                                label
+                            );
+                        }
+                    }
                 }
-                Err(err) => Err(CliError::Config(format!(
-                    "Failed to clear {} from secure storage: {}",
-                    label, err
-                ))),
-            },
+
+                self.write_unix_file_secret(fallback_path, Some(secret), label)
+            }
+            None => {
+                if let Some(primary) = entry {
+                    let _ = primary.delete_credential();
+                }
+                if let Some(legacy) = legacy_entry {
+                    let _ = legacy.delete_credential();
+                }
+                self.write_unix_file_secret(fallback_path, None, label)
+            }
         }
     }
 
+    #[cfg(not(windows))]
+    fn read_unix_file_secret(&self, path: &Path, label: &str) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let secret = fs::read_to_string(path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to read {} from secure storage: {}",
+                label, err
+            ))
+        })?;
+
+        Ok(Some(secret))
+    }
+
+    #[cfg(not(windows))]
+    fn write_unix_file_secret(&self, path: &Path, value: Option<&str>, label: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(secret) = value {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    CliError::Config(format!(
+                        "Failed to prepare secure storage for {}: {}",
+                        label, err
+                    ))
+                })?;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+
+            fs::write(path, secret.as_bytes()).map_err(|err| {
+                CliError::Config(format!(
+                    "Failed to store {} in secure storage: {}",
+                    label, err
+                ))
+            })?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+                CliError::Config(format!(
+                    "Failed to secure permissions for {}: {}",
+                    label, err
+                ))
+            })?;
+            return Ok(());
+        }
+
+        remove_file_if_exists(path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to clear {} from secure storage: {}",
+                label, err
+            ))
+        })
+    }
+
     #[cfg(windows)]
-    fn read_file_secret(&self, path: &PathBuf, label: &str) -> Result<Option<String>> {
+    fn read_file_secret(&self, path: &Path, label: &str) -> Result<Option<String>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -232,7 +337,7 @@ impl SecureStorage {
     }
 
     #[cfg(windows)]
-    fn write_file_secret(&self, path: &PathBuf, value: Option<&str>, label: &str) -> Result<()> {
+    fn write_file_secret(&self, path: &Path, value: Option<&str>, label: &str) -> Result<()> {
         if let Some(secret) = value {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
@@ -259,14 +364,20 @@ impl SecureStorage {
             return Ok(());
         }
 
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(CliError::Config(format!(
+        remove_file_if_exists(path).map_err(|err| {
+            CliError::Config(format!(
                 "Failed to clear {} from secure storage: {}",
                 label, err
-            ))),
-        }
+            ))
+        })
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -283,8 +394,14 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-#[cfg(windows)]
 fn secure_store_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("AELION_SECURE_STORE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
     let home_dir = dirs::home_dir().expect("failed to resolve home directory for secure storage");
     home_dir.join(".aelion").join("secure-store")
 }

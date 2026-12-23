@@ -20,11 +20,14 @@ fn secure_storage_key_uses_host_and_path() {
     let mut config = Config::default();
     config.set_host("http://localhost:3001/").unwrap();
 
-    let key = config
-        .secure_storage_key(Path::new("C:/temp/aelion/config.json"))
-        .unwrap();
+    #[cfg(windows)]
+    let raw_path = "C:/temp/aelion/config.json";
+    #[cfg(not(windows))]
+    let raw_path = "/tmp/aelion/config.json";
 
-    assert_eq!(key, "http://localhost:3001::C:/temp/aelion/config.json");
+    let key = config.secure_storage_key(Path::new(raw_path)).unwrap();
+
+    assert_eq!(key, format!("http://localhost:3001::{}", raw_path));
 }
 
 #[test]
@@ -33,13 +36,16 @@ fn secure_storage_key_scopes_named_profiles() {
     config.set_host("http://localhost:3001/").unwrap();
     config.selected_profile = Some("staging".to_string());
 
-    let key = config
-        .secure_storage_key(Path::new("C:/temp/aelion/config.json"))
-        .unwrap();
+    #[cfg(windows)]
+    let raw_path = "C:/temp/aelion/config.json";
+    #[cfg(not(windows))]
+    let raw_path = "/tmp/aelion/config.json";
+
+    let key = config.secure_storage_key(Path::new(raw_path)).unwrap();
 
     assert_eq!(
         key,
-        "profile::staging::http://localhost:3001::C:/temp/aelion/config.json"
+        format!("profile::staging::http://localhost:3001::{}", raw_path)
     );
 }
 

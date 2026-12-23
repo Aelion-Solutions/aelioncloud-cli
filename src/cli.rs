@@ -477,7 +477,7 @@ pub enum TemplatesCommands {
     Get { id: String },
 
     /// Create a new template
-    Create(TemplateCreateArgs),
+    Create(Box<TemplateCreateArgs>),
 
     /// Delete a template
     #[command(alias = "rm")]
@@ -1277,6 +1277,24 @@ impl CommandContext {
         )?;
         if let Some(host) = &self.global.host {
             config.override_host_and_reload_tokens(host, resolved_path.as_path())?;
+        } else if let Ok(env_host) = std::env::var("AELION_HOST") {
+            let trimmed = env_host.trim();
+            if !trimmed.is_empty() {
+                config.override_host_and_reload_tokens(trimmed, resolved_path.as_path())?;
+            }
+        }
+        if let Ok(api_key) = std::env::var("AELION_API_KEY") {
+            let trimmed = api_key.trim();
+            if !trimmed.is_empty() {
+                config.token = Some(trimmed.to_string());
+                config.set_auth_kind(crate::config::AuthKind::ApiKey);
+            }
+        } else if let Ok(token) = std::env::var("AELION_TOKEN") {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                config.token = Some(trimmed.to_string());
+                config.set_auth_kind(crate::config::AuthKind::Jwt);
+            }
         }
         Ok(config)
     }
