@@ -184,6 +184,15 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
     if let Some(proxy_id) = &args.proxy_server {
         server_config.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
     }
+    if let Some(proxy_role) = &args.proxy_role {
+        let role = proxy_role.trim().to_ascii_lowercase();
+        if !matches!(role.as_str(), "lobby" | "backend" | "try") {
+            return Err(CliError::Config(
+                "--proxy-role must be one of: lobby, backend, try".to_string(),
+            ));
+        }
+        server_config.insert("proxyRole".to_string(), serde_json::json!(role));
+    }
 
     let mut payload = serde_json::Map::new();
     payload.insert("name".to_string(), serde_json::json!(args.name));
@@ -246,8 +255,10 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
         || args.max.is_some()
         || args.min_non_empty.is_some()
         || args.enabled.is_some();
-    let has_server_cfg_change =
-        args.memory.is_some() || args.max_players.is_some() || args.proxy_server.is_some();
+    let has_server_cfg_change = args.memory.is_some()
+        || args.max_players.is_some()
+        || args.proxy_server.is_some()
+        || args.proxy_role.is_some();
     let has_top_level_change = args.name.is_some()
         || args.description.is_some()
         || args.group_type.is_some()
@@ -288,6 +299,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
                 "memory": args.memory,
                 "maxPlayers": args.max_players,
                 "proxyServerId": args.proxy_server,
+                "proxyRole": args.proxy_role,
             },
         }));
         return Ok(());
@@ -361,6 +373,16 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
             }
             if let Some(proxy_id) = &args.proxy_server {
                 cfg.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
+            }
+            if let Some(proxy_role) = &args.proxy_role {
+                let role = proxy_role.trim().to_ascii_lowercase();
+                if !matches!(role.as_str(), "lobby" | "backend" | "try") {
+                    spinner.finish_and_clear();
+                    return Err(CliError::Config(
+                        "--proxy-role must be one of: lobby, backend, try".to_string(),
+                    ));
+                }
+                cfg.insert("proxyRole".to_string(), serde_json::json!(role));
             }
             payload.insert("serverConfig".to_string(), serde_json::Value::Object(cfg));
         }

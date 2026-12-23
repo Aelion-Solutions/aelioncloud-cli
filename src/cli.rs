@@ -592,6 +592,10 @@ pub struct GroupCreateArgs {
     #[arg(long)]
     pub proxy_server: Option<String>,
 
+    /// Role when registering instances under the parent proxy (lobby, backend, try)
+    #[arg(long)]
+    pub proxy_role: Option<String>,
+
     /// Player distribution strategy (balance, fill, random)
     #[arg(long, default_value = "balance")]
     pub player_distribution: String,
@@ -661,6 +665,10 @@ pub struct GroupUpdateArgs {
     /// Parent proxy server ID
     #[arg(long)]
     pub proxy_server: Option<String>,
+
+    /// Role when registering instances under the parent proxy (lobby, backend, try)
+    #[arg(long)]
+    pub proxy_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]

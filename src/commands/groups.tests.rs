@@ -149,6 +149,7 @@ async fn groups_list_get_create_update_scale_and_delete() {
         memory: 2048,
         max_players: 16,
         proxy_server: None,
+        proxy_role: Some("lobby".to_string()),
         player_distribution: "balance".to_string(),
         node_tags: Vec::new(),
         preferred_nodes: Vec::new(),
@@ -168,6 +169,7 @@ async fn groups_list_get_create_update_scale_and_delete() {
         memory: None,
         max_players: None,
         proxy_server: None,
+        proxy_role: None,
     };
     let scale_args = GroupScaleArgs {
         id: "grp_1".to_string(),
