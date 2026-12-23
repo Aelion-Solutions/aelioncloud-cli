@@ -1,5 +1,5 @@
-use super::{create, delete, get, list, scale, update};
-use crate::cli::{GroupCreateArgs, GroupScaleArgs, GroupUpdateArgs};
+use super::{create, delete, get, list, rollout, scale, update};
+use crate::cli::{GroupCreateArgs, GroupRolloutArgs, GroupScaleArgs, GroupUpdateArgs};
 use crate::commands::test_support::{
     cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
     save_authenticated_config, success_envelope, test_context,
@@ -202,6 +202,138 @@ async fn groups_list_get_create_update_scale_and_delete() {
 
     let confirm_ctx = confirmed_test_context(server.uri(), config_path.clone());
     delete(&confirm_ctx, "grp_1", true).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn groups_rollout_handles_full_gradual_sync_and_no_drift() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_full/template-rollout"))
+        .and(header("x-api-key", "aelion_test_key"))
+        .and(body_json(json!({ "mode": "full" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "jobId": "job_123",
+                "group": group_fixture("grp_full", 1, 2)
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_sync/template-rollout"))
+        .and(body_json(json!({ "mode": "gradual" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "needsSync": true,
+                "syncJobId": "sync_456"
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_clean/template-rollout"))
+        .and(body_json(json!({ "mode": "full" })))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "success": false,
+            "error": {
+                "code": "NO_DRIFT",
+                "message": "Group template is already up to date"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_err/template-rollout"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "success": false,
+            "error": {
+                "code": "TEMPLATE_EMPTY",
+                "message": "Template has no files"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::ApiKey,
+        "aelion_test_key",
+    );
+
+    let ctx = test_context(server.uri(), config_path.clone());
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+
+    assert!(rollout(
+        &ctx,
+        &GroupRolloutArgs {
+            id: "grp_full".to_string(),
+            mode: "invalid".to_string(),
+        }
+    )
+    .await
+    .is_err());
+
+    rollout(
+        &dry_ctx,
+        &GroupRolloutArgs {
+            id: "grp_full".to_string(),
+            mode: "full".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    rollout(
+        &ctx,
+        &GroupRolloutArgs {
+            id: "grp_full".to_string(),
+            mode: "FULL".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    rollout(
+        &ctx,
+        &GroupRolloutArgs {
+            id: "grp_sync".to_string(),
+            mode: "gradual".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // NO_DRIFT returns Ok(()) cleanly
+    rollout(
+        &ctx,
+        &GroupRolloutArgs {
+            id: "grp_clean".to_string(),
+            mode: "full".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Other 400 errors still propagate as Err
+    assert!(rollout(
+        &ctx,
+        &GroupRolloutArgs {
+            id: "grp_err".to_string(),
+            mode: "full".to_string(),
+        }
+    )
+    .await
+    .is_err());
 
     cleanup_config(config_path.as_path());
 }

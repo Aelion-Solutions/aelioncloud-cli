@@ -1,5 +1,7 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, GroupCreateArgs, GroupScaleArgs, GroupUpdateArgs};
+use crate::cli::{
+    CommandContext, GroupCreateArgs, GroupRolloutArgs, GroupScaleArgs, GroupUpdateArgs,
+};
 use crate::error::{CliError, Result};
 use crate::types::{GroupNodeSelector, GroupScalingConfig, ServerGroup};
 use crate::utils::{
@@ -488,6 +490,120 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
             "disabled"
         }
     ));
+    Ok(())
+}
+
+pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Result<()> {
+    let mode = args.mode.trim().to_ascii_lowercase();
+    if mode != "full" && mode != "gradual" {
+        return Err(CliError::Config(
+            "--mode must be one of: full, gradual".to_string(),
+        ));
+    }
+
+    let body = serde_json::json!({ "mode": mode });
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "groups.rollout",
+            "id": args.id,
+            "mode": mode,
+            "payload": body,
+        }));
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!(
+            "Starting {} template rollout for group {}...",
+            mode, args.id
+        ),
+    );
+
+    let client = ApiClient::new(config);
+    let (status, value) = client
+        .post_raw(&format!("/api/groups/{}/template-rollout", args.id), &body)
+        .await?;
+
+    spinner.finish_and_clear();
+
+    let is_success_envelope = value
+        .get("success")
+        .and_then(|entry| entry.as_bool())
+        .unwrap_or(status.is_success());
+
+    if !is_success_envelope {
+        let error_code = value
+            .get("error")
+            .and_then(|err| err.get("code"))
+            .and_then(|code| code.as_str())
+            .unwrap_or_default();
+        if status.as_u16() == 400 && error_code == "NO_DRIFT" {
+            let message = value
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(|msg| msg.as_str())
+                .unwrap_or("Group template is already up to date");
+            if context.json_output() {
+                print_json(&serde_json::json!({
+                    "status": "up_to_date",
+                    "code": "NO_DRIFT",
+                    "groupId": args.id,
+                    "mode": mode,
+                    "message": message,
+                }));
+            } else {
+                print_info(&format!("Group {}: {}", args.id, message));
+            }
+            return Ok(());
+        }
+        return Err(ApiClient::into_error_from_value(status, &value));
+    }
+
+    let data = value.get("data").cloned().unwrap_or(value);
+    if context.json_output() {
+        print_json(&data);
+        return Ok(());
+    }
+
+    let needs_sync = data
+        .get("needsSync")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if needs_sync {
+        let sync_job_id = data
+            .get("syncJobId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        print_info(&format!(
+            "Template sync queued (job: {}); {} rollout for group {} will start automatically",
+            sync_job_id, mode, args.id
+        ));
+        return Ok(());
+    }
+
+    let group_label = data
+        .get("group")
+        .and_then(|g| g.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or(&args.id);
+    if let Some(job_id) = data
+        .get("jobId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        print_success(&format!(
+            "Full template rollout queued for group '{}' (job: {})",
+            group_label, job_id
+        ));
+    } else {
+        print_success(&format!(
+            "Gradual template rollout started for group '{}'",
+            group_label
+        ));
+    }
     Ok(())
 }
 

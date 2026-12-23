@@ -92,6 +92,7 @@ aecli groups get <id>
 aecli groups create --name arenas --type game --template <tpl-id> --min 1 --max 6 --memory 2048
 aecli groups update <id> --memory 4096 --max-players 32
 aecli groups scale <id> --min 2 --max 8
+aecli groups rollout <id> --mode full
 aecli groups delete <id> --force
 ```
 

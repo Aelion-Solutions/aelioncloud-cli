@@ -129,6 +129,7 @@ async fn main() {
             GroupsCommands::Create(args) => groups::create(&context, &args).await,
             GroupsCommands::Update(args) => groups::update(&context, &args).await,
             GroupsCommands::Scale(args) => groups::scale(&context, &args).await,
+            GroupsCommands::Rollout(args) => groups::rollout(&context, &args).await,
             GroupsCommands::Delete { id, force } => groups::delete(&context, &id, force).await,
         },
         Commands::Files(cmd) => match cmd {

@@ -693,6 +693,16 @@ pub struct GroupScaleArgs {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct GroupRolloutArgs {
+    /// Group ID
+    pub id: String,
+
+    /// Rollout mode (full or gradual)
+    #[arg(long, default_value = "full")]
+    pub mode: String,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum GroupsCommands {
     /// List all server groups
@@ -710,6 +720,9 @@ pub enum GroupsCommands {
 
     /// Scale a server group's instance bounds
     Scale(GroupScaleArgs),
+
+    /// Roll out a group's current template revision to its members
+    Rollout(GroupRolloutArgs),
 
     /// Delete a server group
     #[command(alias = "rm")]

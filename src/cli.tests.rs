@@ -149,6 +149,10 @@ fn parse_new_command_groups() {
         Commands::Groups(GroupsCommands::Scale(_))
     ));
     assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "rollout", "grp_1", "--mode", "gradual"]).command,
+        Commands::Groups(GroupsCommands::Rollout(ref args)) if args.id == "grp_1" && args.mode == "gradual"
+    ));
+    assert!(matches!(
         Cli::parse_from(["aecli", "files", "list", "--server", "srv_1", "/"]).command,
         Commands::Files(FilesCommands::List { .. })
     ));

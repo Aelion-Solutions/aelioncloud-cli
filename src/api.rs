@@ -213,6 +213,32 @@ impl ApiClient {
         Self::decode_json_response(response).await
     }
 
+    pub async fn post_raw<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<(StatusCode, Value)> {
+        let response = self.request(Method::POST, path).json(body).send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        tracing::debug!(path, status = %status, "received raw api response");
+
+        if text.trim().is_empty() {
+            return Err(CliError::Api(format!(
+                "API returned an empty response body with status {}",
+                status
+            )));
+        }
+
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| CliError::Api(format!("Failed to parse API response JSON: {}", err)))?;
+        Ok((status, value))
+    }
+
+    pub fn into_error_from_value(status: StatusCode, value: &Value) -> CliError {
+        Self::parse_error_value(status, value, &value.to_string())
+    }
+
     pub async fn post_with_headers<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
