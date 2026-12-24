@@ -222,7 +222,7 @@ async fn lifecycle_actions_including_kill_post_to_stub_server() {
 }
 
 #[tokio::test]
-async fn command_calls_connect_rpc_and_rejects_api_key_auth() {
+async fn command_calls_connect_rpc_for_jwt_auth() {
     init_test_output();
 
     let server = MockServer::start().await;
@@ -254,18 +254,6 @@ async fn command_calls_connect_rpc_and_rejects_api_key_auth() {
     let ctx = test_context(server.uri(), config_path.clone());
     command(&ctx, "srv_1", &tokens).await.unwrap();
     cleanup_config(config_path.as_path());
-
-    let api_key_cfg_path = temp_dir.path().join("api-key-config.json");
-    save_authenticated_config(
-        api_key_cfg_path.as_path(),
-        &server.uri(),
-        AuthKind::ApiKey,
-        "aelion_key_123",
-    );
-    let api_ctx = test_context(server.uri(), api_key_cfg_path.clone());
-    let err = command(&api_ctx, "srv_1", &tokens).await.unwrap_err();
-    assert!(err.to_string().contains("JWT authentication"));
-    cleanup_config(api_key_cfg_path.as_path());
 }
 
 #[tokio::test]
@@ -406,6 +394,41 @@ async fn delete_uses_force_query_when_confirmations_are_skipped() {
 
     let context = confirmed_test_context(server.uri(), config_path.clone());
     delete(&context, "srv_1", false).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn command_uses_rest_endpoint_with_api_key_auth() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/command"))
+        .and(header("x-api-key", "ael_test_key"))
+        .and(body_json(json!({ "command": "say hello" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "success": true,
+                "command": "say hello"
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::ApiKey,
+        "ael_test_key",
+    );
+
+    let context = test_context(server.uri(), config_path.clone());
+    command(&context, "srv_1", &["say".to_string(), "hello".to_string()])
+        .await
+        .unwrap();
 
     cleanup_config(config_path.as_path());
 }
