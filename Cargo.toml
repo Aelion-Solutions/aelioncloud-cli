@@ -25,7 +25,7 @@ colored = "3.0"
 typify = "0.6"
 thiserror = "2.0"
 prettytable = "0.10"
-dirs = "6.0"
+dirs = "7.0"
 dialoguer = "0.12"
 indicatif = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
