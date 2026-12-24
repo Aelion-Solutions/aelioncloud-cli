@@ -154,8 +154,26 @@ pub enum Commands {
     /// Diagnose config, auth, and connectivity issues
     Doctor,
 
+    /// Update aecli to the latest (or specified) signed GitHub release
+    Update(UpdateArgs),
+
     /// Display version information
     Version,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct UpdateArgs {
+    /// Check for available updates without installing
+    #[arg(long)]
+    pub check: bool,
+
+    /// Install a specific release tag (e.g. v0.1.42 or 0.1.42)
+    #[arg(long, value_name = "TAG")]
+    pub version: Option<String>,
+
+    /// Allow updating when Ed25519 signature verification cannot be performed (SHA256 digest is still enforced)
+    #[arg(long)]
+    pub allow_unsigned: bool,
 }
 
 #[derive(Debug, Subcommand)]

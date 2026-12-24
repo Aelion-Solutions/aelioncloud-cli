@@ -12,6 +12,12 @@ const CLI_SDK_SCHEMA_FILES: &[&str] = &[
     "CliDetailedHealth.schema.json",
 ];
 
+// Default Ed25519 public key used to verify `SHA256SUMS.txt.sig` during `aecli update`.
+// Override at build time via `AELION_RELEASE_PUBKEY` (32-byte raw Ed25519 public key in base64
+// or 64-char hex, or an SPKI DER base64/PEM public key).
+// While set to this placeholder, `aecli update` fails closed unless `--allow-unsigned` is passed.
+const DEFAULT_RELEASE_PUBKEY: &str = "UNCONFIGURED";
+
 fn main() {
     validate_cli_sdk_schemas();
 
@@ -27,13 +33,38 @@ fn main() {
         .unwrap_or_else(|| "rustc (unknown)".to_string());
 
     let build_version = resolve_build_version();
+    let release_pubkey = resolve_release_pubkey();
     println!("cargo:rustc-env=AELION_BUILD_VERSION={}", build_version);
     println!("cargo:rustc-env=AELION_RELEASE_TYPE={}", profile);
     println!("cargo:rustc-env=AELION_RUSTC_VERSION={}", rustc_version);
+    println!("cargo:rustc-env=AELION_RELEASE_PUBKEY={}", release_pubkey);
     println!("cargo:rerun-if-env-changed=AECLI_VERSION");
     println!("cargo:rerun-if-env-changed=AELION_VERSION");
+    println!("cargo:rerun-if-env-changed=AELION_RELEASE_PUBKEY");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs");
+}
+
+fn resolve_release_pubkey() -> String {
+    let raw = std::env::var("AELION_RELEASE_PUBKEY").unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_RELEASE_PUBKEY.to_string();
+    }
+
+    // Normalize PEM / multi-line values into a single line because `cargo:rustc-env`
+    // does not support embedded newlines.
+    let single_line: String = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+
+    if single_line.is_empty() {
+        DEFAULT_RELEASE_PUBKEY.to_string()
+    } else {
+        single_line
+    }
 }
 
 fn resolve_build_version() -> String {
