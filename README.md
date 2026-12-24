@@ -5,16 +5,60 @@
 
 Rust CLI for remote management of Aelion Cloud panels, daemons, servers, templates, auto-scaling groups, files, settings, audit logs, and backups.
 
-## Build
+## Install
+
+Prebuilt archives (`linux-x64`, `linux-arm64`, `windows-x64`, `macos-arm64`, `macos-x64`), `SHA256SUMS.txt`, and Ed25519 signatures (`SHA256SUMS.txt.sig`) are published on [GitHub Releases](https://github.com/Aelion-Solutions/aelioncloud-cli/releases).
+
+### Linux & macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.sh | sh
+```
+
+The installer verifies the release archive against `SHA256SUMS.txt` before extracting and installs `aecli` to `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `AECLI_VERSION=v0.1.42` or `AECLI_INSTALL_DIR=/usr/local/bin`.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.ps1 | iex
+```
+
+The installer verifies `SHA256SUMS.txt` before extracting, installs `aecli.exe` to `%LOCALAPPDATA%\Programs\aecli`, and adds it to your User `PATH`. Pin a version with `$env:AECLI_VERSION = "v0.1.42"` or customize the target folder with `$env:AECLI_INSTALL_DIR`.
+
+### Self-Update
+
+Once installed, keep `aecli` up to date with built-in signed self-updates:
+
+```bash
+# Check whether a newer release is available
+aecli update --check
+
+# Verify Ed25519 signature + SHA256 digest and atomically update in place
+aecli update
+
+# Non-interactive / CI update
+aecli update --yes
+
+# Preview planned update without modifying disk
+aecli update --dry-run
+
+# Install or pin a specific release tag
+aecli update --version v0.1.42
+
+# Allow updating an unsigned release (SHA256 checksum is still strictly enforced)
+aecli update --allow-unsigned
+```
+
+By default, `aecli update` fails closed unless `SHA256SUMS.txt.sig` verifies cleanly against the embedded Ed25519 release public key (`AELION_RELEASE_PUBKEY`) AND the downloaded platform archive matches its SHA256 digest in `SHA256SUMS.txt`. Set `AECLI_UPDATE_BASE_URL` to target a release mirror or local test server.
+
+## Build from Source
 
 ```bash
 cargo build
 cargo build --release
 ```
 
-Release binary lives at `target/release/aecli` (`target/release/aecli.exe` on Windows).
-
-Prebuilt archives (`linux-x64`, `linux-arm64`, `windows-x64`, `macos-arm64`, `macos-x64`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/Aelion-Solutions/aelioncloud-cli/releases).
+Release binary lives at `target/release/aecli` (`target/release/aecli.exe` on Windows). To embed a release signing public key in custom builds, set `AELION_RELEASE_PUBKEY` (32-byte raw Ed25519 public key in base64 or hex) before compiling.
 
 ## Multi-Profile Contexts
 
@@ -160,11 +204,33 @@ aecli backups panel-export --output ./panel-backup.json
 aecli health
 aecli status
 aecli doctor
+aecli update --check
 aecli version
 aecli logs system --lines 100
 aecli maintenance jobs
 aecli maintenance cleanup
 ```
+
+## Release Signing (Maintainers)
+
+`.github/workflows/release.yml` automatically signs `dist/SHA256SUMS.txt` -> `dist/SHA256SUMS.txt.sig` (base64-encoded 64-byte raw Ed25519 signature) using `scripts/sign-release.mjs` when `RELEASE_SIGNING_KEY` is configured, and embeds `AELION_RELEASE_PUBKEY` into release binaries at compile time.
+
+To generate and configure a release signing keypair (never commit the private key to git):
+
+```bash
+# 1. Generate a PKCS#8 Ed25519 private key (store ONLY in GitHub Actions Secret: RELEASE_SIGNING_KEY)
+openssl genpkey -algorithm ED25519 -out release-signing-key.pem
+
+# 2. Extract the raw 32-byte base64 public key (store in GitHub Repository Variable: AELION_RELEASE_PUBKEY)
+node -e "const fs=require('fs'),c=require('crypto'); const spki=c.createPublicKey(fs.readFileSync('release-signing-key.pem')).export({type:'spki',format:'der'}); console.log(spki.subarray(-32).toString('base64'));"
+```
+
+Then configure the repository settings in GitHub:
+
+1. **Actions Secret `RELEASE_SIGNING_KEY`**: paste the contents of `release-signing-key.pem` (also accepts a 32-byte raw seed in hex or base64). Delete the local PEM file or move it to offline/vault storage afterward.
+2. **Actions Variable `AELION_RELEASE_PUBKEY`**: paste the 44-character base64 public key printed in step 2.
+
+If `RELEASE_SIGNING_KEY` is not yet configured, releases still publish `SHA256SUMS.txt` and provenance attestations with a warning, and users can opt in with `aecli update --allow-unsigned`.
 
 ## Dev Checks
 

@@ -121,6 +121,7 @@ jobs:
       - name: Build release binary
         env:
           AECLI_VERSION: ${{ needs.resolve-tag.outputs.version }}
+          AELION_RELEASE_PUBKEY: ${{ vars.AELION_RELEASE_PUBKEY || secrets.AELION_RELEASE_PUBKEY }}
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package release archive
@@ -174,6 +175,18 @@ jobs:
           cd dist
           sha256sum aecli-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          AELION_RELEASE_PUBKEY: ${{ vars.AELION_RELEASE_PUBKEY || secrets.AELION_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::warning::RELEASE_SIGNING_KEY secret is not configured; skipping SHA256SUMS.txt.sig generation. Configure secrets.RELEASE_SIGNING_KEY and vars.AELION_RELEASE_PUBKEY to enable signed self-updates."
+            exit 0
+          fi
+          node scripts/sign-release.mjs dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4

@@ -1,0 +1,1360 @@
+use crate::cli::{CommandContext, UpdateArgs};
+use crate::error::{CliError, Result};
+use crate::utils::{
+    create_spinner, format_bytes, output_options, print_info, print_json, print_section,
+    print_success,
+};
+use base64::Engine;
+use colored::Colorize;
+use dialoguer::Confirm;
+use ed25519_dalek::{Signature, VerifyingKey};
+use flate2::read::GzDecoder;
+use reqwest::{Client, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fmt;
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tar::Archive;
+use tempfile::NamedTempFile;
+use zip::ZipArchive;
+
+pub(crate) const DEFAULT_UPDATE_BASE_URL: &str =
+    "https://api.github.com/repos/Aelion-Solutions/aelioncloud-cli";
+pub(crate) const UPDATE_BASE_URL_ENV: &str = "AECLI_UPDATE_BASE_URL";
+const EMBEDDED_RELEASE_PUBKEY: &str = env!("AELION_RELEASE_PUBKEY");
+const UNCONFIGURED_PUBKEY_MARKER: &str = "UNCONFIGURED";
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreReleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<PreReleaseIdent>,
+}
+
+impl SemVer {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let without_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+
+        let without_build = without_v.split('+').next().unwrap_or("");
+        let (core, pre_str) = match without_build.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (without_build, None),
+        };
+
+        let mut parts = core.split('.');
+        let parse_part = |part: Option<&str>| -> Result<u64> {
+            let value = part.ok_or_else(|| {
+                CliError::Config(format!(
+                    "Invalid semantic version '{}': expected MAJOR.MINOR.PATCH",
+                    raw
+                ))
+            })?;
+            if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                return Err(CliError::Config(format!(
+                    "Invalid semantic version '{}': non-numeric component '{}'",
+                    raw, value
+                )));
+            }
+            value.parse::<u64>().map_err(|_| {
+                CliError::Config(format!(
+                    "Invalid semantic version '{}': numeric overflow in '{}'",
+                    raw, value
+                ))
+            })
+        };
+
+        let major = parse_part(parts.next())?;
+        let minor = parse_part(parts.next())?;
+        let patch = parse_part(parts.next())?;
+        if parts.next().is_some() {
+            return Err(CliError::Config(format!(
+                "Invalid semantic version '{}': too many dot-separated components",
+                raw
+            )));
+        }
+
+        let mut pre = Vec::new();
+        if let Some(pre_raw) = pre_str {
+            if pre_raw.is_empty() {
+                return Err(CliError::Config(format!(
+                    "Invalid semantic version '{}': empty prerelease identifier",
+                    raw
+                )));
+            }
+            for ident in pre_raw.split('.') {
+                if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    return Err(CliError::Config(format!(
+                        "Invalid semantic version '{}': invalid prerelease identifier '{}'",
+                        raw, ident
+                    )));
+                }
+                if ident.chars().all(|c| c.is_ascii_digit()) {
+                    let num = ident.parse::<u64>().map_err(|_| {
+                        CliError::Config(format!(
+                            "Invalid semantic version '{}': numeric overflow in prerelease '{}'",
+                            raw, ident
+                        ))
+                    })?;
+                    pre.push(PreReleaseIdent::Numeric(num));
+                } else {
+                    pre.push(PreReleaseIdent::AlphaNumeric(ident.to_string()));
+                }
+            }
+        }
+
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for SemVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if !self.pre.is_empty() {
+            write!(f, "-")?;
+            for (idx, ident) in self.pre.iter().enumerate() {
+                if idx > 0 {
+                    write!(f, ".")?;
+                }
+                match ident {
+                    PreReleaseIdent::Numeric(n) => write!(f, "{}", n)?,
+                    PreReleaseIdent::AlphaNumeric(s) => write!(f, "{}", s)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TargetPlatform {
+    pub slug: &'static str,
+    pub archive_ext: &'static str,
+    pub binary_name: &'static str,
+}
+
+impl TargetPlatform {
+    pub(crate) fn from_os_arch(os: &str, arch: &str) -> Result<Self> {
+        match (os, arch) {
+            ("linux", "x86_64") => Ok(Self {
+                slug: "linux-x64",
+                archive_ext: "tar.gz",
+                binary_name: "aecli",
+            }),
+            ("linux", "aarch64") => Ok(Self {
+                slug: "linux-arm64",
+                archive_ext: "tar.gz",
+                binary_name: "aecli",
+            }),
+            ("windows", "x86_64") => Ok(Self {
+                slug: "windows-x64",
+                archive_ext: "zip",
+                binary_name: "aecli.exe",
+            }),
+            ("macos", "aarch64") => Ok(Self {
+                slug: "macos-arm64",
+                archive_ext: "tar.gz",
+                binary_name: "aecli",
+            }),
+            ("macos", "x86_64") => Ok(Self {
+                slug: "macos-x64",
+                archive_ext: "tar.gz",
+                binary_name: "aecli",
+            }),
+            _ => Err(CliError::Config(format!(
+                "Unsupported platform for self-update: {} {} (supported: linux-x64, linux-arm64, windows-x64, macos-arm64, macos-x64)",
+                os, arch
+            ))),
+        }
+    }
+
+    pub(crate) fn current() -> Result<Self> {
+        Self::from_os_arch(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub(crate) fn archive_name(&self, tag: &str) -> String {
+        format!("aecli-{}-{}.{}", tag, self.slug, self.archive_ext)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateRuntime {
+    pub base_url: String,
+    pub allow_http: bool,
+    pub current_version: String,
+    pub release_pubkey: String,
+    pub platform: TargetPlatform,
+    pub target_binary_path: PathBuf,
+}
+
+impl UpdateRuntime {
+    pub(crate) fn from_env() -> Result<Self> {
+        let (base_url, allow_http) = resolve_update_base_url()?;
+        let platform = TargetPlatform::current()?;
+        let target_binary_path = resolve_current_exe_path()?;
+        Ok(Self {
+            base_url,
+            allow_http,
+            current_version: crate::VERSION.to_string(),
+            release_pubkey: EMBEDDED_RELEASE_PUBKEY.to_string(),
+            platform,
+            target_binary_path,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckReport {
+    status: &'static str,
+    current_version: String,
+    target_version: String,
+    tag: String,
+    release_name: Option<String>,
+    release_url: Option<String>,
+    published_at: Option<String>,
+    platform: &'static str,
+    asset_name: String,
+    asset_available: bool,
+    asset_size: Option<u64>,
+    checksums_available: bool,
+    signature_available: bool,
+    pubkey_configured: bool,
+    update_available: bool,
+    up_to_date: bool,
+    version_pinned: bool,
+}
+
+pub async fn run(context: &CommandContext, args: &UpdateArgs) -> Result<()> {
+    let runtime = UpdateRuntime::from_env()?;
+    run_with_runtime(context, args, &runtime).await
+}
+
+pub(crate) async fn run_with_runtime(
+    context: &CommandContext,
+    args: &UpdateArgs,
+    runtime: &UpdateRuntime,
+) -> Result<()> {
+    let current_semver = SemVer::parse(&runtime.current_version)?;
+    let release_url = build_release_url(&runtime.base_url, args.version.as_deref())?;
+    let client = build_http_client(&runtime.current_version)?;
+
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        match &args.version {
+            Some(tag) => format!("Fetching release {}...", normalize_tag(tag)?),
+            None => "Checking for aecli updates...".to_string(),
+        },
+    );
+    let release = fetch_release(&client, &release_url).await?;
+    spinner.finish_and_clear();
+
+    let target_semver = SemVer::parse(&release.tag_name)?;
+    let update_available = target_semver > current_semver;
+    let up_to_date = target_semver <= current_semver;
+    let version_pinned = args.version.is_some();
+
+    let archive_name = runtime.platform.archive_name(&release.tag_name);
+    let archive_asset = release.assets.iter().find(|a| a.name == archive_name);
+    let checksums_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_ASSET_NAME);
+    let signature_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_SIG_ASSET_NAME);
+    let pubkey_configured = parse_verifying_key(&runtime.release_pubkey).is_ok();
+
+    if args.check {
+        let report = UpdateCheckReport {
+            status: if update_available {
+                "update_available"
+            } else {
+                "up_to_date"
+            },
+            current_version: current_semver.to_string(),
+            target_version: target_semver.to_string(),
+            tag: release.tag_name.clone(),
+            release_name: release.name.clone(),
+            release_url: release.html_url.clone(),
+            published_at: release.published_at.clone(),
+            platform: runtime.platform.slug,
+            asset_name: archive_name,
+            asset_available: archive_asset.is_some(),
+            asset_size: archive_asset.and_then(|a| a.size),
+            checksums_available: checksums_asset.is_some(),
+            signature_available: signature_asset.is_some(),
+            pubkey_configured,
+            update_available,
+            up_to_date,
+            version_pinned,
+        };
+
+        if context.json_output() {
+            print_json(&report);
+            return Ok(());
+        }
+
+        print_check_summary(&report);
+        return Ok(());
+    }
+
+    if !version_pinned && up_to_date {
+        if context.dry_run() {
+            print_json(&serde_json::json!({
+                "dryRun": true,
+                "command": "update",
+                "status": "up_to_date",
+                "currentVersion": current_semver.to_string(),
+                "targetVersion": target_semver.to_string(),
+                "tag": release.tag_name,
+                "platform": runtime.platform.slug,
+                "updateAvailable": false,
+                "upToDate": true,
+                "wouldUpdate": false,
+                "installPath": runtime.target_binary_path.display().to_string(),
+            }));
+            return Ok(());
+        }
+
+        if context.json_output() {
+            print_json(&serde_json::json!({
+                "status": "up_to_date",
+                "updated": false,
+                "upToDate": true,
+                "updateAvailable": false,
+                "currentVersion": current_semver.to_string(),
+                "targetVersion": target_semver.to_string(),
+                "tag": release.tag_name,
+            }));
+            return Ok(());
+        }
+
+        print_success(&format!(
+            "aecli is already up to date (current: v{}, latest: {})",
+            current_semver, release.tag_name
+        ));
+        return Ok(());
+    }
+
+    let archive_asset = archive_asset.ok_or_else(|| {
+        CliError::Api(format!(
+            "Release {} does not contain an archive for platform '{}' (expected '{}').",
+            release.tag_name, runtime.platform.slug, archive_name
+        ))
+    })?;
+    let checksums_asset = checksums_asset.ok_or_else(|| {
+        CliError::Api(format!(
+            "Release {} is missing required checksum manifest '{}'. Refusing to update.",
+            release.tag_name, CHECKSUMS_ASSET_NAME
+        ))
+    })?;
+
+    validate_download_url(&archive_asset.browser_download_url, runtime.allow_http)?;
+    validate_download_url(&checksums_asset.browser_download_url, runtime.allow_http)?;
+    if let Some(sig_asset) = signature_asset {
+        validate_download_url(&sig_asset.browser_download_url, runtime.allow_http)?;
+    }
+
+    if context.dry_run() {
+        print_json(&serde_json::json!({
+            "dryRun": true,
+            "command": "update",
+            "status": "planned",
+            "currentVersion": current_semver.to_string(),
+            "targetVersion": target_semver.to_string(),
+            "tag": release.tag_name,
+            "platform": runtime.platform.slug,
+            "assetName": archive_asset.name,
+            "assetUrl": archive_asset.browser_download_url,
+            "assetSize": archive_asset.size,
+            "checksumsUrl": checksums_asset.browser_download_url,
+            "signaturePresent": signature_asset.is_some(),
+            "signatureUrl": signature_asset.map(|a| a.browser_download_url.as_str()),
+            "pubkeyConfigured": pubkey_configured,
+            "allowUnsigned": args.allow_unsigned,
+            "updateAvailable": update_available,
+            "upToDate": up_to_date,
+            "wouldUpdate": true,
+            "installPath": runtime.target_binary_path.display().to_string(),
+        }));
+        return Ok(());
+    }
+
+    if !context.skip_confirmations() {
+        let unsigned_note = if args.allow_unsigned {
+            " [unsigned allowed; SHA256 verified]"
+        } else {
+            ""
+        };
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Update aecli from v{} to {}{}?",
+                current_semver, release.tag_name, unsigned_note
+            ))
+            .default(true)
+            .interact()
+            .unwrap_or(false);
+        if !confirmed {
+            if context.json_output() {
+                print_json(&serde_json::json!({
+                    "status": "cancelled",
+                    "updated": false,
+                    "currentVersion": current_semver.to_string(),
+                    "targetVersion": target_semver.to_string(),
+                    "tag": release.tag_name,
+                }));
+            } else {
+                print_info("Update cancelled");
+            }
+            return Ok(());
+        }
+    }
+
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Verifying release {} metadata...", release.tag_name),
+    );
+
+    let checksums_bytes = download_bytes(
+        &client,
+        &checksums_asset.browser_download_url,
+        runtime.allow_http,
+    )
+    .await?;
+
+    let sig_result = verify_release_signature(
+        &client,
+        &release.tag_name,
+        &checksums_bytes,
+        signature_asset,
+        &runtime.release_pubkey,
+        runtime.allow_http,
+        args.allow_unsigned,
+    )
+    .await;
+
+    let signature_verified = match sig_result {
+        Ok(verified) => verified,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
+
+    let expected_sha256 = match find_expected_sha256(&checksums_bytes, &archive_name) {
+        Ok(digest) => digest,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
+
+    spinner.set_message(format!("Downloading {}...", archive_asset.name));
+    let archive_bytes = match download_bytes(
+        &client,
+        &archive_asset.browser_download_url,
+        runtime.allow_http,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
+
+    spinner.set_message("Verifying SHA256 digest and extracting binary...");
+    let actual_sha256 = match verify_sha256(&archive_bytes, &expected_sha256) {
+        Ok(digest) => digest,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
+
+    let binary_bytes = match extract_binary_from_archive(&archive_bytes, runtime.platform) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
+
+    spinner.set_message("Installing updated aecli binary...");
+    if let Err(err) = replace_binary(&runtime.target_binary_path, &binary_bytes) {
+        spinner.finish_and_clear();
+        return Err(err);
+    }
+
+    spinner.finish_and_clear();
+
+    if context.json_output() {
+        print_json(&serde_json::json!({
+            "status": "updated",
+            "updated": true,
+            "previousVersion": current_semver.to_string(),
+            "version": target_semver.to_string(),
+            "tag": release.tag_name,
+            "platform": runtime.platform.slug,
+            "asset": archive_asset.name,
+            "sha256": actual_sha256,
+            "signatureVerified": signature_verified,
+            "installPath": runtime.target_binary_path.display().to_string(),
+        }));
+        return Ok(());
+    }
+
+    print_success(&format!(
+        "Updated aecli from v{} to {} ({})",
+        current_semver,
+        release.tag_name,
+        runtime.target_binary_path.display()
+    ));
+    print_info(&format!(
+        "SHA256 verified ({}) | Ed25519 signature: {}",
+        &actual_sha256[..16],
+        if signature_verified {
+            "verified".green().to_string()
+        } else {
+            "skipped (--allow-unsigned)".yellow().to_string()
+        }
+    ));
+    Ok(())
+}
+
+fn print_check_summary(report: &UpdateCheckReport) {
+    print_section("Update Check");
+    println!();
+    println!(
+        "  {:<18} v{}",
+        "Current Version:".bright_black(),
+        report.current_version.bold()
+    );
+    println!(
+        "  {:<18} {}",
+        "Target Release:".bright_black(),
+        report.tag.bold()
+    );
+    println!(
+        "  {:<18} {}",
+        "Status:".bright_black(),
+        if report.update_available {
+            "UPDATE AVAILABLE".yellow().bold().to_string()
+        } else {
+            "UP TO DATE".green().bold().to_string()
+        }
+    );
+    println!(
+        "  {:<18} {} ({})",
+        "Platform Asset:".bright_black(),
+        report.asset_name,
+        report
+            .asset_size
+            .map(|s| format_bytes(s as i64))
+            .unwrap_or_else(|| {
+                if report.asset_available {
+                    "available".to_string()
+                } else {
+                    "missing".red().to_string()
+                }
+            })
+    );
+    println!(
+        "  {:<18} {}",
+        "Signature:".bright_black(),
+        match (report.signature_available, report.pubkey_configured) {
+            (true, true) => "signed (SHA256SUMS.txt.sig present)".green().to_string(),
+            (true, false) => "signed, but embedded release pubkey is unconfigured"
+                .yellow()
+                .to_string(),
+            (false, _) => "unsigned (SHA256SUMS.txt.sig absent)".yellow().to_string(),
+        }
+    );
+    if let Some(url) = &report.release_url {
+        println!("  {:<18} {}", "Release URL:".bright_black(), url);
+    }
+    println!();
+    if report.update_available {
+        print_info("Run 'aecli update' to install this release.");
+    }
+}
+
+fn resolve_update_base_url() -> Result<(String, bool)> {
+    if let Ok(raw) = std::env::var(UPDATE_BASE_URL_ENV) {
+        let trimmed = raw.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            let parsed = Url::parse(&trimmed).map_err(|err| {
+                CliError::Config(format!(
+                    "Invalid {} URL '{}': {}",
+                    UPDATE_BASE_URL_ENV, trimmed, err
+                ))
+            })?;
+            let scheme = parsed.scheme();
+            if scheme != "https" && scheme != "http" {
+                return Err(CliError::Config(format!(
+                    "Invalid {} scheme '{}': expected http or https",
+                    UPDATE_BASE_URL_ENV, scheme
+                )));
+            }
+            return Ok((trimmed, scheme == "http"));
+        }
+    }
+
+    Ok((DEFAULT_UPDATE_BASE_URL.to_string(), false))
+}
+
+fn resolve_current_exe_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|err| {
+        CliError::Config(format!(
+            "Failed to determine current executable path: {}",
+            err
+        ))
+    })?;
+    Ok(fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+pub(crate) fn normalize_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Config(
+            "Release version tag cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return Err(CliError::Config(format!(
+            "Invalid release tag '{}': contains unsupported characters",
+            raw
+        )));
+    }
+    if trimmed.starts_with('v') {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("v{}", trimmed))
+    }
+}
+
+pub(crate) fn build_release_url(base_url: &str, version: Option<&str>) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let releases_prefix = if trimmed.ends_with("/releases") {
+        trimmed.to_string()
+    } else {
+        format!("{}/releases", trimmed)
+    };
+
+    match version {
+        Some(tag) => {
+            let normalized = normalize_tag(tag)?;
+            Ok(format!("{}/tags/{}", releases_prefix, normalized))
+        }
+        None => Ok(format!("{}/latest", releases_prefix)),
+    }
+}
+
+fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<Url> {
+    let parsed = Url::parse(raw_url).map_err(|err| {
+        CliError::Network(format!("Invalid release asset URL '{}': {}", raw_url, err))
+    })?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_http => Ok(parsed),
+        scheme => Err(CliError::Network(format!(
+            "Refusing to download release asset over insecure scheme '{}' ({})",
+            scheme, raw_url
+        ))),
+    }
+}
+
+fn build_http_client(current_version: &str) -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("aecli/{}", current_version))
+        .build()
+        .map_err(|err| CliError::Network(format!("Failed to initialize HTTP client: {}", err)))
+}
+
+async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
+    let parsed = Url::parse(url)
+        .map_err(|err| CliError::Config(format!("Invalid release URL '{}': {}", url, err)))?;
+    let mut request = client
+        .get(parsed.clone())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+
+    if parsed.host_str() == Some("api.github.com") {
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+    }
+
+    let response = request.send().await?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Err(CliError::Api(format!(
+            "Release metadata not found at {} (HTTP 404). Check that the requested tag exists.",
+            url
+        )));
+    }
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        let body = response.text().await.unwrap_or_default();
+        if body.to_ascii_lowercase().contains("rate limit") {
+            return Err(CliError::Api(
+                "GitHub API rate limit exceeded. Set GITHUB_TOKEN or retry later.".to_string(),
+            ));
+        }
+        return Err(CliError::Api(format!(
+            "GitHub API request rejected ({}): {}",
+            status,
+            body.trim()
+        )));
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CliError::Api(format!(
+            "Failed to fetch release metadata ({}): {}",
+            status,
+            body.trim()
+        )));
+    }
+
+    response
+        .json::<GitHubRelease>()
+        .await
+        .map_err(|err| CliError::Json(format!("Failed to parse GitHub release metadata: {}", err)))
+}
+
+async fn download_bytes(client: &Client, url: &str, allow_http: bool) -> Result<Vec<u8>> {
+    let parsed = validate_download_url(url, allow_http)?;
+    let response = client.get(parsed).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CliError::Api(format!(
+            "Failed to download '{}' (HTTP {}): {}",
+            url,
+            status,
+            body.trim()
+        )));
+    }
+    let bytes = response.bytes().await?;
+    Ok(bytes.to_vec())
+}
+
+pub(crate) fn parse_verifying_key(raw: &str) -> Result<VerifyingKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UNCONFIGURED_PUBKEY_MARKER) {
+        return Err(CliError::Config(
+            "Embedded Ed25519 release public key is not configured in this build.".to_string(),
+        ));
+    }
+
+    // Strip PEM headers/footers and whitespace if present.
+    let stripped: String = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+
+    if stripped.is_empty() {
+        return Err(CliError::Config(
+            "Embedded Ed25519 release public key is empty.".to_string(),
+        ));
+    }
+
+    let key_bytes: [u8; 32] = if stripped.len() == 64
+        && stripped.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        let decoded = hex::decode(&stripped).map_err(|err| {
+            CliError::Config(format!("Invalid hex Ed25519 release public key: {}", err))
+        })?;
+        decoded
+            .try_into()
+            .map_err(|_| CliError::Config("Invalid Ed25519 public key length".to_string()))?
+    } else {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&stripped)
+            .map_err(|err| {
+                CliError::Config(format!(
+                    "Invalid base64 Ed25519 release public key: {}",
+                    err
+                ))
+            })?;
+        if decoded.len() == 32 {
+            decoded
+                .try_into()
+                .map_err(|_| CliError::Config("Invalid Ed25519 public key length".to_string()))?
+        } else if decoded.len() == 44 && decoded.starts_with(&ED25519_SPKI_PREFIX) {
+            decoded[12..]
+                .try_into()
+                .map_err(|_| CliError::Config("Invalid Ed25519 SPKI public key".to_string()))?
+        } else {
+            return Err(CliError::Config(format!(
+                "Invalid Ed25519 release public key length: expected 32 raw bytes or 44-byte SPKI DER, got {} bytes",
+                decoded.len()
+            )));
+        }
+    };
+
+    VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|err| CliError::Config(format!("Invalid Ed25519 release public key: {}", err)))
+}
+
+pub(crate) fn verify_ed25519_signature(
+    verifying_key: &VerifyingKey,
+    payload: &[u8],
+    sig_asset_bytes: &[u8],
+) -> Result<()> {
+    let sig_text = std::str::from_utf8(sig_asset_bytes).map_err(|_| {
+        CliError::Api("SHA256SUMS.txt.sig is not valid UTF-8 base64 text.".to_string())
+    })?;
+    let cleaned: String = sig_text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .map_err(|err| {
+            CliError::Api(format!(
+                "Failed to base64-decode SHA256SUMS.txt.sig: {}",
+                err
+            ))
+        })?;
+    let sig_bytes: [u8; 64] = decoded.try_into().map_err(|v: Vec<u8>| {
+        CliError::Api(format!(
+            "Invalid Ed25519 signature length in SHA256SUMS.txt.sig: expected 64 bytes, got {}",
+            v.len()
+        ))
+    })?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    verifying_key
+        .verify_strict(payload, &signature)
+        .map_err(|_| {
+            CliError::Api(
+                "Ed25519 signature verification failed for SHA256SUMS.txt! The release metadata may have been tampered with or signed by an untrusted key."
+                    .to_string(),
+            )
+        })
+}
+
+async fn verify_release_signature(
+    client: &Client,
+    tag: &str,
+    checksums_bytes: &[u8],
+    signature_asset: Option<&GitHubReleaseAsset>,
+    release_pubkey: &str,
+    allow_http: bool,
+    allow_unsigned: bool,
+) -> Result<bool> {
+    let verifying_key = parse_verifying_key(release_pubkey);
+
+    match (verifying_key, signature_asset) {
+        (Ok(key), Some(sig_asset)) => {
+            let sig_bytes =
+                download_bytes(client, &sig_asset.browser_download_url, allow_http).await?;
+            match verify_ed25519_signature(&key, checksums_bytes, &sig_bytes) {
+                Ok(()) => Ok(true),
+                Err(err) if !allow_unsigned => Err(err),
+                Err(err) => {
+                    warn_unsigned(&format!(
+                        "Ed25519 signature check failed ({}); continuing because --allow-unsigned was set (SHA256 digest is still enforced).",
+                        err
+                    ));
+                    Ok(false)
+                }
+            }
+        }
+        (Err(pubkey_err), _) => {
+            if !allow_unsigned {
+                return Err(CliError::Config(format!(
+                    "{} Refusing unverified update (re-run with --allow-unsigned to verify SHA256 checksum only).",
+                    pubkey_err
+                )));
+            }
+            warn_unsigned(
+                "Embedded release public key is not configured; continuing with SHA256 verification only (--allow-unsigned).",
+            );
+            Ok(false)
+        }
+        (Ok(_), None) => {
+            if !allow_unsigned {
+                return Err(CliError::Api(format!(
+                    "Release {} does not include {}. Refusing unsigned update (re-run with --allow-unsigned to verify SHA256 checksum only).",
+                    tag, CHECKSUMS_SIG_ASSET_NAME
+                )));
+            }
+            warn_unsigned(&format!(
+                "Release {} does not include {}; continuing with SHA256 verification only (--allow-unsigned).",
+                tag, CHECKSUMS_SIG_ASSET_NAME
+            ));
+            Ok(false)
+        }
+    }
+}
+
+fn warn_unsigned(message: &str) {
+    if !output_options().quiet && !output_options().json {
+        eprintln!("{} {}", "warn".yellow().bold(), message);
+    }
+}
+
+pub(crate) fn find_expected_sha256(checksums_bytes: &[u8], archive_name: &str) -> Result<String> {
+    let text = std::str::from_utf8(checksums_bytes)
+        .map_err(|_| CliError::Api("SHA256SUMS.txt is not valid UTF-8.".to_string()))?;
+
+    let mut matched: Option<String> = None;
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file_token) = parts.next() else {
+            return Err(CliError::Api(format!(
+                "Malformed line {} in SHA256SUMS.txt: missing filename",
+                line_idx + 1
+            )));
+        };
+
+        let normalized_file = file_token
+            .strip_prefix('*')
+            .unwrap_or(file_token)
+            .strip_prefix("./")
+            .unwrap_or_else(|| file_token.strip_prefix('*').unwrap_or(file_token));
+
+        if normalized_file == archive_name {
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(CliError::Api(format!(
+                    "Malformed SHA256 digest for '{}' in SHA256SUMS.txt",
+                    archive_name
+                )));
+            }
+            let lower = hash.to_ascii_lowercase();
+            if let Some(prev) = &matched {
+                if prev != &lower {
+                    return Err(CliError::Api(format!(
+                        "Conflicting SHA256 entries for '{}' in SHA256SUMS.txt",
+                        archive_name
+                    )));
+                }
+            }
+            matched = Some(lower);
+        }
+    }
+
+    matched.ok_or_else(|| {
+        CliError::Api(format!(
+            "Archive '{}' was not found in SHA256SUMS.txt. Refusing unverified download.",
+            archive_name
+        ))
+    })
+}
+
+pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<String> {
+    let expected_bytes = hex::decode(expected_hex)
+        .map_err(|_| CliError::Api(format!("Invalid expected SHA256 digest '{}'", expected_hex)))?;
+    let actual_digest = Sha256::digest(data);
+    let actual_hex = hex::encode(actual_digest);
+
+    if actual_digest.as_slice() != expected_bytes.as_slice() {
+        return Err(CliError::Api(format!(
+            "SHA256 checksum mismatch! Expected {}, got {}. Refusing to install tampered or corrupted archive.",
+            expected_hex, actual_hex
+        )));
+    }
+
+    Ok(actual_hex)
+}
+
+pub(crate) fn validate_archive_entry_path(raw_path: &str) -> Result<Vec<String>> {
+    if raw_path.contains('\0') {
+        return Err(CliError::Api(
+            "Archive rejected: entry path contains NUL byte".to_string(),
+        ));
+    }
+
+    let normalized = raw_path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(CliError::Api(format!(
+            "Archive rejected: absolute path '{}' is not permitted",
+            raw_path
+        )));
+    }
+
+    let mut segments = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(CliError::Api(format!(
+                "Archive rejected: path traversal detected in entry '{}'",
+                raw_path
+            )));
+        }
+        if segment.contains(':') {
+            return Err(CliError::Api(format!(
+                "Archive rejected: drive or device prefix detected in entry '{}'",
+                raw_path
+            )));
+        }
+        segments.push(segment.to_string());
+    }
+
+    // Secondary defense using std::path::Path components.
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::CurDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: unsafe path component in entry '{}'",
+                    raw_path
+                )));
+            }
+        }
+    }
+
+    Ok(segments)
+}
+
+pub(crate) fn extract_binary_from_archive(
+    archive_bytes: &[u8],
+    platform: TargetPlatform,
+) -> Result<Vec<u8>> {
+    match platform.archive_ext {
+        "tar.gz" => extract_binary_from_tar_gz(archive_bytes, platform.binary_name),
+        "zip" => extract_binary_from_zip(archive_bytes, platform.binary_name),
+        other => Err(CliError::Config(format!(
+            "Unsupported archive format '{}'",
+            other
+        ))),
+    }
+}
+
+fn extract_binary_from_tar_gz(archive_bytes: &[u8], expected_binary: &str) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|err| CliError::Api(format!("Failed to read tar.gz archive: {}", err)))?;
+
+    let mut extracted: Option<Vec<u8>> = None;
+
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|err| CliError::Api(format!("Corrupt tar.gz archive entry: {}", err)))?;
+
+        let raw_path_bytes = entry.path_bytes();
+        let raw_path = std::str::from_utf8(raw_path_bytes.as_ref()).map_err(|_| {
+            CliError::Api("Archive rejected: non-UTF-8 entry path in tar.gz".to_string())
+        })?;
+        let segments = validate_archive_entry_path(raw_path)?;
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(CliError::Api(format!(
+                "Archive rejected: symlink/hardlink entry '{}' is not permitted",
+                raw_path
+            )));
+        }
+
+        if entry_type.is_file() && segments.len() == 1 && segments[0] == expected_binary {
+            if extracted.is_some() {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: duplicate '{}' entries found",
+                    expected_binary
+                )));
+            }
+            let buf = read_bounded(&mut entry, MAX_EXTRACTED_BINARY_BYTES)?;
+            extracted = Some(buf);
+        }
+    }
+
+    extracted.ok_or_else(|| {
+        CliError::Api(format!(
+            "Expected binary '{}' was not found in release archive.",
+            expected_binary
+        ))
+    })
+}
+
+fn extract_binary_from_zip(archive_bytes: &[u8], expected_binary: &str) -> Result<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
+        .map_err(|err| CliError::Api(format!("Failed to read zip archive: {}", err)))?;
+
+    let mut extracted: Option<Vec<u8>> = None;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|err| CliError::Api(format!("Corrupt zip archive entry: {}", err)))?;
+
+        let raw_name = entry
+            .name()
+            .map_err(|err| CliError::Api(format!("Invalid zip archive entry name: {}", err)))?
+            .into_owned();
+        let segments = validate_archive_entry_path(&raw_name)?;
+
+        if entry.is_symlink() {
+            return Err(CliError::Api(format!(
+                "Archive rejected: symlink entry '{}' is not permitted",
+                raw_name
+            )));
+        }
+
+        if !entry.is_dir() && segments.len() == 1 && segments[0] == expected_binary {
+            if extracted.is_some() {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: duplicate '{}' entries found",
+                    expected_binary
+                )));
+            }
+            let buf = read_bounded(&mut entry, MAX_EXTRACTED_BINARY_BYTES)?;
+            extracted = Some(buf);
+        }
+    }
+
+    extracted.ok_or_else(|| {
+        CliError::Api(format!(
+            "Expected binary '{}' was not found in release archive.",
+            expected_binary
+        ))
+    })
+}
+
+fn read_bounded<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let read_count = reader
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| CliError::Api(format!("Failed to extract binary from archive: {}", err)))?;
+    if (read_count as u64) > limit {
+        return Err(CliError::Api(format!(
+            "Archive rejected: extracted binary exceeds safety limit of {} bytes",
+            limit
+        )));
+    }
+    if buf.is_empty() {
+        return Err(CliError::Api(
+            "Archive rejected: extracted binary is empty".to_string(),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<()> {
+    let target_dir = target_path.parent().ok_or_else(|| {
+        CliError::Config(format!(
+            "Cannot determine parent directory for executable '{}'",
+            target_path.display()
+        ))
+    })?;
+
+    let mut staged = NamedTempFile::new_in(target_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            CliError::Config(format!(
+                "Cannot write to '{}' (permission denied). Re-run with elevated privileges or install aecli in a user-writable directory.",
+                target_dir.display()
+            ))
+        } else {
+            CliError::Config(format!(
+                "Failed to create temporary update file in '{}': {}",
+                target_dir.display(),
+                err
+            ))
+        }
+    })?;
+
+    staged.write_all(binary_bytes)?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(staged.path(), perms)?;
+        staged.persist(target_path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to atomically replace '{}': {}",
+                target_path.display(),
+                err.error
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        replace_binary_windows(target_path, staged)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        staged.persist(target_path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to replace '{}': {}",
+                target_path.display(),
+                err.error
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn replace_binary_windows(target_path: &Path, staged: NamedTempFile) -> Result<()> {
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "Invalid target executable filename '{}'",
+                target_path.display()
+            ))
+        })?;
+
+    let backup_path = target_path.with_file_name(format!("{}.old", file_name));
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
+    }
+
+    // Close the staged file handle before renaming on Windows.
+    let staged_temp_path = staged.into_temp_path();
+    let staged_path = staged_temp_path.to_path_buf();
+
+    let had_existing = target_path.exists();
+    if had_existing {
+        fs::rename(target_path, &backup_path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to move existing executable '{}' aside to '{}': {}",
+                target_path.display(),
+                backup_path.display(),
+                err
+            ))
+        })?;
+    }
+
+    if let Err(err) = fs::rename(&staged_path, target_path) {
+        if had_existing {
+            let _ = fs::rename(&backup_path, target_path);
+        }
+        return Err(CliError::Config(format!(
+            "Failed to move updated executable into place at '{}': {}",
+            target_path.display(),
+            err
+        )));
+    }
+
+    // Disarm automatic deletion now that the staged file has been moved into place.
+    let _ = staged_temp_path.keep();
+
+    // Best-effort cleanup of the old executable (fails harmlessly if it is still running).
+    if had_existing {
+        let _ = fs::remove_file(&backup_path);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "update.tests.rs"]
+mod tests;

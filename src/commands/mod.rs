@@ -17,6 +17,7 @@ pub mod settings;
 pub mod setup;
 pub mod system;
 pub mod templates;
+pub mod update;
 pub mod users;
 
 #[cfg(test)]

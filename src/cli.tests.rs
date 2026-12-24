@@ -1,7 +1,7 @@
 use super::{
     AuditCommands, BackupsCommands, Cli, CommandContext, Commands, ContextCommands, FilesCommands,
     GlobalArgs, GroupsCommands, LoginArgs, NodesCommands, ProxyChildrenCommands, ServersCommands,
-    SettingsCommands, SetupCommands, TemplatesCommands,
+    SettingsCommands, SetupCommands, TemplatesCommands, UpdateArgs,
 };
 use clap::Parser;
 
@@ -222,6 +222,50 @@ fn parse_login_api_key_mode() {
             assert!(password.is_none());
         }
         _ => panic!("expected login command"),
+    }
+}
+
+#[test]
+fn parse_update_command_flags() {
+    let cli = Cli::parse_from(["aecli", "update"]);
+    match cli.command {
+        Commands::Update(UpdateArgs {
+            check,
+            version,
+            allow_unsigned,
+        }) => {
+            assert!(!check);
+            assert!(version.is_none());
+            assert!(!allow_unsigned);
+        }
+        _ => panic!("expected update command"),
+    }
+
+    let cli = Cli::parse_from([
+        "aecli",
+        "--json",
+        "--dry-run",
+        "--yes",
+        "update",
+        "--check",
+        "--version",
+        "v0.1.42",
+        "--allow-unsigned",
+    ]);
+    assert!(cli.global.json);
+    assert!(cli.global.dry_run);
+    assert!(cli.global.yes);
+    match cli.command {
+        Commands::Update(UpdateArgs {
+            check,
+            version,
+            allow_unsigned,
+        }) => {
+            assert!(check);
+            assert_eq!(version.as_deref(), Some("v0.1.42"));
+            assert!(allow_unsigned);
+        }
+        _ => panic!("expected update command"),
     }
 }
 

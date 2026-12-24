@@ -260,6 +260,7 @@ async fn main() {
         Commands::Status => system::status(&context).await,
         Commands::Health => system::health(&context).await,
         Commands::Doctor => system::doctor(&context).await,
+        Commands::Update(args) => update::run(&context, &args).await,
         Commands::Version => system::version(&context).await,
     };
 
