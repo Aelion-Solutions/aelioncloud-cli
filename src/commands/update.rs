@@ -25,7 +25,7 @@ use zip::ZipArchive;
 pub(crate) const DEFAULT_UPDATE_BASE_URL: &str =
     "https://api.github.com/repos/Aelion-Solutions/aelioncloud-cli";
 pub(crate) const UPDATE_BASE_URL_ENV: &str = "AECLI_UPDATE_BASE_URL";
-const EMBEDDED_RELEASE_PUBKEY: &str = env!("AELION_RELEASE_PUBKEY");
+pub(crate) const EMBEDDED_RELEASE_PUBKEY: &str = env!("AELION_RELEASE_PUBKEY");
 const UNCONFIGURED_PUBKEY_MARKER: &str = "UNCONFIGURED";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";

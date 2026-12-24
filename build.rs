@@ -15,8 +15,7 @@ const CLI_SDK_SCHEMA_FILES: &[&str] = &[
 // Default Ed25519 public key used to verify `SHA256SUMS.txt.sig` during `aecli update`.
 // Override at build time via `AELION_RELEASE_PUBKEY` (32-byte raw Ed25519 public key in base64
 // or 64-char hex, or an SPKI DER base64/PEM public key).
-// While set to this placeholder, `aecli update` fails closed unless `--allow-unsigned` is passed.
-const DEFAULT_RELEASE_PUBKEY: &str = "UNCONFIGURED";
+const DEFAULT_RELEASE_PUBKEY: &str = "nxs46zrzWzGhUhfYgmpK3wUgBXNTp/iYLNUt0JWZmyw=";
 
 fn main() {
     validate_cli_sdk_schemas();
