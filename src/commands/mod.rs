@@ -1,3 +1,4 @@
+pub mod aero;
 pub mod api_keys;
 pub mod audit;
 pub mod auth;
@@ -9,6 +10,7 @@ pub mod groups;
 pub mod logs;
 pub mod maintenance;
 pub mod nodes;
+pub mod plugins;
 pub mod servers;
 pub mod sessions;
 pub mod settings;

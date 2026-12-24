@@ -836,3 +836,165 @@ pub struct JobCleanupResult {
     #[serde(default, alias = "deleted")]
     pub count: i64,
 }
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RestConsoleCommandRequest {
+    pub command: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RestConsoleCommandResponse {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AelionPluginsResponse {
+    #[serde(default)]
+    pub packages: Vec<AelionPluginPackage>,
+    #[serde(default)]
+    pub aero: Option<PluginCacheStatus>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AelionPluginPackage {
+    pub id: String,
+    #[serde(rename = "displayName", default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub availability: String,
+    #[serde(rename = "defaultGithubRepo", default)]
+    pub default_github_repo: String,
+    #[serde(default)]
+    pub softwares: Vec<String>,
+    #[serde(default)]
+    pub status: Option<PluginCacheStatus>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PluginCacheStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(rename = "pinnedVersion", default)]
+    pub pinned_version: String,
+    #[serde(default)]
+    pub tracking: String,
+    #[serde(rename = "selectedVersion", default)]
+    pub selected_version: String,
+    #[serde(rename = "latestRemoteVersion", default)]
+    pub latest_remote_version: Option<String>,
+    #[serde(rename = "githubRepo", default)]
+    pub github_repo: String,
+    #[serde(rename = "tokenConfigured", default)]
+    pub token_configured: bool,
+    #[serde(rename = "cachedVersions", default)]
+    pub cached_versions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PluginPrefetchResponse {
+    #[serde(rename = "jobId")]
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CustomPluginSourcesResponse {
+    #[serde(default)]
+    pub sources: Vec<CustomPluginSource>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CustomPluginSource {
+    pub id: String,
+    #[serde(rename = "displayName", default)]
+    pub display_name: String,
+    #[serde(rename = "githubRepo", default)]
+    pub github_repo: String,
+    #[serde(rename = "pinnedVersion", default)]
+    pub pinned_version: Option<String>,
+    #[serde(rename = "tokenEnv", default)]
+    pub token_env: Option<String>,
+    #[serde(rename = "tokenConfigured", default)]
+    pub token_configured: bool,
+    #[serde(default)]
+    pub softwares: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(rename = "autoInstall", default)]
+    pub auto_install: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CustomPluginPrefetchResponse {
+    #[serde(rename = "sourceId")]
+    pub source_id: String,
+    #[serde(default)]
+    pub results: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CustomPluginInstallResponse {
+    #[serde(rename = "sourceId")]
+    pub source_id: String,
+    #[serde(rename = "serverId")]
+    pub server_id: String,
+    #[serde(default)]
+    pub written: bool,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AeroPlayersResponse {
+    #[serde(default)]
+    pub players: Vec<AeroPlayerEntry>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AeroPlayerEntry {
+    pub uuid: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AeroTransferRequest {
+    pub uuid: String,
+    #[serde(rename = "proxyServerName", skip_serializing_if = "Option::is_none")]
+    pub proxy_server_name: Option<String>,
+    #[serde(rename = "serverId", skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(rename = "serverName", skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(rename = "groupId", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(rename = "groupName", skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AeroTransferResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(rename = "proxyServerName", default)]
+    pub proxy_server_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AeroRotateTokensResponse {
+    #[serde(default)]
+    pub rotated: bool,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(rename = "controlPort", default)]
+    pub control_port: Option<i32>,
+}

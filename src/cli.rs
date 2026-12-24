@@ -101,6 +101,14 @@ pub enum Commands {
     #[command(subcommand)]
     Files(FilesCommands),
 
+    /// Manage built-in and custom plugins
+    #[command(subcommand)]
+    Plugins(PluginsCommands),
+
+    /// Manage Aero players and bridge tokens
+    #[command(subcommand)]
+    Aero(AeroCommands),
+
     /// Manage API keys
     #[command(subcommand)]
     ApiKeys(ApiKeyCommands),
@@ -1239,6 +1247,132 @@ pub enum LogsCommands {
         /// Follow new log output when supported
         #[arg(long)]
         follow: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginsCommands {
+    /// List built-in Aelion plugin catalog packages and cache status
+    #[command(alias = "ls")]
+    List,
+
+    /// Queue a prefetch job for a built-in plugin package
+    Prefetch {
+        /// Plugin package ID (e.g. aero, signs, npcs)
+        package: String,
+    },
+
+    /// Manage plugin version caches
+    #[command(subcommand)]
+    Cache(PluginCacheCommands),
+
+    /// Manage operator-configured custom/private plugin sources
+    #[command(subcommand)]
+    Custom(CustomPluginsCommands),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCacheCommands {
+    /// Delete a specific cached version of a built-in plugin package
+    #[command(alias = "rm")]
+    Delete {
+        /// Plugin package ID
+        package: String,
+
+        /// Cached version to remove
+        version: String,
+    },
+
+    /// Clear cached versions for a built-in plugin package
+    Clear {
+        /// Plugin package ID
+        package: String,
+
+        /// Cleanup mode: unused or all
+        #[arg(long, default_value = "unused")]
+        mode: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CustomPluginsCommands {
+    /// List operator-configured custom plugin sources (tokens redacted)
+    #[command(alias = "ls")]
+    List,
+
+    /// Prefetch a custom plugin source from its GitHub Release
+    Prefetch {
+        /// Custom plugin source ID
+        source_id: String,
+    },
+
+    /// Install a custom plugin source JAR onto a server
+    Install {
+        /// Custom plugin source ID
+        source_id: String,
+
+        /// Target server ID
+        server_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AeroTransferArgs {
+    /// Server ID running Aero
+    pub server_id: String,
+
+    /// Player UUID
+    pub uuid: String,
+
+    /// Target proxy backend name
+    #[arg(long)]
+    pub proxy_server: Option<String>,
+
+    /// Target panel server ID
+    #[arg(long)]
+    pub server: Option<String>,
+
+    /// Target panel server name
+    #[arg(long)]
+    pub server_name: Option<String>,
+
+    /// Target server group ID
+    #[arg(long)]
+    pub group: Option<String>,
+
+    /// Target server group name
+    #[arg(long)]
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AeroCommands {
+    /// List online players reported by Aero for a server
+    Players {
+        /// Server ID
+        server_id: String,
+    },
+
+    /// Kick an online player via Aero
+    Kick {
+        /// Server ID
+        server_id: String,
+
+        /// Player UUID
+        uuid: String,
+
+        /// Optional kick reason message
+        #[arg(long)]
+        message: Option<String>,
+    },
+
+    /// Transfer an online player via Aero
+    Transfer(AeroTransferArgs),
+
+    /// Rotate Aero bridge tokens for a server
+    RotateTokens {
+        /// Server ID
+        server_id: String,
     },
 }
 

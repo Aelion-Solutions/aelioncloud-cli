@@ -10,10 +10,11 @@ mod utils;
 
 use clap::Parser;
 use cli::{
-    ApiKeyCommands, AuditCommands, BackupsCommands, Cli, CommandContext, Commands, ConsoleCommands,
-    ContextCommands, FilesCommands, GroupsCommands, LogsCommands, MaintenanceCommands,
-    NodesCommands, ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands,
-    SetupCommands, TemplatesCommands, UsersCommands,
+    AeroCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli, CommandContext, Commands,
+    ConsoleCommands, ContextCommands, CustomPluginsCommands, FilesCommands, GroupsCommands,
+    LogsCommands, MaintenanceCommands, NodesCommands, PluginCacheCommands, PluginsCommands,
+    ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands, SetupCommands,
+    TemplatesCommands, UsersCommands,
 };
 use commands::*;
 use error::CliError;
@@ -158,6 +159,40 @@ async fn main() {
                 force,
             } => files::delete(&context, &target, &path, force).await,
             FilesCommands::Mkdir { target, path } => files::mkdir(&context, &target, &path).await,
+        },
+        Commands::Plugins(cmd) => match cmd {
+            PluginsCommands::List => plugins::list(&context).await,
+            PluginsCommands::Prefetch { package } => plugins::prefetch(&context, &package).await,
+            PluginsCommands::Cache(sub) => match sub {
+                PluginCacheCommands::Delete { package, version } => {
+                    plugins::cache_delete(&context, &package, &version).await
+                }
+                PluginCacheCommands::Clear { package, mode } => {
+                    plugins::cache_clear(&context, &package, &mode).await
+                }
+            },
+            PluginsCommands::Custom(sub) => match sub {
+                CustomPluginsCommands::List => plugins::custom_list(&context).await,
+                CustomPluginsCommands::Prefetch { source_id } => {
+                    plugins::custom_prefetch(&context, &source_id).await
+                }
+                CustomPluginsCommands::Install {
+                    source_id,
+                    server_id,
+                } => plugins::custom_install(&context, &source_id, &server_id).await,
+            },
+        },
+        Commands::Aero(cmd) => match cmd {
+            AeroCommands::Players { server_id } => aero::players(&context, &server_id).await,
+            AeroCommands::Kick {
+                server_id,
+                uuid,
+                message,
+            } => aero::kick(&context, &server_id, &uuid, message).await,
+            AeroCommands::Transfer(args) => aero::transfer(&context, &args).await,
+            AeroCommands::RotateTokens { server_id } => {
+                aero::rotate_tokens(&context, &server_id).await
+            }
         },
         Commands::ApiKeys(cmd) => match cmd {
             ApiKeyCommands::List => api_keys::list(&context).await,

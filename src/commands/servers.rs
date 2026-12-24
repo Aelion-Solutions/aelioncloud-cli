@@ -3,7 +3,8 @@ use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs};
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
-    ProxyChildrenResponse, ProxySyncResult, Server,
+    ProxyChildrenResponse, ProxySyncResult, RestConsoleCommandRequest, RestConsoleCommandResponse,
+    Server,
 };
 use crate::utils::{
     create_spinner, format_date, format_status, print_error, print_info, print_json, print_section,
@@ -328,38 +329,47 @@ pub async fn command(context: &CommandContext, id: &str, command_tokens: &[Strin
     }
 
     let config = context.require_auth()?;
-    if config.is_api_key_auth() {
-        return Err(CliError::Auth(
-            "Sending console commands requires JWT authentication (PanelService Connect-RPC does not accept API keys). Run 'aecli login' with username and password."
-                .to_string(),
-        ));
-    }
-
     let spinner = create_spinner(
         context.spinner_enabled(),
         format!("Sending command to server {}...", id),
     );
 
-    let client = ApiClient::new(config);
-    let request = ConsoleCommandRequest {
-        server_id: id.to_string(),
-        command: command_text.clone(),
-    };
-    let result: ConsoleCommandResult = client
-        .post_connect_json(
-            "/rpc/aelion.cloud.v2.PanelService/SendConsoleCommand",
-            &request,
-        )
-        .await?;
-
-    spinner.finish_and_clear();
-
-    if !result.success {
-        return Err(CliError::Api(
-            result
-                .error
-                .unwrap_or_else(|| "Console command failed".to_string()),
-        ));
+    let client = ApiClient::new(config.clone());
+    if config.is_api_key_auth() {
+        let encoded_id = ApiClient::encode_path_segments(id);
+        let request = RestConsoleCommandRequest {
+            command: command_text.clone(),
+        };
+        let result: RestConsoleCommandResponse = client
+            .post(&format!("/api/servers/{}/command", encoded_id), &request)
+            .await?;
+        spinner.finish_and_clear();
+        if !result.success {
+            return Err(CliError::Api(
+                result
+                    .error
+                    .unwrap_or_else(|| "Console command failed".to_string()),
+            ));
+        }
+    } else {
+        let request = ConsoleCommandRequest {
+            server_id: id.to_string(),
+            command: command_text.clone(),
+        };
+        let result: ConsoleCommandResult = client
+            .post_connect_json(
+                "/rpc/aelion.cloud.v2.PanelService/SendConsoleCommand",
+                &request,
+            )
+            .await?;
+        spinner.finish_and_clear();
+        if !result.success {
+            return Err(CliError::Api(
+                result
+                    .error
+                    .unwrap_or_else(|| "Console command failed".to_string()),
+            ));
+        }
     }
 
     if context.json_output() {
