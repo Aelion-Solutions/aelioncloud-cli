@@ -1,7 +1,7 @@
 use super::{
     build_release_url, extract_binary_from_archive, find_expected_sha256, parse_verifying_key, run,
     run_with_runtime, validate_archive_entry_path, verify_ed25519_signature, SemVer,
-    TargetPlatform, UpdateRuntime, UPDATE_BASE_URL_ENV,
+    TargetPlatform, UpdateRuntime, EMBEDDED_RELEASE_PUBKEY, UPDATE_BASE_URL_ENV,
 };
 use crate::cli::UpdateArgs;
 use crate::commands::test_support::{
@@ -240,6 +240,7 @@ fn pubkey_and_checksums_parsing() {
     assert!(parse_verifying_key("UNCONFIGURED").is_err());
     assert!(parse_verifying_key("").is_err());
     assert!(parse_verifying_key("not-a-key").is_err());
+    assert!(parse_verifying_key(EMBEDDED_RELEASE_PUBKEY).is_ok());
 
     let digest = "a".repeat(64);
     let sums = format!(
