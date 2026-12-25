@@ -1256,12 +1256,19 @@ fn replace_binary_handles_fresh_install_stale_backup_and_invalid_targets() {
     replace_binary(&fresh_path, b"fresh-binary-v1").unwrap();
     assert_eq!(fs::read(&fresh_path).unwrap(), b"fresh-binary-v1");
 
-    // Replacing existing binary when stale .old already exists
+    // Replacing existing binary (cleans up stale .old backup on Windows, atomic persist with 0o755 on Unix)
     let stale_old = temp.path().join("aecli-fresh.exe.old");
     fs::write(&stale_old, b"stale-old-backup").unwrap();
     replace_binary(&fresh_path, b"updated-binary-v2").unwrap();
     assert_eq!(fs::read(&fresh_path).unwrap(), b"updated-binary-v2");
+    #[cfg(windows)]
     assert!(!stale_old.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&fresh_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
 
     // Target is a directory -> refused cleanly
     let dir_target = temp.path().join("subdir");
