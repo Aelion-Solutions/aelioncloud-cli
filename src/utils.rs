@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::sync::OnceLock;
 
 use crate::cli::{CommandContext, GlobalArgs};
-use crate::error::{CliError, Result};
+use crate::error::{redact_secrets, CliError, Result};
 
 #[derive(Debug, Clone)]
 pub struct OutputOptions {
@@ -36,22 +36,29 @@ pub fn output_options() -> &'static OutputOptions {
 }
 
 pub fn create_spinner(enabled: bool, message: impl Into<String>) -> ProgressBar {
+    create_spinner_with(output_options(), enabled, message)
+}
+
+pub(crate) fn create_spinner_with(
+    options: &OutputOptions,
+    enabled: bool,
+    message: impl Into<String>,
+) -> ProgressBar {
     if !enabled {
         return ProgressBar::hidden();
     }
 
     let spinner = ProgressBar::new_spinner();
-    let template = if output_options().color {
+    let template = if options.color {
         "{prefix:.cyan.bold} {spinner:.cyan} {msg}"
     } else {
         "{prefix} {spinner} {msg}"
     };
-    spinner.set_style(
-        ProgressStyle::default_spinner()
-            .template(template)
-            .unwrap()
-            .tick_strings(&["-", "\\", "|", "/"]),
-    );
+    let style = ProgressStyle::default_spinner()
+        .template(template)
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .tick_strings(&["-", "\\", "|", "/"]);
+    spinner.set_style(style);
     spinner.set_prefix(label_wait().to_string());
     spinner.set_message(message.into());
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
@@ -66,7 +73,11 @@ pub fn print_json<T: Serialize>(value: &T) {
 }
 
 pub fn print_not_implemented(command: &str) {
-    if !output_options().quiet {
+    print_not_implemented_with(output_options(), command);
+}
+
+pub(crate) fn print_not_implemented_with(options: &OutputOptions, command: &str) {
+    if !options.quiet {
         eprintln!(
             "{} {} is scaffolded, but the API workflow is not implemented yet.",
             label_warn(),
@@ -144,7 +155,8 @@ pub fn format_date(date_str: &str) -> String {
 
 pub fn format_bytes(bytes: i64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    let mut size = bytes as f64;
+    let sign = if bytes < 0 { "-" } else { "" };
+    let mut size = (bytes as f64).abs();
     let mut unit_idx = 0;
 
     while size >= 1024.0 && unit_idx < UNITS.len() - 1 {
@@ -152,35 +164,53 @@ pub fn format_bytes(bytes: i64) -> String {
         unit_idx += 1;
     }
 
-    format!("{:.2} {}", size, UNITS[unit_idx])
+    format!("{}{:.2} {}", sign, size, UNITS[unit_idx])
 }
 
 pub fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len - 3])
+    let char_count = s.chars().count();
+    if char_count <= max_len {
+        return s.to_string();
     }
+
+    if max_len <= 3 {
+        return s.chars().take(max_len).collect();
+    }
+
+    let prefix: String = s.chars().take(max_len - 3).collect();
+    format!("{}...", prefix)
 }
 
 pub fn print_success(msg: &str) {
-    if !output_options().quiet && !output_options().json {
+    print_success_with(output_options(), msg);
+}
+
+pub(crate) fn print_success_with(options: &OutputOptions, msg: &str) {
+    if !options.quiet && !options.json {
         println!("{} {}", label_done(), msg);
     }
 }
 
 pub fn print_error(msg: &str) {
-    eprintln!("{} {}", label_error(), msg);
+    eprintln!("{} {}", label_error(), redact_secrets(msg));
 }
 
 pub fn print_info(msg: &str) {
-    if !output_options().quiet && !output_options().json {
+    print_info_with(output_options(), msg);
+}
+
+pub(crate) fn print_info_with(options: &OutputOptions, msg: &str) {
+    if !options.quiet && !options.json {
         println!("{} {}", label_info(), msg);
     }
 }
 
 pub fn print_section(title: &str) {
-    if !output_options().quiet && !output_options().json {
+    print_section_with(output_options(), title);
+}
+
+pub(crate) fn print_section_with(options: &OutputOptions, title: &str) {
+    if !options.quiet && !options.json {
         println!("\n{}", title.bold().cyan());
         println!("{}", "-".repeat(title.len()).bright_black());
     }
