@@ -1,5 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs};
+use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{
     CreateNodeRequest, CreateNodeResources, DaemonHealthResult, Node, NodeConnectionsStatus,
@@ -13,15 +14,23 @@ use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
 
+fn format_mb_resource(value: f64) -> String {
+    if value.is_finite() && value >= 0.0 {
+        format_bytes((value * 1024.0 * 1024.0) as i64)
+    } else {
+        "N/A".bright_black().to_string()
+    }
+}
+
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
 
     let spinner = create_spinner(context.spinner_enabled(), "Fetching nodes...");
 
     let client = ApiClient::new(config);
-    let nodes: Vec<Node> = client.get("/api/nodes").await?;
-
+    let result = client.get::<Vec<Node>>("/api/nodes").await;
     spinner.finish_and_clear();
+    let nodes = result?;
 
     if context.json_output() {
         print_json(&nodes);
@@ -62,7 +71,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
             node.resources
                 .as_ref()
                 .and_then(|resources| resources.memory)
-                .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
+                .map(format_mb_resource)
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),
             port_range,
             node.last_heartbeat
@@ -77,6 +86,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Node ID")?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
@@ -85,9 +95,11 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let node: Node = client.get(&format!("/api/nodes/{}", id)).await?;
-
+    let result = client
+        .get::<Node>(&format!("/api/nodes/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    let node = result?;
 
     if context.json_output() {
         print_json(&node);
@@ -147,7 +159,7 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
         node.resources
             .as_ref()
             .and_then(|resources| resources.memory)
-            .map(|memory| format_bytes((memory * 1024.0 * 1024.0) as i64))
+            .map(format_mb_resource)
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
@@ -156,7 +168,7 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
         node.resources
             .as_ref()
             .and_then(|resources| resources.disk)
-            .map(|disk| format_bytes((disk * 1024.0 * 1024.0) as i64))
+            .map(format_mb_resource)
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
     println!(
@@ -186,6 +198,14 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<()> {
+    if args.name.trim().is_empty() {
+        return Err(CliError::Config("Node name cannot be empty".to_string()));
+    }
+    if args.hostname.trim().is_empty() {
+        return Err(CliError::Config(
+            "Node hostname cannot be empty".to_string(),
+        ));
+    }
     if args.memory < 512 {
         return Err(CliError::Config(
             "Memory must be at least 512 MB".to_string(),
@@ -224,9 +244,9 @@ pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    let created: Node = client.post("/api/nodes", &request).await?;
-
+    let result = client.post::<Node, _>("/api/nodes", &request).await;
     spinner.finish_and_clear();
+    let created = result?;
 
     if context.json_output() {
         print_json(&created);
@@ -245,6 +265,44 @@ pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<(
 }
 
 pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<()> {
+    let encoded_id = encode_path_segment(&args.id, "Node ID")?;
+
+    if let Some(memory) = args.memory {
+        if memory < 512 {
+            return Err(CliError::Config(
+                "Memory must be at least 512 MB".to_string(),
+            ));
+        }
+    }
+    if let Some(disk) = args.disk {
+        if disk < 1024 {
+            return Err(CliError::Config(
+                "Disk must be at least 1024 MB".to_string(),
+            ));
+        }
+    }
+    if let Some(port_start) = args.port_start {
+        if !(1024..=65535).contains(&port_start) {
+            return Err(CliError::Config(
+                "Port range start must be between 1024 and 65535".to_string(),
+            ));
+        }
+    }
+    if let Some(port_end) = args.port_end {
+        if !(1024..=65535).contains(&port_end) {
+            return Err(CliError::Config(
+                "Port range end must be between 1024 and 65535".to_string(),
+            ));
+        }
+    }
+    if let (Some(port_start), Some(port_end)) = (args.port_start, args.port_end) {
+        if port_start > port_end {
+            return Err(CliError::Config(
+                "--port-start cannot be greater than --port-end".to_string(),
+            ));
+        }
+    }
+
     let mut payload = serde_json::Map::new();
     if let Some(name) = &args.name {
         payload.insert("name".to_string(), serde_json::json!(name));
@@ -333,11 +391,11 @@ pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    let updated: Node = client
-        .put(&format!("/api/nodes/{}", args.id), &body)
-        .await?;
-
+    let result = client
+        .put::<Node, _>(&format!("/api/nodes/{}", encoded_id), &body)
+        .await;
     spinner.finish_and_clear();
+    let updated = result?;
 
     if context.json_output() {
         print_json(&updated);
@@ -349,6 +407,7 @@ pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<(
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Node ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -376,9 +435,9 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    client.delete(&format!("/api/nodes/{}", id)).await?;
-
+    let result = client.delete(&format!("/api/nodes/{}", encoded_id)).await;
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
@@ -389,6 +448,7 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
 }
 
 pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Node ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -405,31 +465,35 @@ pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let result: NodeRegistrationToken = client
-        .post(
-            &format!("/api/nodes/{}/registration-token", id),
+    let result = client
+        .post::<NodeRegistrationToken, _>(
+            &format!("/api/nodes/{}/registration-token", encoded_id),
             &serde_json::json!({}),
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let token_response = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&token_response);
         return Ok(());
     }
 
     print_success("Registration token generated");
     println!();
-    println!("  {:<14} {}", "Token:".bright_black(), result.token.bold());
-    if let Some(expires_at) = &result.expires_at {
+    println!(
+        "  {:<14} {}",
+        "Token:".bright_black(),
+        token_response.token.bold()
+    );
+    if let Some(expires_at) = &token_response.expires_at {
         println!(
             "  {:<14} {}",
             "Expires At:".bright_black(),
             format_date(expires_at)
         );
     }
-    if let Some(instructions) = &result.instructions {
+    if let Some(instructions) = &token_response.instructions {
         println!("  {:<14} {}", "Next Step:".bright_black(), instructions);
     }
     println!();
@@ -437,6 +501,7 @@ pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn health(context: &CommandContext, id: &str, deep: bool) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Node ID")?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
@@ -445,17 +510,17 @@ pub async fn health(context: &CommandContext, id: &str, deep: bool) -> Result<()
     );
 
     let client = ApiClient::new(config);
-    let result: DaemonHealthResult = client
-        .post(
-            &format!("/api/nodes/{}/daemon-health", id),
+    let result = client
+        .post::<DaemonHealthResult, _>(
+            &format!("/api/nodes/{}/daemon-health", encoded_id),
             &serde_json::json!({ "deep": deep }),
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let health_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&health_result);
         return Ok(());
     }
 
@@ -464,13 +529,13 @@ pub async fn health(context: &CommandContext, id: &str, deep: bool) -> Result<()
     println!(
         "  {:<14} {}",
         "Healthy:".bright_black(),
-        if result.healthy {
+        if health_result.healthy {
             "HEALTHY".green().bold().to_string()
         } else {
             "UNHEALTHY".red().bold().to_string()
         }
     );
-    if let Some(checks) = result.checks.as_object() {
+    if let Some(checks) = health_result.checks.as_object() {
         for (name, value) in checks {
             println!("  {:<14} {}", format!("{}:", name).bright_black(), value);
         }
@@ -487,9 +552,11 @@ pub async fn connections(context: &CommandContext) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let status: NodeConnectionsStatus = client.get("/api/nodes/connections/status").await?;
-
+    let result = client
+        .get::<NodeConnectionsStatus>("/api/nodes/connections/status")
+        .await;
     spinner.finish_and_clear();
+    let status = result?;
 
     if context.json_output() {
         print_json(&status);

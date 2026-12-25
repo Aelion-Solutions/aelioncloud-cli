@@ -9,18 +9,62 @@ use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
 use reqwest::multipart::{Form, Part};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 
-enum FileTarget<'a> {
-    Server(&'a str),
-    Template(&'a str),
+enum FileTarget {
+    Server { raw_id: String, encoded_id: String },
+    Template { raw_id: String, encoded_id: String },
 }
 
-fn resolve_target(target: &FileTargetArgs) -> Result<FileTarget<'_>> {
+/// Validates and percent-encodes a single URL path segment (e.g. a resource ID).
+/// Rejects empty/whitespace-only IDs, dot traversal segments (`.` and `..`), and
+/// ASCII control characters, then percent-encodes every non-unreserved byte
+/// (RFC 3986: `A-Za-z0-9-._~`) so `/`, `?`, `#`, `%`, and spaces cannot alter the
+/// endpoint path or inject query/fragment components.
+pub(crate) fn encode_path_segment(raw: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(CliError::Config(format!("{} cannot be '.' or '..'", label)));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CliError::Config(format!(
+            "{} contains invalid control characters",
+            label
+        )));
+    }
+
+    Ok(percent_encode_segment(trimmed))
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn resolve_target(target: &FileTargetArgs) -> Result<FileTarget> {
     match (target.server.as_deref(), target.template.as_deref()) {
-        (Some(id), None) => Ok(FileTarget::Server(id)),
-        (None, Some(id)) => Ok(FileTarget::Template(id)),
+        (Some(id), None) => Ok(FileTarget::Server {
+            raw_id: id.trim().to_string(),
+            encoded_id: encode_path_segment(id, "Server ID")?,
+        }),
+        (None, Some(id)) => Ok(FileTarget::Template {
+            raw_id: id.trim().to_string(),
+            encoded_id: encode_path_segment(id, "Template ID")?,
+        }),
         _ => Err(CliError::Config(
             "Specify either --server <id> or --template <id>".to_string(),
         )),
@@ -29,22 +73,141 @@ fn resolve_target(target: &FileTargetArgs) -> Result<FileTarget<'_>> {
 
 pub fn normalize_remote_path(raw: &str) -> String {
     let cleaned = raw.trim().replace('\\', "/");
-    let trimmed = cleaned.trim_start_matches('/').trim_end_matches('/');
-    if trimmed == "." {
-        String::new()
-    } else {
-        trimmed.to_string()
+    let mut parts = Vec::new();
+    for segment in cleaned.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        parts.push(segment);
     }
+    parts.join("/")
 }
 
-fn require_non_empty_path(raw: &str) -> Result<String> {
-    let normalized = normalize_remote_path(raw);
-    if normalized.is_empty() {
+fn validate_remote_path(raw: &str, allow_empty: bool) -> Result<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CliError::Config(
+            "Remote file path contains invalid control characters".to_string(),
+        ));
+    }
+
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned.len() >= 2
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+    {
+        return Err(CliError::Config(
+            "Remote file path must be relative and cannot contain a drive prefix".to_string(),
+        ));
+    }
+
+    let normalized = normalize_remote_path(&cleaned);
+    if normalized.split('/').any(|segment| segment == "..") {
+        return Err(CliError::Config(
+            "Remote file path must not contain '..' traversal segments".to_string(),
+        ));
+    }
+
+    if !allow_empty && normalized.is_empty() {
         return Err(CliError::Config(
             "Remote file path cannot be empty".to_string(),
         ));
     }
+
     Ok(normalized)
+}
+
+fn encode_remote_path_segments(normalized_path: &str) -> String {
+    normalized_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn resolve_download_destination(remote_path: &str, output: Option<PathBuf>) -> Result<PathBuf> {
+    let dest = match output {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(CliError::Config(
+                    "Local download destination cannot be empty".to_string(),
+                ));
+            }
+            if path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(CliError::Config(
+                    "Local download destination must not contain '..' path traversal segments"
+                        .to_string(),
+                ));
+            }
+            path
+        }
+        None => {
+            let base = remote_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    CliError::Config(
+                        "Could not determine local filename from remote path".to_string(),
+                    )
+                })?;
+            if base == "."
+                || base == ".."
+                || base.contains('\\')
+                || base.contains('/')
+                || base.contains(':')
+                || base.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(CliError::Config(format!(
+                    "Unsafe default download filename derived from remote path: '{}'",
+                    base
+                )));
+            }
+            PathBuf::from(base)
+        }
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(CliError::Config(format!(
+                "Refusing to write download through symlink: {}",
+                dest.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "Local download destination is a directory: {}",
+                dest.display()
+            )));
+        }
+    }
+
+    Ok(dest)
+}
+
+fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist(dest).map_err(|err| {
+        CliError::Config(format!(
+            "Failed to finalize download to '{}': {}",
+            dest.display(),
+            err.error
+        ))
+    })?;
+    Ok(())
 }
 
 fn parse_server_file_list(value: serde_json::Value) -> Result<Vec<ServerFileEntry>> {
@@ -65,24 +228,25 @@ pub async fn list(
     remote_path: Option<String>,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = normalize_remote_path(remote_path.as_deref().unwrap_or(""));
+    let path = validate_remote_path(remote_path.as_deref().unwrap_or(""), true)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Listing remote files...");
     let client = ApiClient::new(config);
 
     match resolved {
-        FileTarget::Server(server_id) => {
+        FileTarget::Server { raw_id, encoded_id } => {
             let endpoint = if path.is_empty() {
-                format!("/api/servers/{}/files", server_id)
+                format!("/api/servers/{}/files", encoded_id)
             } else {
                 ApiClient::build_query_path(
-                    &format!("/api/servers/{}/files", server_id),
+                    &format!("/api/servers/{}/files", encoded_id),
                     &[("path", path.clone())],
                 )?
             };
-            let raw: serde_json::Value = client.get(&endpoint).await?;
-            let entries = parse_server_file_list(raw)?;
+            let result = client.get::<serde_json::Value>(&endpoint).await;
             spinner.finish_and_clear();
+            let raw = result?;
+            let entries = parse_server_file_list(raw)?;
 
             if context.json_output() {
                 print_json(&entries);
@@ -95,9 +259,9 @@ pub async fn list(
             }
 
             let title = if path.is_empty() {
-                format!("Files: {} (/)", server_id)
+                format!("Files: {} (/)", raw_id)
             } else {
-                format!("Files: {} (/{})", server_id, path)
+                format!("Files: {} (/{})", raw_id, path)
             };
             print_section(&title);
 
@@ -110,9 +274,9 @@ pub async fn list(
             ]);
 
             for entry in entries {
-                let kind = if entry.type_.eq_ignore_ascii_case("directory")
-                    || entry.type_.eq_ignore_ascii_case("dir")
-                {
+                let is_dir = entry.type_.eq_ignore_ascii_case("directory")
+                    || entry.type_.eq_ignore_ascii_case("dir");
+                let kind = if is_dir {
                     "dir".blue().bold().to_string()
                 } else {
                     "file".to_string()
@@ -125,7 +289,7 @@ pub async fn list(
                 table.add_row(row![
                     kind,
                     label,
-                    if entry.type_.eq_ignore_ascii_case("directory") {
+                    if is_dir {
                         "-".bright_black().to_string()
                     } else {
                         format_bytes(entry.size)
@@ -140,11 +304,12 @@ pub async fn list(
             table.printstd();
             Ok(())
         }
-        FileTarget::Template(template_id) => {
-            let listing: TemplateFilesResult = client
-                .get(&format!("/api/templates/{}/files", template_id))
-                .await?;
+        FileTarget::Template { raw_id, encoded_id } => {
+            let result = client
+                .get::<TemplateFilesResult>(&format!("/api/templates/{}/files", encoded_id))
+                .await;
             spinner.finish_and_clear();
+            let listing = result?;
 
             let filtered: Vec<_> = if path.is_empty() {
                 listing.files
@@ -171,11 +336,7 @@ pub async fn list(
                 return Ok(());
             }
 
-            print_section(&format!(
-                "Template Files: {} ({})",
-                template_id,
-                filtered.len()
-            ));
+            print_section(&format!("Template Files: {} ({})", raw_id, filtered.len()));
 
             let mut table = Table::new();
             table.add_row(row![
@@ -217,31 +378,32 @@ pub async fn read(
     remote_path: &str,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = require_non_empty_path(remote_path)?;
+    let path = validate_remote_path(remote_path, false)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), format!("Reading {}...", path));
     let client = ApiClient::new(config);
 
-    let response: FileContentResponse = match resolved {
-        FileTarget::Server(server_id) => {
+    let result: Result<FileContentResponse> = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
             let endpoint = ApiClient::build_query_path(
-                &format!("/api/servers/{}/files/content", server_id),
+                &format!("/api/servers/{}/files/content", encoded_id),
                 &[("path", path)],
             )?;
-            client.get(&endpoint).await?
+            client.get(&endpoint).await
         }
-        FileTarget::Template(template_id) => {
-            let encoded = ApiClient::encode_path_segments(&path);
+        FileTarget::Template { encoded_id, .. } => {
+            let encoded = encode_remote_path_segments(&path);
             client
                 .get(&format!(
                     "/api/templates/{}/files/{}/content",
-                    template_id, encoded
+                    encoded_id, encoded
                 ))
-                .await?
+                .await
         }
     };
 
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -264,7 +426,7 @@ pub async fn write(
     from_stdin: bool,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = require_non_empty_path(remote_path)?;
+    let path = validate_remote_path(remote_path, false)?;
 
     let text = match (content, file, from_stdin) {
         (Some(value), None, false) => value,
@@ -295,33 +457,31 @@ pub async fn write(
     let spinner = create_spinner(context.spinner_enabled(), format!("Writing {}...", path));
     let client = ApiClient::new(config);
 
-    match resolved {
-        FileTarget::Server(server_id) => {
+    let result: Result<serde_json::Value> = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
             let body = serde_json::json!({
                 "path": path,
                 "content": text,
                 "encoding": "utf-8",
             });
             client
-                .put::<serde_json::Value, _>(
-                    &format!("/api/servers/{}/files/content", server_id),
-                    &body,
-                )
-                .await?;
+                .put(&format!("/api/servers/{}/files/content", encoded_id), &body)
+                .await
         }
-        FileTarget::Template(template_id) => {
-            let encoded = ApiClient::encode_path_segments(&path);
+        FileTarget::Template { encoded_id, .. } => {
+            let encoded = encode_remote_path_segments(&path);
             let body = serde_json::json!({ "content": text });
             client
-                .put::<serde_json::Value, _>(
-                    &format!("/api/templates/{}/files/{}/content", template_id, encoded),
+                .put(
+                    &format!("/api/templates/{}/files/{}/content", encoded_id, encoded),
                     &body,
                 )
-                .await?;
+                .await
         }
-    }
+    };
 
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -355,7 +515,7 @@ pub async fn upload(
         .and_then(|value| value.to_str())
         .ok_or_else(|| CliError::Config("Invalid local filename".to_string()))?
         .to_string();
-    let target_dir = normalize_remote_path(remote_dir.as_deref().unwrap_or(""));
+    let target_dir = validate_remote_path(remote_dir.as_deref().unwrap_or(""), true)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -382,12 +542,14 @@ pub async fn upload(
 
     let client = ApiClient::new(config);
     let endpoint = match resolved {
-        FileTarget::Server(server_id) => format!("/api/servers/{}/files", server_id),
-        FileTarget::Template(template_id) => format!("/api/templates/{}/files", template_id),
+        FileTarget::Server { encoded_id, .. } => format!("/api/servers/{}/files", encoded_id),
+        FileTarget::Template { encoded_id, .. } => format!("/api/templates/{}/files", encoded_id),
     };
-    let response: serde_json::Value = client.post_multipart(&endpoint, form).await?;
-
+    let result = client
+        .post_multipart::<serde_json::Value>(&endpoint, form)
+        .await;
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -412,11 +574,8 @@ pub async fn download(
     output: Option<PathBuf>,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = require_non_empty_path(remote_path)?;
-    let dest = output.unwrap_or_else(|| {
-        let base = path.rsplit('/').next().unwrap_or("download.bin");
-        PathBuf::from(base)
-    });
+    let path = validate_remote_path(remote_path, false)?;
+    let dest = resolve_download_destination(&path, output)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -435,30 +594,25 @@ pub async fn download(
     );
     let client = ApiClient::new(config);
 
-    let bytes = match resolved {
-        FileTarget::Server(server_id) => {
+    let result = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
             let endpoint = ApiClient::build_query_path(
-                &format!("/api/servers/{}/files/download", server_id),
+                &format!("/api/servers/{}/files/download", encoded_id),
                 &[("path", path.clone())],
             )?;
-            client.get_bytes(&endpoint).await?
+            client.get_bytes(&endpoint).await
         }
-        FileTarget::Template(template_id) => {
-            let encoded = ApiClient::encode_path_segments(&path);
+        FileTarget::Template { encoded_id, .. } => {
+            let encoded = encode_remote_path_segments(&path);
             client
-                .get_bytes(&format!("/api/templates/{}/files/{}", template_id, encoded))
-                .await?
+                .get_bytes(&format!("/api/templates/{}/files/{}", encoded_id, encoded))
+                .await
         }
     };
 
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(&dest, &bytes)?;
-
     spinner.finish_and_clear();
+    let bytes = result?;
+    atomic_write_bytes(&dest, &bytes)?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -486,7 +640,7 @@ pub async fn delete(
     force: bool,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = require_non_empty_path(remote_path)?;
+    let path = validate_remote_path(remote_path, false)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -512,23 +666,24 @@ pub async fn delete(
     let spinner = create_spinner(context.spinner_enabled(), format!("Deleting {}...", path));
     let client = ApiClient::new(config);
 
-    match resolved {
-        FileTarget::Server(server_id) => {
+    let result = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
             let endpoint = ApiClient::build_query_path(
-                &format!("/api/servers/{}/files", server_id),
+                &format!("/api/servers/{}/files", encoded_id),
                 &[("path", path.clone())],
             )?;
-            client.delete(&endpoint).await?;
+            client.delete(&endpoint).await
         }
-        FileTarget::Template(template_id) => {
-            let encoded = ApiClient::encode_path_segments(&path);
+        FileTarget::Template { encoded_id, .. } => {
+            let encoded = encode_remote_path_segments(&path);
             client
-                .delete(&format!("/api/templates/{}/files/{}", template_id, encoded))
-                .await?;
+                .delete(&format!("/api/templates/{}/files/{}", encoded_id, encoded))
+                .await
         }
-    }
+    };
 
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -548,7 +703,7 @@ pub async fn mkdir(
     remote_path: &str,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
-    let path = require_non_empty_path(remote_path)?;
+    let path = validate_remote_path(remote_path, false)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -567,26 +722,27 @@ pub async fn mkdir(
     let client = ApiClient::new(config);
     let body = serde_json::json!({ "path": path });
 
-    match resolved {
-        FileTarget::Server(server_id) => {
+    let result: Result<serde_json::Value> = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
             client
-                .post::<serde_json::Value, _>(
-                    &format!("/api/servers/{}/files/directories", server_id),
+                .post(
+                    &format!("/api/servers/{}/files/directories", encoded_id),
                     &body,
                 )
-                .await?;
+                .await
         }
-        FileTarget::Template(template_id) => {
+        FileTarget::Template { encoded_id, .. } => {
             client
-                .post::<serde_json::Value, _>(
-                    &format!("/api/templates/{}/files/folder", template_id),
+                .post(
+                    &format!("/api/templates/{}/files/folder", encoded_id),
                     &body,
                 )
-                .await?;
+                .await
         }
-    }
+    };
 
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({

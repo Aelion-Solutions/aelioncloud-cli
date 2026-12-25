@@ -2,6 +2,7 @@ use crate::api::ApiClient;
 use crate::cli::{
     CommandContext, GroupCreateArgs, GroupRolloutArgs, GroupScaleArgs, GroupUpdateArgs,
 };
+use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{GroupNodeSelector, GroupScalingConfig, ServerGroup};
 use crate::utils::{
@@ -17,9 +18,9 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Fetching server groups...");
 
     let client = ApiClient::new(config);
-    let groups: Vec<ServerGroup> = client.get("/api/groups").await?;
-
+    let result = client.get::<Vec<ServerGroup>>("/api/groups").await;
     spinner.finish_and_clear();
+    let groups = result?;
 
     if context.json_output() {
         print_json(&groups);
@@ -71,6 +72,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Group ID")?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -78,9 +80,11 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let group: ServerGroup = client.get(&format!("/api/groups/{}", id)).await?;
-
+    let result = client
+        .get::<ServerGroup>(&format!("/api/groups/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    let group = result?;
 
     if context.json_output() {
         print_json(&group);
@@ -155,7 +159,28 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_proxy_role(raw: &str) -> Result<String> {
+    let role = raw.trim().to_ascii_lowercase();
+    if !matches!(role.as_str(), "lobby" | "backend" | "try") {
+        return Err(CliError::Config(
+            "--proxy-role must be one of: lobby, backend, try".to_string(),
+        ));
+    }
+    Ok(role)
+}
+
 pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<()> {
+    if args.name.trim().is_empty() {
+        return Err(CliError::Config("Group name cannot be empty".to_string()));
+    }
+    if args.template.trim().is_empty() {
+        return Err(CliError::Config("Template ID cannot be empty".to_string()));
+    }
+    if args.min < 0 || args.max < 0 || args.min_non_empty < 0 {
+        return Err(CliError::Config(
+            "Scaling instance bounds cannot be negative".to_string(),
+        ));
+    }
     if args.min > args.max {
         return Err(CliError::Config(
             "--min cannot be greater than --max".to_string(),
@@ -187,12 +212,7 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
         server_config.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
     }
     if let Some(proxy_role) = &args.proxy_role {
-        let role = proxy_role.trim().to_ascii_lowercase();
-        if !matches!(role.as_str(), "lobby" | "backend" | "try") {
-            return Err(CliError::Config(
-                "--proxy-role must be one of: lobby, backend, try".to_string(),
-            ));
-        }
+        let role = validate_proxy_role(proxy_role)?;
         server_config.insert("proxyRole".to_string(), serde_json::json!(role));
     }
 
@@ -236,9 +256,9 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
     let spinner = create_spinner(context.spinner_enabled(), "Creating server group...");
 
     let client = ApiClient::new(config);
-    let created: ServerGroup = client.post("/api/groups", &body).await?;
-
+    let result = client.post::<ServerGroup, _>("/api/groups", &body).await;
     spinner.finish_and_clear();
+    let created = result?;
 
     if context.json_output() {
         print_json(&created);
@@ -253,6 +273,8 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
 }
 
 pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<()> {
+    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
+
     let has_scaling_change = args.min.is_some()
         || args.max.is_some()
         || args.min_non_empty.is_some()
@@ -274,6 +296,15 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
         ));
     }
 
+    if args.min.is_some_and(|v| v < 0)
+        || args.max.is_some_and(|v| v < 0)
+        || args.min_non_empty.is_some_and(|v| v < 0)
+    {
+        return Err(CliError::Config(
+            "Scaling instance bounds cannot be negative".to_string(),
+        ));
+    }
+
     if let (Some(min), Some(max)) = (args.min, args.max) {
         if min > max {
             return Err(CliError::Config(
@@ -281,6 +312,11 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
             ));
         }
     }
+
+    let validated_proxy_role = match &args.proxy_role {
+        Some(role) => Some(validate_proxy_role(role)?),
+        None => None,
+    };
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -301,7 +337,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
                 "memory": args.memory,
                 "maxPlayers": args.max_players,
                 "proxyServerId": args.proxy_server,
-                "proxyRole": args.proxy_role,
+                "proxyRole": validated_proxy_role,
             },
         }));
         return Ok(());
@@ -335,7 +371,16 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
     }
 
     if has_scaling_change || has_server_cfg_change {
-        let existing: ServerGroup = client.get(&format!("/api/groups/{}", args.id)).await?;
+        let existing_result = client
+            .get::<ServerGroup>(&format!("/api/groups/{}", encoded_id))
+            .await;
+        let existing = match existing_result {
+            Ok(group) => group,
+            Err(err) => {
+                spinner.finish_and_clear();
+                return Err(err);
+            }
+        };
 
         if has_scaling_change {
             let mut scaling = existing.scaling;
@@ -376,14 +421,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
             if let Some(proxy_id) = &args.proxy_server {
                 cfg.insert("proxyServerId".to_string(), serde_json::json!(proxy_id));
             }
-            if let Some(proxy_role) = &args.proxy_role {
-                let role = proxy_role.trim().to_ascii_lowercase();
-                if !matches!(role.as_str(), "lobby" | "backend" | "try") {
-                    spinner.finish_and_clear();
-                    return Err(CliError::Config(
-                        "--proxy-role must be one of: lobby, backend, try".to_string(),
-                    ));
-                }
+            if let Some(role) = validated_proxy_role {
                 cfg.insert("proxyRole".to_string(), serde_json::json!(role));
             }
             payload.insert("serverConfig".to_string(), serde_json::Value::Object(cfg));
@@ -391,11 +429,11 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
     }
 
     let body = serde_json::Value::Object(payload);
-    let updated: ServerGroup = client
-        .put(&format!("/api/groups/{}", args.id), &body)
-        .await?;
-
+    let result = client
+        .put::<ServerGroup, _>(&format!("/api/groups/{}", encoded_id), &body)
+        .await;
     spinner.finish_and_clear();
+    let updated = result?;
 
     if context.json_output() {
         print_json(&updated);
@@ -407,6 +445,8 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
 }
 
 pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()> {
+    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
+
     if args.min.is_none()
         && args.max.is_none()
         && args.min_non_empty.is_none()
@@ -414,6 +454,15 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
     {
         return Err(CliError::Config(
             "Provide at least one of --min, --max, --min-non-empty, or --enabled".to_string(),
+        ));
+    }
+
+    if args.min.is_some_and(|v| v < 0)
+        || args.max.is_some_and(|v| v < 0)
+        || args.min_non_empty.is_some_and(|v| v < 0)
+    {
+        return Err(CliError::Config(
+            "Scaling instance bounds cannot be negative".to_string(),
         ));
     }
 
@@ -445,7 +494,16 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
     );
 
     let client = ApiClient::new(config);
-    let existing: ServerGroup = client.get(&format!("/api/groups/{}", args.id)).await?;
+    let existing = match client
+        .get::<ServerGroup>(&format!("/api/groups/{}", encoded_id))
+        .await
+    {
+        Ok(group) => group,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
     let mut scaling = existing.scaling;
     if let Some(min) = args.min {
         scaling.min_instances = min;
@@ -468,11 +526,11 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
     }
 
     let body = serde_json::json!({ "scaling": scaling });
-    let updated: ServerGroup = client
-        .put(&format!("/api/groups/{}", args.id), &body)
-        .await?;
-
+    let result = client
+        .put::<ServerGroup, _>(&format!("/api/groups/{}", encoded_id), &body)
+        .await;
     spinner.finish_and_clear();
+    let updated = result?;
 
     if context.json_output() {
         print_json(&updated);
@@ -494,6 +552,7 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
 }
 
 pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Result<()> {
+    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
     let mode = args.mode.trim().to_ascii_lowercase();
     if mode != "full" && mode != "gradual" {
         return Err(CliError::Config(
@@ -523,11 +582,14 @@ pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Resul
     );
 
     let client = ApiClient::new(config);
-    let (status, value) = client
-        .post_raw(&format!("/api/groups/{}/template-rollout", args.id), &body)
-        .await?;
-
+    let result = client
+        .post_raw(
+            &format!("/api/groups/{}/template-rollout", encoded_id),
+            &body,
+        )
+        .await;
     spinner.finish_and_clear();
+    let (status, value) = result?;
 
     let is_success_envelope = value
         .get("success")
@@ -608,6 +670,7 @@ pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Resul
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Group ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -638,9 +701,9 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    client.delete(&format!("/api/groups/{}", id)).await?;
-
+    let result = client.delete(&format!("/api/groups/{}", encoded_id)).await;
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));

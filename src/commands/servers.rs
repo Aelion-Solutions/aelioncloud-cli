@@ -1,5 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs};
+use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
@@ -15,6 +16,10 @@ use dialoguer::Confirm;
 use prettytable::{row, Table};
 
 pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result<()> {
+    if args.name.trim().is_empty() {
+        return Err(CliError::Config("Server name cannot be empty".to_string()));
+    }
+
     let request = CreateServerRequest {
         name: args.name.clone(),
         node_id: args.node.clone(),
@@ -51,9 +56,9 @@ pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result
     );
 
     let client = ApiClient::new(config);
-    let created: Server = client.post("/api/servers", &request).await?;
-
+    let result = client.post::<Server, _>("/api/servers", &request).await;
     spinner.finish_and_clear();
+    let created = result?;
 
     if context.json_output() {
         print_json(&created);
@@ -100,13 +105,19 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
     let endpoint = if params.is_empty() {
         "/api/servers".to_string()
     } else {
-        ApiClient::build_query_path("/api/servers", &params)?
+        match ApiClient::build_query_path("/api/servers", &params) {
+            Ok(path) => path,
+            Err(err) => {
+                spinner.finish_and_clear();
+                return Err(err);
+            }
+        }
     };
 
     let client = ApiClient::new(config);
-    let servers: Vec<Server> = client.get(&endpoint).await?;
-
+    let result = client.get::<Vec<Server>>(&endpoint).await;
     spinner.finish_and_clear();
+    let servers = result?;
 
     if context.json_output() {
         print_json(&servers);
@@ -168,6 +179,7 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Server ID")?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
@@ -176,9 +188,11 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let server: Server = client.get(&format!("/api/servers/{}", id)).await?;
-
+    let result = client
+        .get::<Server>(&format!("/api/servers/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    let server = result?;
 
     if context.json_output() {
         print_json(&server);
@@ -264,6 +278,7 @@ async fn lifecycle_action(
     action: &str,
     verb: &str,
 ) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Server ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -280,14 +295,15 @@ async fn lifecycle_action(
     );
 
     let client = ApiClient::new(config);
-    client
+    let result = client
         .post::<serde_json::Value, _>(
-            &format!("/api/servers/{}/{}", id, action),
+            &format!("/api/servers/{}/{}", encoded_id, action),
             &serde_json::json!({}),
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    result?;
+
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": action, "id": id }));
     } else {
@@ -313,6 +329,7 @@ pub async fn kill(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn command(context: &CommandContext, id: &str, command_tokens: &[String]) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Server ID")?;
     let command_text = command_tokens.join(" ").trim().to_string();
     if command_text.is_empty() {
         return Err(CliError::Config("Command cannot be empty".to_string()));
@@ -336,36 +353,40 @@ pub async fn command(context: &CommandContext, id: &str, command_tokens: &[Strin
 
     let client = ApiClient::new(config.clone());
     if config.is_api_key_auth() {
-        let encoded_id = ApiClient::encode_path_segments(id);
         let request = RestConsoleCommandRequest {
             command: command_text.clone(),
         };
-        let result: RestConsoleCommandResponse = client
-            .post(&format!("/api/servers/{}/command", encoded_id), &request)
-            .await?;
+        let result = client
+            .post::<RestConsoleCommandResponse, _>(
+                &format!("/api/servers/{}/command", encoded_id),
+                &request,
+            )
+            .await;
         spinner.finish_and_clear();
-        if !result.success {
+        let response = result?;
+        if !response.success {
             return Err(CliError::Api(
-                result
+                response
                     .error
                     .unwrap_or_else(|| "Console command failed".to_string()),
             ));
         }
     } else {
         let request = ConsoleCommandRequest {
-            server_id: id.to_string(),
+            server_id: id.trim().to_string(),
             command: command_text.clone(),
         };
-        let result: ConsoleCommandResult = client
-            .post_connect_json(
+        let result = client
+            .post_connect_json::<ConsoleCommandResult, _>(
                 "/rpc/aelion.cloud.v2.PanelService/SendConsoleCommand",
                 &request,
             )
-            .await?;
+            .await;
         spinner.finish_and_clear();
-        if !result.success {
+        let response = result?;
+        if !response.success {
             return Err(CliError::Api(
-                result
+                response
                     .error
                     .unwrap_or_else(|| "Console command failed".to_string()),
             ));
@@ -386,6 +407,7 @@ pub async fn command(context: &CommandContext, id: &str, command_tokens: &[Strin
 }
 
 pub async fn proxy_children_list(context: &CommandContext, proxy_id: &str) -> Result<()> {
+    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -393,11 +415,11 @@ pub async fn proxy_children_list(context: &CommandContext, proxy_id: &str) -> Re
     );
 
     let client = ApiClient::new(config);
-    let response: ProxyChildrenResponse = client
-        .get(&format!("/api/servers/{}/proxy-children", proxy_id))
-        .await?;
-
+    let result = client
+        .get::<ProxyChildrenResponse>(&format!("/api/servers/{}/proxy-children", encoded_proxy_id))
+        .await;
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -447,6 +469,9 @@ pub async fn proxy_children_attach(
     role: Option<String>,
     config_name: Option<String>,
 ) -> Result<()> {
+    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
+    let _ = encode_path_segment(child_id, "Child ID")?;
+
     if let Some(r) = &role {
         if !matches!(r.as_str(), "backend" | "lobby" | "try") {
             return Err(CliError::Config(
@@ -456,7 +481,7 @@ pub async fn proxy_children_attach(
     }
 
     let request = AttachProxyChildRequest {
-        child_id: child_id.to_string(),
+        child_id: child_id.trim().to_string(),
         role,
         config_name,
     };
@@ -478,21 +503,21 @@ pub async fn proxy_children_attach(
     );
 
     let client = ApiClient::new(config);
-    let result: ProxySyncResult = client
-        .post(
-            &format!("/api/servers/{}/proxy-children", proxy_id),
+    let result = client
+        .post::<ProxySyncResult, _>(
+            &format!("/api/servers/{}/proxy-children", encoded_proxy_id),
             &request,
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let sync_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&sync_result);
     } else {
         print_success(&format!(
             "Attached {} to proxy {} (active backends: {}, aero applied: {})",
-            child_id, proxy_id, result.active_count, result.aero_applied
+            child_id, proxy_id, sync_result.active_count, sync_result.aero_applied
         ));
     }
     Ok(())
@@ -504,6 +529,9 @@ pub async fn proxy_children_detach(
     child_id: &str,
     force: bool,
 ) -> Result<()> {
+    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
+    let encoded_child_id = encode_path_segment(child_id, "Child ID")?;
+
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -535,27 +563,28 @@ pub async fn proxy_children_detach(
     );
 
     let client = ApiClient::new(config);
-    let result: ProxySyncResult = client
-        .delete_json(&format!(
+    let result = client
+        .delete_json::<ProxySyncResult>(&format!(
             "/api/servers/{}/proxy-children/{}",
-            proxy_id, child_id
+            encoded_proxy_id, encoded_child_id
         ))
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let sync_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&sync_result);
     } else {
         print_success(&format!(
             "Detached {} from proxy {} (remaining backends: {})",
-            child_id, proxy_id, result.count
+            child_id, proxy_id, sync_result.count
         ));
     }
     Ok(())
 }
 
 pub async fn proxy_children_resync(context: &CommandContext, proxy_id: &str) -> Result<()> {
+    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -572,27 +601,53 @@ pub async fn proxy_children_resync(context: &CommandContext, proxy_id: &str) -> 
     );
 
     let client = ApiClient::new(config);
-    let result: ProxySyncResult = client
-        .post(
-            &format!("/api/servers/{}/proxy-resync", proxy_id),
+    let result = client
+        .post::<ProxySyncResult, _>(
+            &format!("/api/servers/{}/proxy-resync", encoded_proxy_id),
             &serde_json::json!({}),
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let sync_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&sync_result);
     } else {
         print_success(&format!(
             "Resynced proxy {} (active backends: {}, aero applied: {})",
-            proxy_id, result.active_count, result.aero_applied
+            proxy_id, sync_result.active_count, sync_result.aero_applied
         ));
     }
     Ok(())
 }
 
+fn confirm_server_delete(id: &str) -> Result<bool> {
+    Confirm::new()
+        .with_prompt(format!("Are you sure you want to delete server {}?", id))
+        .default(false)
+        .interact()
+        .map_err(|err| {
+            CliError::Config(format!(
+                "Confirmation prompt failed (pass --force or --yes in non-interactive shells): {}",
+                err
+            ))
+        })
+}
+
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    delete_with_confirm(context, id, force, || confirm_server_delete(id)).await
+}
+
+async fn delete_with_confirm<F>(
+    context: &CommandContext,
+    id: &str,
+    force: bool,
+    confirm_fn: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<bool>,
+{
+    let encoded_id = encode_path_segment(id, "Server ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -604,11 +659,7 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     }
 
     if !force && !context.skip_confirmations() {
-        let confirm = Confirm::new()
-            .with_prompt(format!("Are you sure you want to delete server {}?", id))
-            .default(false)
-            .interact()
-            .unwrap();
+        let confirm = confirm_fn()?;
 
         if !confirm {
             print_error("Deletion cancelled");
@@ -625,13 +676,14 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
 
     let client = ApiClient::new(config);
     let path = if force || context.skip_confirmations() {
-        format!("/api/servers/{}?force=true", id)
+        format!("/api/servers/{}?force=true", encoded_id)
     } else {
-        format!("/api/servers/{}", id)
+        format!("/api/servers/{}", encoded_id)
     };
-    client.delete(&path).await?;
-
+    let result = client.delete(&path).await;
     spinner.finish_and_clear();
+    result?;
+
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
     } else {

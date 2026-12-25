@@ -1,0 +1,620 @@
+use super::{
+    auth_method_label, check_auth_endpoint_with_timeout, check_health_endpoint_with_timeout,
+    collect_backend_version_info, decode_public_health, doctor, format_status_label, format_uptime,
+    health, normalize_status_label, status, version,
+};
+use crate::cli::{CommandContext, GlobalArgs};
+use crate::commands::test_support::{
+    cleanup_config, cli_user_fixture, init_test_output, save_authenticated_config,
+    success_envelope, test_context,
+};
+use crate::config::{AuthKind, Config};
+use crate::error::CliError;
+use serde_json::json;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::Duration;
+use tempfile::tempdir;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn human_context(host: Option<String>, config_path: PathBuf) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host,
+        config: Some(config_path),
+        json: false,
+        quiet: false,
+        no_color: true,
+        ..Default::default()
+    })
+}
+
+fn unused_local_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{}", port)
+}
+
+fn public_health_fixture(status_value: &str) -> serde_json::Value {
+    json!({
+        "status": status_value,
+        "timestamp": "2026-05-01T12:00:00Z"
+    })
+}
+
+fn detailed_health_fixture(connected: bool) -> serde_json::Value {
+    json!({
+        "status": "healthy",
+        "uptime": 7385.0,
+        "version": "2.4.0",
+        "nodeVersion": "v22.14.0",
+        "database": {
+            "connected": connected,
+            "responseTime": 4.2
+        },
+        "connectedNodes": 2,
+        "totalNodes": 3,
+        "activeServers": 5,
+        "totalServers": 8,
+        "statusIssues": []
+    })
+}
+
+#[tokio::test]
+async fn status_uses_detailed_health_when_authenticated_in_json_and_human_modes() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .and(header("authorization", "Bearer stub-access-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(detailed_health_fixture(true))),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    status(&json_ctx).await.unwrap();
+
+    let human_ctx = human_context(Some(server.uri()), config_path.clone());
+    status(&human_ctx).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn status_handles_detailed_health_with_disconnected_db_and_missing_fields() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "status": "degraded",
+                "uptime": null,
+                "version": null,
+                "database": { "connected": false },
+                "totalNodes": null,
+                "totalServers": null
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let human_ctx = human_context(Some(server.uri()), config_path.clone());
+    status(&human_ctx).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn status_falls_back_to_public_health_when_unauthenticated_or_detailed_fails() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "error": { "code": "FORBIDDEN", "message": "Missing permission" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let unauth_config = temp_dir.path().join("unauth.json");
+    let json_ctx = test_context(server.uri(), unauth_config.clone());
+    status(&json_ctx).await.unwrap();
+
+    let human_ctx = human_context(Some(server.uri()), unauth_config);
+    status(&human_ctx).await.unwrap();
+
+    // Authenticated user whose detailed health fails falls back to public /api/health
+    let auth_config = temp_dir.path().join("auth.json");
+    save_authenticated_config(
+        auth_config.as_path(),
+        &server.uri(),
+        AuthKind::ApiKey,
+        "aelion_test_key",
+    );
+    let auth_ctx = human_context(Some(server.uri()), auth_config.clone());
+    status(&auth_ctx).await.unwrap();
+
+    cleanup_config(auth_config.as_path());
+}
+
+#[tokio::test]
+async fn status_and_health_propagate_api_errors() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            "success": false,
+            "error": { "code": "UNAVAILABLE", "message": "Backend starting" }
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    let ctx = human_context(Some(server.uri()), config_path);
+
+    assert!(matches!(status(&ctx).await.unwrap_err(), CliError::Api(_)));
+    assert!(matches!(health(&ctx).await.unwrap_err(), CliError::Api(_)));
+}
+
+#[tokio::test]
+async fn health_succeeds_in_json_and_human_modes() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ready")))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    health(&json_ctx).await.unwrap();
+
+    let human_ctx = human_context(Some(server.uri()), config_path);
+    health(&human_ctx).await.unwrap();
+}
+
+#[tokio::test]
+async fn doctor_runs_full_diagnostics_for_saved_config_override_profile_and_unauth() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("authorization", "Bearer stub-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+
+    // 1. Named profile with saved config and NO --host override (covers saved config + profile branches)
+    let mut cfg = Config::default();
+    cfg.upsert_profile("staging", &server.uri(), true).unwrap();
+    cfg.set_auth_kind(AuthKind::Jwt);
+    cfg.token = Some("stub-access-token".to_string());
+    cfg.save_with_path(Some(config_path.as_path())).unwrap();
+
+    let saved_human_ctx = human_context(None, config_path.clone());
+    doctor(&saved_human_ctx).await.unwrap();
+
+    // 2. JSON mode with --host override
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    doctor(&json_ctx).await.unwrap();
+
+    // 3. Unauthenticated human mode with --host override and non-existent config
+    let unauth_path = temp_dir.path().join("missing.json");
+    let unauth_ctx = human_context(Some(server.uri()), unauth_path);
+    doctor(&unauth_ctx).await.unwrap();
+
+    // 4. Unreachable host in human mode (exercises reachable=false, suggestion, no HTTP status)
+    let dead_url = unused_local_url();
+    let dead_path = temp_dir.path().join("dead.json");
+    let dead_ctx = human_context(Some(dead_url), dead_path);
+    doctor(&dead_ctx).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn doctor_check_helpers_cover_connectivity_and_auth_statuses_and_timeouts() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+
+    // 1. Non-200 health + 401 auth
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("authorization", "Bearer expired-secret-jwt"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    let mut cfg = Config::default();
+    cfg.set_host(&server.uri()).unwrap();
+    cfg.set_auth_kind(AuthKind::Jwt);
+    cfg.token = Some("expired-secret-jwt".to_string());
+
+    let conn = check_health_endpoint_with_timeout(&cfg, Duration::from_secs(2)).await;
+    assert!(!conn.reachable);
+    assert_eq!(conn.status, Some(503));
+    assert!(conn.suggestion.is_some());
+
+    let auth = check_auth_endpoint_with_timeout(&cfg, Duration::from_secs(2)).await;
+    assert!(auth.token_present);
+    assert_eq!(auth.auth_method, "jwt");
+    assert!(auth.status.contains("rejected"));
+    assert!(!auth.status.contains("expired-secret-jwt"));
+    assert!(auth.suggestion.is_some());
+
+    // 2. 403 API key forbidden + 200 API key success + 500 server error
+    let forbidden_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("x-api-key", "aelion_limited_key"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&forbidden_server)
+        .await;
+
+    let mut api_cfg = Config::default();
+    api_cfg.set_host(&forbidden_server.uri()).unwrap();
+    api_cfg.set_auth_kind(AuthKind::ApiKey);
+    api_cfg.token = Some("aelion_limited_key".to_string());
+    let auth_403 = check_auth_endpoint_with_timeout(&api_cfg, Duration::from_secs(2)).await;
+    assert_eq!(auth_403.auth_method, "api_key");
+    assert!(auth_403.status.contains("missing required permissions"));
+    assert!(!auth_403.status.contains("aelion_limited_key"));
+
+    let ok_api_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("x-api-key", "aelion_full_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&ok_api_server)
+        .await;
+    api_cfg.set_host(&ok_api_server.uri()).unwrap();
+    api_cfg.token = Some("aelion_full_key".to_string());
+    let auth_200 = check_auth_endpoint_with_timeout(&api_cfg, Duration::from_secs(2)).await;
+    assert!(auth_200.token_present);
+    assert!(auth_200.suggestion.is_none());
+
+    let err_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&err_server)
+        .await;
+    api_cfg.set_host(&err_server.uri()).unwrap();
+    let auth_500 = check_auth_endpoint_with_timeout(&api_cfg, Duration::from_secs(2)).await;
+    assert!(auth_500.status.contains("500"));
+
+    // 3. Empty / whitespace token treated as absent
+    api_cfg.token = Some("   ".to_string());
+    let auth_blank = check_auth_endpoint_with_timeout(&api_cfg, Duration::from_secs(2)).await;
+    assert!(!auth_blank.token_present);
+    assert_eq!(auth_blank.auth_method, "none");
+
+    // 4. Connection refused for both health and auth
+    let dead_url = unused_local_url();
+    let mut dead_cfg = Config::default();
+    dead_cfg.set_host(&dead_url).unwrap();
+    dead_cfg.token = Some("stub-token".to_string());
+    let conn_dead = check_health_endpoint_with_timeout(&dead_cfg, Duration::from_secs(2)).await;
+    assert!(!conn_dead.reachable);
+    assert!(conn_dead.status.is_none());
+    let auth_dead = check_auth_endpoint_with_timeout(&dead_cfg, Duration::from_secs(2)).await;
+    assert!(auth_dead.status.contains("could not be reached"));
+
+    // 5. Timeout for both health and auth
+    let slow_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(300)))
+        .mount(&slow_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(300)))
+        .mount(&slow_server)
+        .await;
+
+    let mut slow_cfg = Config::default();
+    slow_cfg.set_host(&slow_server.uri()).unwrap();
+    slow_cfg.token = Some("stub-token".to_string());
+    let conn_timeout =
+        check_health_endpoint_with_timeout(&slow_cfg, Duration::from_millis(50)).await;
+    assert!(!conn_timeout.reachable);
+    assert!(conn_timeout.detail.contains("timed out"));
+
+    let auth_timeout = check_auth_endpoint_with_timeout(&slow_cfg, Duration::from_millis(50)).await;
+    assert!(auth_timeout.status.contains("could not be reached"));
+}
+
+#[tokio::test]
+async fn version_collects_full_backend_info_and_handles_envelopes_and_fallbacks() {
+    init_test_output();
+
+    let temp_dir = tempdir().unwrap();
+
+    // 1. Authenticated with full detailed health (envelope + DB connected)
+    let full_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(public_health_fixture("ok"))),
+        )
+        .mount(&full_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&full_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(detailed_health_fixture(true))),
+        )
+        .mount(&full_server)
+        .await;
+
+    let full_cfg = temp_dir.path().join("full.json");
+    save_authenticated_config(
+        full_cfg.as_path(),
+        &full_server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let json_ctx = test_context(full_server.uri(), full_cfg.clone());
+    let info = collect_backend_version_info(&json_ctx)
+        .await
+        .unwrap()
+        .expect("backend info should be present");
+    assert_eq!(info.health.as_deref(), Some("HEALTHY"));
+    assert_eq!(info.backend_version.as_deref(), Some("2.4.0"));
+    assert_eq!(info.node_version.as_deref(), Some("v22.14.0"));
+    assert_eq!(info.uptime.as_deref(), Some("2h 3m"));
+    assert_eq!(info.database.as_deref(), Some("Connected"));
+    // Verify no ANSI escape codes leak into JSON-serialized backend info
+    assert!(!info.health.as_deref().unwrap().contains('\x1b'));
+    assert!(!info.database.as_deref().unwrap().contains('\x1b'));
+
+    version(&json_ctx).await.unwrap();
+    let human_ctx = human_context(Some(full_server.uri()), full_cfg.clone());
+    version(&human_ctx).await.unwrap();
+    cleanup_config(full_cfg.as_path());
+
+    // 2. Disconnected database in detailed health
+    let disc_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("degraded")))
+        .mount(&disc_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&disc_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(detailed_health_fixture(false))),
+        )
+        .mount(&disc_server)
+        .await;
+
+    let disc_cfg = temp_dir.path().join("disc.json");
+    save_authenticated_config(
+        disc_cfg.as_path(),
+        &disc_server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let disc_ctx = human_context(Some(disc_server.uri()), disc_cfg.clone());
+    let disc_info = collect_backend_version_info(&disc_ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disc_info.database.as_deref(), Some("Disconnected"));
+    version(&disc_ctx).await.unwrap();
+    cleanup_config(disc_cfg.as_path());
+
+    // 3. Unauthenticated -> public health only
+    let unauth_cfg = temp_dir.path().join("unauth_ver.json");
+    let unauth_ctx = test_context(full_server.uri(), unauth_cfg);
+    let public_only = collect_backend_version_info(&unauth_ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(public_only.health.as_deref(), Some("HEALTHY"));
+    assert!(public_only.backend_version.is_none());
+
+    // 4. Authenticated but /api/auth/me fails -> falls back to public health
+    let auth_fail_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&auth_fail_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "success": false,
+            "error": { "code": "UNAUTHORIZED", "message": "Expired" }
+        })))
+        .mount(&auth_fail_server)
+        .await;
+
+    let af_cfg = temp_dir.path().join("af.json");
+    save_authenticated_config(
+        af_cfg.as_path(),
+        &auth_fail_server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let af_ctx = test_context(auth_fail_server.uri(), af_cfg.clone());
+    let af_info = collect_backend_version_info(&af_ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(af_info.backend_version.is_none());
+    cleanup_config(af_cfg.as_path());
+
+    // 5. Authenticated and /api/auth/me ok, but /api/health/detailed fails -> falls back
+    let det_fail_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&det_fail_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&det_fail_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/health/detailed"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&det_fail_server)
+        .await;
+
+    let df_cfg = temp_dir.path().join("df.json");
+    save_authenticated_config(
+        df_cfg.as_path(),
+        &det_fail_server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let df_ctx = test_context(det_fail_server.uri(), df_cfg.clone());
+    let df_info = collect_backend_version_info(&df_ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(df_info.backend_version.is_none());
+    cleanup_config(df_cfg.as_path());
+
+    // 6. Unreachable or 503 health -> backend is None
+    let down_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&down_server)
+        .await;
+    let down_ctx = human_context(Some(down_server.uri()), temp_dir.path().join("down.json"));
+    assert!(collect_backend_version_info(&down_ctx)
+        .await
+        .unwrap()
+        .is_none());
+    version(&down_ctx).await.unwrap();
+
+    // 7. Malformed JSON on 200 /api/health -> CliError::Network
+    let bad_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+        .mount(&bad_server)
+        .await;
+    let bad_ctx = test_context(bad_server.uri(), temp_dir.path().join("bad.json"));
+    assert!(matches!(
+        version(&bad_ctx).await.unwrap_err(),
+        CliError::Network(_)
+    ));
+}
+
+#[test]
+fn system_formatting_and_decode_helpers_cover_all_variants() {
+    init_test_output();
+
+    assert_eq!(auth_method_label(AuthKind::Jwt), "jwt");
+    assert_eq!(auth_method_label(AuthKind::ApiKey), "api_key");
+
+    assert_eq!(normalize_status_label("ok"), "HEALTHY");
+    assert_eq!(normalize_status_label("ready"), "HEALTHY");
+    assert_eq!(normalize_status_label("healthy"), "HEALTHY");
+    assert_eq!(normalize_status_label("degraded"), "DEGRADED");
+    assert_eq!(normalize_status_label("not_ready"), "UNHEALTHY");
+    assert_eq!(normalize_status_label("unhealthy"), "UNHEALTHY");
+    assert_eq!(normalize_status_label("error"), "UNHEALTHY");
+    assert_eq!(normalize_status_label("booting"), "BOOTING");
+
+    assert_eq!(format_status_label("ok").to_string(), "HEALTHY");
+    assert_eq!(format_status_label("degraded").to_string(), "DEGRADED");
+    assert_eq!(format_status_label("error").to_string(), "UNHEALTHY");
+    assert_eq!(format_status_label("custom").to_string(), "CUSTOM");
+
+    assert_eq!(format_uptime(0.0), "0h 0m");
+    assert_eq!(format_uptime(3665.0), "1h 1m");
+    assert_eq!(format_uptime(-120.0), "0h 0m");
+    assert_eq!(format_uptime(f64::NAN), "0h 0m");
+    assert_eq!(format_uptime(f64::INFINITY), "0h 0m");
+
+    let raw = decode_public_health(public_health_fixture("ok")).unwrap();
+    assert_eq!(raw.status, "ok");
+    let wrapped = decode_public_health(success_envelope(public_health_fixture("ready"))).unwrap();
+    assert_eq!(wrapped.status, "ready");
+    assert!(matches!(
+        decode_public_health(json!({ "unexpected": true })).unwrap_err(),
+        CliError::Network(_)
+    ));
+}
