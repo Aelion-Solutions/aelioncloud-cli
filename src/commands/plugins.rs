@@ -8,14 +8,46 @@ use crate::types::{
 use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
 use colored::Colorize;
 use prettytable::{row, Table};
+use reqwest::Url;
 use serde_json::{json, Value};
+
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching plugin catalog...");
     let client = ApiClient::new(config);
-    let response: AelionPluginsResponse = client.get("/api/plugins/aelion").await?;
+    let result: Result<AelionPluginsResponse> = client.get("/api/plugins/aelion").await;
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -69,6 +101,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
+    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
+
     if context.dry_run() {
         print_json(&json!({
             "dryRun": true,
@@ -84,14 +118,14 @@ pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
         format!("Queueing prefetch for plugin {}...", package),
     );
     let client = ApiClient::new(config);
-    let encoded_pkg = ApiClient::encode_path_segments(package);
-    let result: PluginPrefetchResponse = client
+    let result: Result<PluginPrefetchResponse> = client
         .post(
             &format!("/api/plugins/aelion/{}/prefetch", encoded_pkg),
             &json!({}),
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -105,6 +139,9 @@ pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
 }
 
 pub async fn cache_delete(context: &CommandContext, package: &str, version: &str) -> Result<()> {
+    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
+    let encoded_ver = encode_path_segment("plugin version", version)?;
+
     if context.dry_run() {
         print_json(&json!({
             "dryRun": true,
@@ -121,15 +158,14 @@ pub async fn cache_delete(context: &CommandContext, package: &str, version: &str
         format!("Deleting cached {}@{}...", package, version),
     );
     let client = ApiClient::new(config);
-    let encoded_pkg = ApiClient::encode_path_segments(package);
-    let encoded_ver = ApiClient::encode_path_segments(version);
-    let result: Value = client
+    let result: Result<Value> = client
         .delete_json(&format!(
             "/api/plugins/aelion/{}/cache/{}",
             encoded_pkg, encoded_ver
         ))
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -143,6 +179,7 @@ pub async fn cache_delete(context: &CommandContext, package: &str, version: &str
 }
 
 pub async fn cache_clear(context: &CommandContext, package: &str, mode: &str) -> Result<()> {
+    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
     let normalized = mode.trim().to_ascii_lowercase();
     if normalized != "unused" && normalized != "all" {
         return Err(CliError::Config(
@@ -166,13 +203,13 @@ pub async fn cache_clear(context: &CommandContext, package: &str, mode: &str) ->
         format!("Clearing {} cache entries for {}...", normalized, package),
     );
     let client = ApiClient::new(config);
-    let encoded_pkg = ApiClient::encode_path_segments(package);
     let endpoint = ApiClient::build_query_path(
         &format!("/api/plugins/aelion/{}/cache", encoded_pkg),
         &[("mode", normalized.clone())],
     )?;
-    let result: Value = client.delete_json(&endpoint).await?;
+    let result: Result<Value> = client.delete_json(&endpoint).await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -192,8 +229,9 @@ pub async fn custom_list(context: &CommandContext) -> Result<()> {
         "Fetching custom plugin sources...",
     );
     let client = ApiClient::new(config);
-    let response: CustomPluginSourcesResponse = client.get("/api/plugins/custom").await?;
+    let result: Result<CustomPluginSourcesResponse> = client.get("/api/plugins/custom").await;
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -249,6 +287,8 @@ pub async fn custom_list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn custom_prefetch(context: &CommandContext, source_id: &str) -> Result<()> {
+    let encoded_src = encode_path_segment("custom plugin source ID", source_id)?;
+
     if context.dry_run() {
         print_json(&json!({
             "dryRun": true,
@@ -264,14 +304,14 @@ pub async fn custom_prefetch(context: &CommandContext, source_id: &str) -> Resul
         format!("Prefetching custom plugin {}...", source_id),
     );
     let client = ApiClient::new(config);
-    let encoded_src = ApiClient::encode_path_segments(source_id);
-    let result: CustomPluginPrefetchResponse = client
+    let result: Result<CustomPluginPrefetchResponse> = client
         .post(
             &format!("/api/plugins/custom/{}/prefetch", encoded_src),
             &json!({}),
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -289,6 +329,9 @@ pub async fn custom_install(
     source_id: &str,
     server_id: &str,
 ) -> Result<()> {
+    let encoded_src = encode_path_segment("custom plugin source ID", source_id)?;
+    let encoded_srv = encode_path_segment("server ID", server_id)?;
+
     if context.dry_run() {
         print_json(&json!({
             "dryRun": true,
@@ -305,9 +348,7 @@ pub async fn custom_install(
         format!("Installing {} on server {}...", source_id, server_id),
     );
     let client = ApiClient::new(config);
-    let encoded_src = ApiClient::encode_path_segments(source_id);
-    let encoded_srv = ApiClient::encode_path_segments(server_id);
-    let result: CustomPluginInstallResponse = client
+    let result: Result<CustomPluginInstallResponse> = client
         .post(
             &format!(
                 "/api/plugins/custom/{}/install/{}",
@@ -315,8 +356,9 @@ pub async fn custom_install(
             ),
             &json!({}),
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);

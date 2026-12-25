@@ -1,6 +1,7 @@
 use crate::cli::CommandContext;
 use crate::config::{AuthKind, Config};
 use crate::error::{CliError, Result};
+use crate::secure_storage::SecureStorage;
 use crate::utils::{print_info, print_json, print_section, print_success};
 use colored::Colorize;
 use dialoguer::Confirm;
@@ -17,6 +18,15 @@ struct ContextSummary {
     auth_method: &'static str,
     username: Option<String>,
     user_id: Option<String>,
+}
+
+fn validate_strict_profile_name(name: &str) -> Result<()> {
+    if name != name.trim() {
+        return Err(CliError::Config(
+            "Profile name must not contain leading or trailing whitespace".to_string(),
+        ));
+    }
+    Config::validate_profile_name(name)
 }
 
 fn auth_method_str(kind: AuthKind, authenticated: bool) -> &'static str {
@@ -107,7 +117,7 @@ pub async fn add(
     host: Option<String>,
     activate: bool,
 ) -> Result<()> {
-    Config::validate_profile_name(name)?;
+    validate_strict_profile_name(name)?;
     let raw_host = host
         .or_else(|| context.global().host.clone())
         .ok_or_else(|| {
@@ -128,6 +138,20 @@ pub async fn add(
 
     let config_path = Config::resolved_path(context.config_path())?;
     let mut config = Config::load_raw_with_path(Some(config_path.as_path()))?;
+
+    if let Some(existing) = config.profiles.get_mut(name) {
+        if existing.host != normalized_host {
+            let old_key =
+                Config::profile_storage_key(Some(name), &existing.host, config_path.as_path())?;
+            let old_storage = SecureStorage::new(&old_key);
+            old_storage.set_access_token(None)?;
+            old_storage.set_refresh_token(None)?;
+            existing.auth_kind = AuthKind::Jwt;
+            existing.user_id = None;
+            existing.username = None;
+        }
+    }
+
     config.upsert_profile(name, &normalized_host, activate)?;
     config.save_metadata_with_path(Some(config_path.as_path()))?;
 
@@ -150,7 +174,7 @@ pub async fn add(
 }
 
 pub async fn use_profile(context: &CommandContext, name: &str) -> Result<()> {
-    Config::validate_profile_name(name)?;
+    validate_strict_profile_name(name)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -184,7 +208,7 @@ pub async fn use_profile(context: &CommandContext, name: &str) -> Result<()> {
 }
 
 pub async fn remove(context: &CommandContext, name: &str, force: bool) -> Result<()> {
-    Config::validate_profile_name(name)?;
+    validate_strict_profile_name(name)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -211,6 +235,7 @@ pub async fn remove(context: &CommandContext, name: &str, force: bool) -> Result
 
     let config_path = Config::resolved_path(context.config_path())?;
     let mut config = Config::load_raw_with_path(Some(config_path.as_path()))?;
+    let was_active = config.active_profile.as_deref() == Some(name);
     config.remove_profile_with_path(name, Some(config_path.as_path()))?;
 
     if context.json_output() {
@@ -224,12 +249,20 @@ pub async fn remove(context: &CommandContext, name: &str, force: bool) -> Result
     }
 
     print_success(&format!("Context '{}' removed", name));
+    if was_active {
+        print_info(
+            "Active context cleared. Run 'aecli context use <name>' to select another profile.",
+        );
+    }
     Ok(())
 }
 
 pub async fn show(context: &CommandContext, name: Option<String>) -> Result<()> {
     let config_path = Config::resolved_path(context.config_path())?;
     let requested = name.as_deref().or(context.global().profile.as_deref());
+    if let Some(req_name) = requested {
+        validate_strict_profile_name(req_name)?;
+    }
     let mut config = Config::load_with_profile(Some(config_path.as_path()), requested)?;
     if let Some(host) = &context.global().host {
         config.override_host_and_reload_tokens(host, config_path.as_path())?;

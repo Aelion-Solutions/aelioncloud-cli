@@ -6,8 +6,39 @@ use crate::utils::{
 };
 use colored::Colorize;
 use prettytable::{row, Table};
+use reqwest::Url;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
 
 pub fn parse_setting_value(raw: &str, force_string: bool) -> Value {
     if force_string {
@@ -49,10 +80,26 @@ fn is_sensitive_setting_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let leaf = lower.rsplit('.').next().unwrap_or(&lower);
     leaf.ends_with("password")
+        || leaf.ends_with("passphrase")
         || leaf.ends_with("secret")
         || leaf.ends_with("token")
         || leaf.ends_with("apikey")
         || leaf.ends_with("api_key")
+        || leaf.ends_with("privatekey")
+        || leaf.ends_with("private_key")
+        || leaf.ends_with("signingkey")
+        || leaf.ends_with("signing_key")
+}
+
+fn redact_setting_value(key: &str, value: &Value) -> Value {
+    if is_sensitive_setting_key(key) {
+        if let Value::String(s) = value {
+            if !s.is_empty() {
+                return Value::String("********".to_string());
+            }
+        }
+    }
+    value.clone()
 }
 
 fn format_setting_display(key: &str, value: &Value) -> String {
@@ -73,17 +120,20 @@ fn format_setting_display(key: &str, value: &Value) -> String {
 }
 
 pub async fn list(context: &CommandContext, category: Option<String>) -> Result<()> {
+    let endpoint = match &category {
+        Some(cat) => format!(
+            "/api/settings/category/{}",
+            encode_path_segment("settings category", cat)?
+        ),
+        None => "/api/settings".to_string(),
+    };
+
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching settings...");
     let client = ApiClient::new(config);
-
-    let endpoint = match &category {
-        Some(cat) => format!("/api/settings/category/{}", cat),
-        None => "/api/settings".to_string(),
-    };
-    let settings: BTreeMap<String, Value> = client.get(&endpoint).await?;
-
+    let result: Result<BTreeMap<String, Value>> = client.get(&endpoint).await;
     spinner.finish_and_clear();
+    let settings = result?;
 
     if context.json_output() {
         print_json(&settings);
@@ -111,14 +161,17 @@ pub async fn list(context: &CommandContext, category: Option<String>) -> Result<
 }
 
 pub async fn get(context: &CommandContext, key: &str) -> Result<()> {
+    encode_path_segment("setting key", key)?;
+
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
         format!("Fetching setting {}...", key),
     );
     let client = ApiClient::new(config);
-    let settings: BTreeMap<String, Value> = client.get("/api/settings").await?;
+    let result: Result<BTreeMap<String, Value>> = client.get("/api/settings").await;
     spinner.finish_and_clear();
+    let settings = result?;
 
     let value = settings
         .get(key)
@@ -142,7 +195,9 @@ pub async fn set(
     raw_value: &str,
     force_string: bool,
 ) -> Result<()> {
+    let encoded_key = encode_path_segment("setting key", key)?;
     let value = parse_setting_value(raw_value, force_string);
+    let display_json_value = redact_setting_value(key, &value);
     let body = serde_json::json!({ "value": value });
 
     if context.dry_run() {
@@ -150,7 +205,7 @@ pub async fn set(
             "dryRun": true,
             "command": "settings.set",
             "key": key,
-            "value": value,
+            "value": display_json_value,
         }));
         return Ok(());
     }
@@ -161,17 +216,17 @@ pub async fn set(
         format!("Updating setting {}...", key),
     );
     let client = ApiClient::new(config);
-    client
-        .put::<Value, _>(&format!("/api/settings/{}", key), &body)
-        .await?;
-
+    let result = client
+        .put::<Value, _>(&format!("/api/settings/{}", encoded_key), &body)
+        .await;
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
             "status": "ok",
             "key": key,
-            "value": value,
+            "value": display_json_value,
         }));
     } else {
         print_success(&format!(

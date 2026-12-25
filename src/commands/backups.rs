@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{BackupCreateArgs, BackupRestoreArgs, CommandContext};
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::ServerBackup;
 use crate::utils::{
     create_spinner, format_bytes, format_date, format_status, print_info, print_json,
@@ -9,10 +9,73 @@ use crate::utils::{
 use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
+use reqwest::Url;
 use serde_json::Value;
+use std::fs;
+use std::io::Write;
 use std::path::Path;
+use tempfile::NamedTempFile;
+
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
+
+fn write_export_atomically(path: &Path, content: &str) -> Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+
+    let mut staged = NamedTempFile::new_in(parent)?;
+    staged.write_all(content.as_bytes())?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+    }
+
+    staged.persist(path).map_err(|err| {
+        CliError::Config(format!(
+            "Failed to write panel backup export to '{}': {}",
+            path.display(),
+            err.error
+        ))
+    })?;
+    Ok(())
+}
 
 pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
+    let encoded_server = encode_path_segment("server ID", server_id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -20,11 +83,11 @@ pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let backups: Vec<ServerBackup> = client
-        .get(&format!("/api/servers/{}/backups", server_id))
-        .await?;
-
+    let result: Result<Vec<ServerBackup>> = client
+        .get(&format!("/api/servers/{}/backups", encoded_server))
+        .await;
     spinner.finish_and_clear();
+    let backups = result?;
 
     if context.json_output() {
         print_json(&backups);
@@ -71,6 +134,7 @@ pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
 }
 
 pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result<()> {
+    let encoded_server = encode_path_segment("server ID", &args.server)?;
     let body = serde_json::json!({
         "options": {
             "includeWorlds": !args.no_worlds,
@@ -97,11 +161,11 @@ pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result
     );
 
     let client = ApiClient::new(config);
-    let result: Value = client
-        .post(&format!("/api/servers/{}/backups", args.server), &body)
-        .await?;
-
+    let result: Result<Value> = client
+        .post(&format!("/api/servers/{}/backups", encoded_server), &body)
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -120,6 +184,8 @@ pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result
 }
 
 pub async fn restore(context: &CommandContext, args: &BackupRestoreArgs) -> Result<()> {
+    let encoded_server = encode_path_segment("server ID", &args.server)?;
+    let encoded_snapshot = encode_path_segment("snapshot ID", &args.snapshot_id)?;
     let body = serde_json::json!({
         "options": {
             "createSnapshot": !args.no_pre_snapshot,
@@ -162,17 +228,17 @@ pub async fn restore(context: &CommandContext, args: &BackupRestoreArgs) -> Resu
     );
 
     let client = ApiClient::new(config);
-    let _result: Value = client
+    let result: Result<Value> = client
         .post(
             &format!(
                 "/api/servers/{}/backups/{}/restore",
-                args.server, args.snapshot_id
+                encoded_server, encoded_snapshot
             ),
             &body,
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let _result = result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -196,6 +262,9 @@ pub async fn delete(
     snapshot_id: &str,
     force: bool,
 ) -> Result<()> {
+    let encoded_server = encode_path_segment("server ID", server_id)?;
+    let encoded_snapshot = encode_path_segment("snapshot ID", snapshot_id)?;
+
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -227,14 +296,14 @@ pub async fn delete(
     );
 
     let client = ApiClient::new(config);
-    client
+    let result = client
         .delete(&format!(
             "/api/servers/{}/backups/{}",
-            server_id, snapshot_id
+            encoded_server, encoded_snapshot
         ))
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -257,13 +326,13 @@ pub async fn panel_export(context: &CommandContext, output: Option<&Path>) -> Re
     let spinner = create_spinner(context.spinner_enabled(), "Exporting full panel backup...");
 
     let client = ApiClient::new(config);
-    let data: Value = client.get("/api/backup/full").await?;
-
+    let result: Result<Value> = client.get("/api/backup/full").await;
     spinner.finish_and_clear();
+    let data = result?;
 
     if let Some(path) = output {
         let serialized = serde_json::to_string_pretty(&data)?;
-        std::fs::write(path, serialized)?;
+        write_export_atomically(path, &serialized)?;
         if context.json_output() {
             print_json(&serde_json::json!({
                 "status": "ok",

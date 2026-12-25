@@ -1,12 +1,15 @@
 use super::{
-    build_release_url, extract_binary_from_archive, find_expected_sha256, parse_verifying_key, run,
-    run_with_runtime, validate_archive_entry_path, verify_ed25519_signature, SemVer,
+    build_http_client, build_release_url, download_bytes_bounded, extract_binary_from_archive,
+    extract_binary_from_archive_with_limits, find_expected_sha256, normalize_tag,
+    parse_verifying_key, replace_binary, run, run_with_runtime, validate_archive_entry_path,
+    validate_download_url, verify_ed25519_signature, verify_sha256, PreReleaseIdent, SemVer,
     TargetPlatform, UpdateRuntime, EMBEDDED_RELEASE_PUBKEY, UPDATE_BASE_URL_ENV,
 };
-use crate::cli::UpdateArgs;
+use crate::cli::{CommandContext, GlobalArgs, UpdateArgs};
 use crate::commands::test_support::{
     confirmed_test_context, dry_run_test_context, init_test_output, test_context,
 };
+use crate::error::CliError;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
@@ -977,4 +980,645 @@ async fn env_override_routes_run_to_wiremock_server() {
     };
 
     result.unwrap();
+}
+
+fn human_context(host: String, config_path: std::path::PathBuf, yes: bool) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host: Some(host),
+        config: Some(config_path),
+        json: false,
+        quiet: true,
+        no_color: true,
+        yes,
+        ..Default::default()
+    })
+}
+
+fn build_zip_with_symlink(link_name: &str, target: &str) -> Vec<u8> {
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    writer
+        .add_symlink(link_name, target, SimpleFileOptions::default())
+        .unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn build_zip_with_unix_mode(name: &str, data: &[u8], unix_mode: u16) -> Vec<u8> {
+    let mut zip_bytes = build_zip(&[(name, data)]);
+    // Patch the Central Directory header (signature PK\x01\x02):
+    // byte +5 = version made by OS (3 = Unix), bytes +40..+42 = upper 16 bits of external attributes (Unix mode).
+    let cd_pos = zip_bytes
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .unwrap();
+    zip_bytes[cd_pos + 5] = 3;
+    let mode_le = unix_mode.to_le_bytes();
+    zip_bytes[cd_pos + 40] = mode_le[0];
+    zip_bytes[cd_pos + 41] = mode_le[1];
+    zip_bytes
+}
+
+#[test]
+fn embedded_release_pubkey_is_preserved_and_valid() {
+    assert_eq!(
+        EMBEDDED_RELEASE_PUBKEY,
+        "nxs46zrzWzGhUhfYgmpK3wUgBXNTp/iYLNUt0JWZmyw="
+    );
+    assert!(parse_verifying_key(EMBEDDED_RELEASE_PUBKEY).is_ok());
+}
+
+#[test]
+fn semver_display_prerelease_edge_cases_and_normalize_tag_validation() {
+    let pre = SemVer::parse("V1.2.3-alpha.1.beta+meta").unwrap();
+    assert_eq!(pre.to_string(), "1.2.3-alpha.1.beta");
+    assert_eq!(SemVer::parse("1.2.3").unwrap().to_string(), "1.2.3");
+
+    // PreReleaseIdent ordering: Numeric < AlphaNumeric
+    assert!(PreReleaseIdent::Numeric(9) < PreReleaseIdent::AlphaNumeric("alpha".to_string()));
+    assert!(PreReleaseIdent::AlphaNumeric("alpha".to_string()) > PreReleaseIdent::Numeric(9));
+    assert!(
+        PreReleaseIdent::AlphaNumeric("alpha".to_string())
+            < PreReleaseIdent::AlphaNumeric("beta".to_string())
+    );
+    assert!(SemVer::parse("1.0.0-1").unwrap() < SemVer::parse("1.0.0-alpha").unwrap());
+    assert!(SemVer::parse("1.0.0").unwrap() > SemVer::parse("1.0.0-rc.1").unwrap());
+
+    // Error paths
+    assert!(SemVer::parse("1.0.0-").is_err());
+    assert!(SemVer::parse("1.0.0-alpha..1").is_err());
+    assert!(SemVer::parse("1.0.0-alpha!").is_err());
+    assert!(SemVer::parse("99999999999999999999999.0.0").is_err());
+    assert!(SemVer::parse("1.0.0-99999999999999999999999").is_err());
+
+    // normalize_tag cases
+    assert_eq!(normalize_tag("v0.1.42").unwrap(), "v0.1.42");
+    assert_eq!(normalize_tag("V0.1.42").unwrap(), "v0.1.42");
+    assert_eq!(normalize_tag("0.1.42").unwrap(), "v0.1.42");
+    for bad_tag in [
+        "",
+        "   ",
+        ".",
+        "v",
+        "V",
+        ".1.0",
+        "-1.0",
+        "../v1.0.0",
+        "v1/2",
+    ] {
+        assert!(
+            normalize_tag(bad_tag).is_err(),
+            "expected normalize_tag to reject {:?}",
+            bad_tag
+        );
+    }
+}
+
+#[test]
+fn download_url_pubkey_signature_and_checksums_reject_malformed_inputs() {
+    // URL scheme validation
+    assert!(validate_download_url("https://github.com/org/repo/file.tar.gz", false).is_ok());
+    assert!(validate_download_url("http://127.0.0.1:8080/file.tar.gz", true).is_ok());
+    assert!(validate_download_url("http://example.com/file.tar.gz", false).is_err());
+    assert!(validate_download_url("ftp://example.com/file.tar.gz", true).is_err());
+    assert!(validate_download_url("file:///etc/passwd", true).is_err());
+    assert!(validate_download_url("not-a-url", true).is_err());
+
+    // Pubkey parsing error branches
+    assert!(parse_verifying_key("-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----").is_err());
+    let short_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 16]);
+    assert!(parse_verifying_key(&short_b64).is_err());
+    let bad_spki = base64::engine::general_purpose::STANDARD.encode([0u8; 44]);
+    assert!(parse_verifying_key(&bad_spki).is_err());
+
+    // Signature verification error branches
+    let key = test_signing_key(77).verifying_key();
+    assert!(verify_ed25519_signature(&key, b"payload", &[0xff, 0xfe]).is_err());
+    assert!(verify_ed25519_signature(&key, b"payload", b"!!!not-base64!!!").is_err());
+    let short_sig = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+    assert!(verify_ed25519_signature(&key, b"payload", short_sig.as_bytes()).is_err());
+
+    // Checksums parsing error branches & duplicate identical entries
+    assert!(find_expected_sha256(&[0xff, 0xfe], "a.tar.gz").is_err());
+    assert!(find_expected_sha256(b"orphan-token-without-filename\n", "a.tar.gz").is_err());
+    assert!(find_expected_sha256(b"shorthex  a.tar.gz\n", "a.tar.gz").is_err());
+    let digest = "a".repeat(64);
+    let with_comments = format!(
+        "# comment line\n\n{}  a.tar.gz\n{}  ./a.tar.gz\n",
+        digest, digest
+    );
+    assert_eq!(
+        find_expected_sha256(with_comments.as_bytes(), "a.tar.gz").unwrap(),
+        digest
+    );
+
+    // verify_sha256 error branches
+    assert!(verify_sha256(b"hello", "not-hex").is_err());
+    assert!(verify_sha256(b"hello", "abcd").is_err());
+    assert!(verify_sha256(b"hello", &"0".repeat(64)).is_err());
+}
+
+#[test]
+fn archive_extraction_blocks_bombs_links_devices_duplicates_and_corruption() {
+    let linux = TargetPlatform::from_os_arch("linux", "x86_64").unwrap();
+    let windows = TargetPlatform::from_os_arch("windows", "x86_64").unwrap();
+
+    // 1. Tar.gz hardlink, FIFO, char device, block device
+    let hardlink_tar = build_raw_tar_gz_entry("aecli", b'1', "other", b"");
+    assert!(extract_binary_from_archive(&hardlink_tar, linux)
+        .unwrap_err()
+        .to_string()
+        .contains("symlink/hardlink"));
+
+    for typeflag in *b"346" {
+        let dev_tar = build_raw_tar_gz_entry("devnode", typeflag, "", b"");
+        assert!(extract_binary_from_archive(&dev_tar, linux)
+            .unwrap_err()
+            .to_string()
+            .contains("special device/FIFO"));
+    }
+
+    // 2. Tar.gz decompression bomb via oversized decoy entry BEFORE binary
+    let decoy = vec![0u8; 128 * 1024];
+    let bomb_tar = build_tar_gz(&[("README.md", &decoy), ("aecli", b"bin")]);
+    let bomb_err =
+        extract_binary_from_archive_with_limits(&bomb_tar, linux, 16 * 1024, 32 * 1024, 16)
+            .unwrap_err();
+    assert!(
+        bomb_err.to_string().contains("safety limit") || bomb_err.to_string().contains("Corrupt"),
+        "unexpected bomb error: {}",
+        bomb_err
+    );
+
+    // 3. Tar.gz oversized binary, excess entry count, duplicate binary, empty binary, missing binary, corrupt data
+    let big_bin_tar = build_tar_gz(&[("aecli", &[b'A'; 4096])]);
+    assert!(
+        extract_binary_from_archive_with_limits(&big_bin_tar, linux, 1024, 65536, 16)
+            .unwrap_err()
+            .to_string()
+            .contains("safety limit")
+    );
+
+    let many_tar = build_tar_gz(&[("a", b"1"), ("b", b"2"), ("aecli", b"bin")]);
+    assert!(
+        extract_binary_from_archive_with_limits(&many_tar, linux, 4096, 65536, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("entry count")
+    );
+
+    let dup_tar = build_tar_gz(&[("aecli", b"first"), ("./aecli", b"second")]);
+    assert!(extract_binary_from_archive(&dup_tar, linux)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+
+    let empty_tar = build_tar_gz(&[("aecli", b"")]);
+    assert!(extract_binary_from_archive(&empty_tar, linux)
+        .unwrap_err()
+        .to_string()
+        .contains("empty"));
+
+    let missing_tar = build_tar_gz(&[("README.md", b"docs")]);
+    assert!(extract_binary_from_archive(&missing_tar, linux)
+        .unwrap_err()
+        .to_string()
+        .contains("not found"));
+
+    assert!(extract_binary_from_archive(b"not-a-gzip-stream", linux).is_err());
+
+    // 4. Zip symlink, FIFO special file, oversized binary, excess entry count, duplicate, empty, missing, corrupt
+    let symlink_zip = build_zip_with_symlink("aecli.exe", "/etc/passwd");
+    assert!(extract_binary_from_archive(&symlink_zip, windows)
+        .unwrap_err()
+        .to_string()
+        .contains("symlink"));
+
+    let fifo_zip = build_zip_with_unix_mode("pipe", b"", 0o010644);
+    assert!(extract_binary_from_archive(&fifo_zip, windows)
+        .unwrap_err()
+        .to_string()
+        .contains("special file"));
+
+    let big_zip = build_zip(&[("aecli.exe", &[b'Z'; 4096])]);
+    assert!(
+        extract_binary_from_archive_with_limits(&big_zip, windows, 1024, 65536, 16)
+            .unwrap_err()
+            .to_string()
+            .contains("safety limit")
+    );
+
+    let many_zip = build_zip(&[("a", b"1"), ("b", b"2"), ("aecli.exe", b"bin")]);
+    assert!(
+        extract_binary_from_archive_with_limits(&many_zip, windows, 4096, 65536, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("entry count")
+    );
+
+    let dup_zip = build_zip(&[("aecli.exe", b"one"), ("./aecli.exe", b"two")]);
+    assert!(extract_binary_from_archive(&dup_zip, windows)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+
+    let empty_zip = build_zip(&[("aecli.exe", b"")]);
+    assert!(extract_binary_from_archive(&empty_zip, windows)
+        .unwrap_err()
+        .to_string()
+        .contains("empty"));
+
+    let missing_zip = build_zip(&[("README.md", b"docs")]);
+    assert!(extract_binary_from_archive(&missing_zip, windows)
+        .unwrap_err()
+        .to_string()
+        .contains("not found"));
+
+    assert!(extract_binary_from_archive(b"not-a-zip", windows).is_err());
+
+    // 5. Unsupported archive extension
+    let unsupported = TargetPlatform {
+        slug: "custom",
+        archive_ext: "7z",
+        binary_name: "aecli",
+    };
+    assert!(matches!(
+        extract_binary_from_archive(b"data", unsupported),
+        Err(CliError::Config(_))
+    ));
+}
+
+#[test]
+fn replace_binary_handles_fresh_install_stale_backup_and_invalid_targets() {
+    let temp = tempdir().unwrap();
+
+    // Fresh install (no pre-existing file)
+    let fresh_path = temp.path().join("aecli-fresh.exe");
+    replace_binary(&fresh_path, b"fresh-binary-v1").unwrap();
+    assert_eq!(fs::read(&fresh_path).unwrap(), b"fresh-binary-v1");
+
+    // Replacing existing binary when stale .old already exists
+    let stale_old = temp.path().join("aecli-fresh.exe.old");
+    fs::write(&stale_old, b"stale-old-backup").unwrap();
+    replace_binary(&fresh_path, b"updated-binary-v2").unwrap();
+    assert_eq!(fs::read(&fresh_path).unwrap(), b"updated-binary-v2");
+    assert!(!stale_old.exists());
+
+    // Target is a directory -> refused cleanly
+    let dir_target = temp.path().join("subdir");
+    fs::create_dir(&dir_target).unwrap();
+    let err = replace_binary(&dir_target, b"binary").unwrap_err();
+    assert!(err.to_string().contains("directory"));
+    assert!(dir_target.is_dir());
+
+    // Non-existent parent directory -> clean Config error
+    let missing_parent = temp.path().join("does-not-exist").join("aecli");
+    assert!(matches!(
+        replace_binary(&missing_parent, b"binary"),
+        Err(CliError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn download_bytes_bounded_enforces_size_limit_http_status_and_redirect_limit() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/too-large"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'X'; 4096]))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"small-body".to_vec()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/loop"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/loop", server.uri())),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/bad-redirect-scheme"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "ftp://example.com/aecli.tar.gz"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = build_http_client("0.1.0", true).unwrap();
+
+    assert_eq!(
+        download_bytes_bounded(&client, &format!("{}/ok", server.uri()), true, 1024)
+            .await
+            .unwrap(),
+        b"small-body"
+    );
+
+    let err = download_bytes_bounded(&client, &format!("{}/too-large", server.uri()), true, 512)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("safety limit"));
+
+    let err = download_bytes_bounded(&client, &format!("{}/missing", server.uri()), true, 1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("404"));
+
+    let err = download_bytes_bounded(&client, &format!("{}/loop", server.uri()), true, 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CliError::Network(_)));
+
+    let err = download_bytes_bounded(
+        &client,
+        &format!("{}/bad-redirect-scheme", server.uri()),
+        true,
+        1024,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Network(_)));
+
+    // HTTPS-only client rejects http:// upfront
+    let https_only = build_http_client("0.1.0", false).unwrap();
+    let err = download_bytes_bounded(&https_only, &format!("{}/ok", server.uri()), false, 1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("insecure scheme"));
+}
+
+#[tokio::test]
+async fn fetch_release_errors_missing_assets_and_human_output_branches() {
+    init_test_output();
+    let platform = TargetPlatform::from_os_arch("linux", "x86_64").unwrap();
+    let temp = tempdir().unwrap();
+    let bin_path = temp.path().join("aecli");
+    fs::write(&bin_path, b"orig").unwrap();
+    let signing_key = test_signing_key(88);
+
+    // 1. GitHub API HTTP error branches (404, 403 rate limit, 403 forbidden, 429, 500, invalid JSON)
+    for (status_code, body, expected_substr) in [
+        (404u16, "Not Found", "404"),
+        (403, "API rate limit exceeded", "rate limit"),
+        (429, "rate limit exceeded", "rate limit"),
+        (403, "Repository access blocked", "rejected"),
+        (
+            500,
+            "Internal Server Error",
+            "Failed to fetch release metadata",
+        ),
+        (200, "not-json", "Failed to parse GitHub release metadata"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(status_code).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let runtime = UpdateRuntime {
+            base_url: server.uri(),
+            allow_http: true,
+            current_version: "0.1.0".to_string(),
+            release_pubkey: pubkey_base64(&signing_key),
+            platform,
+            target_binary_path: bin_path.clone(),
+        };
+        let ctx = confirmed_test_context(server.uri(), temp.path().join("config.json"));
+        let err = run_with_runtime(&ctx, &UpdateArgs::default(), &runtime)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substr),
+            "status {} expected {:?}, got {}",
+            status_code,
+            expected_substr,
+            err
+        );
+    }
+
+    // 2. Missing platform asset & missing SHA256SUMS.txt
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tag_name": "v0.9.0",
+                "assets": []
+            })))
+            .mount(&server)
+            .await;
+        let runtime = UpdateRuntime {
+            base_url: server.uri(),
+            allow_http: true,
+            current_version: "0.1.0".to_string(),
+            release_pubkey: pubkey_base64(&signing_key),
+            platform,
+            target_binary_path: bin_path.clone(),
+        };
+        let ctx = confirmed_test_context(server.uri(), temp.path().join("config.json"));
+        let err = run_with_runtime(&ctx, &UpdateArgs::default(), &runtime)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not contain an archive"));
+
+        // Human check summary with missing asset and unconfigured pubkey
+        let unconf_runtime = UpdateRuntime {
+            release_pubkey: "UNCONFIGURED".to_string(),
+            ..runtime
+        };
+        let hctx = human_context(server.uri(), temp.path().join("config.json"), true);
+        run_with_runtime(
+            &hctx,
+            &UpdateArgs {
+                check: true,
+                version: None,
+                allow_unsigned: false,
+            },
+            &unconf_runtime,
+        )
+        .await
+        .unwrap();
+    }
+
+    {
+        let server = MockServer::start().await;
+        let archive_name = platform.archive_name("v0.9.0");
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tag_name": "v0.9.0",
+                "assets": [{
+                    "name": archive_name,
+                    "browser_download_url": format!("{}/dl/{}", server.uri(), archive_name),
+                    "size": 100
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let runtime = UpdateRuntime {
+            base_url: server.uri(),
+            allow_http: true,
+            current_version: "0.1.0".to_string(),
+            release_pubkey: pubkey_base64(&signing_key),
+            platform,
+            target_binary_path: bin_path.clone(),
+        };
+        let ctx = confirmed_test_context(server.uri(), temp.path().join("config.json"));
+        let err = run_with_runtime(&ctx, &UpdateArgs::default(), &runtime)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA256SUMS.txt"));
+    }
+
+    // 3. Human output for check (update available & up to date), dry-run up-to-date, and full human update (signed + tampered-sig with allow-unsigned)
+    {
+        let server = MockServer::start().await;
+        let tag = "v0.5.0";
+        let archive_name = platform.archive_name(tag);
+        let new_binary = b"#!/bin/sh\necho v0.5.0\n";
+        let archive_bytes = build_tar_gz(&[("aecli", new_binary)]);
+        let checksums = format!("{}  {}\n", sha256_hex(&archive_bytes), archive_name);
+        let valid_sig = sign_base64(&signing_key, checksums.as_bytes());
+
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_json(
+                &server.uri(),
+                tag,
+                &archive_name,
+                archive_bytes.len(),
+                true,
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/downloads/{}/SHA256SUMS.txt", tag)))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(checksums.into_bytes()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/downloads/{}/SHA256SUMS.txt.sig", tag)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(valid_sig))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/downloads/{}/{}", tag, archive_name)))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive_bytes))
+            .mount(&server)
+            .await;
+
+        let runtime = UpdateRuntime {
+            base_url: server.uri(),
+            allow_http: true,
+            current_version: "0.1.0".to_string(),
+            release_pubkey: pubkey_base64(&signing_key),
+            platform,
+            target_binary_path: bin_path.clone(),
+        };
+
+        let hctx = human_context(server.uri(), temp.path().join("config.json"), true);
+        // Human check (update available, signed, pubkey configured)
+        run_with_runtime(
+            &hctx,
+            &UpdateArgs {
+                check: true,
+                version: None,
+                allow_unsigned: false,
+            },
+            &runtime,
+        )
+        .await
+        .unwrap();
+
+        // Human signed update
+        run_with_runtime(&hctx, &UpdateArgs::default(), &runtime)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&bin_path).unwrap(), new_binary);
+
+        // Up-to-date in human, dry-run, and check-human with unconfigured pubkey
+        let up_to_date_runtime = UpdateRuntime {
+            current_version: "0.5.0".to_string(),
+            ..runtime.clone()
+        };
+        run_with_runtime(&hctx, &UpdateArgs::default(), &up_to_date_runtime)
+            .await
+            .unwrap();
+        let dry_ctx = dry_run_test_context(server.uri(), temp.path().join("config.json"));
+        run_with_runtime(&dry_ctx, &UpdateArgs::default(), &up_to_date_runtime)
+            .await
+            .unwrap();
+        run_with_runtime(
+            &hctx,
+            &UpdateArgs {
+                check: true,
+                version: None,
+                allow_unsigned: false,
+            },
+            &UpdateRuntime {
+                release_pubkey: "UNCONFIGURED".to_string(),
+                ..up_to_date_runtime
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wrong pubkey with --allow-unsigned in human mode (key rotation recovery path; SHA256 still verified!)
+        let wrong_key = test_signing_key(99);
+        let rotated_runtime = UpdateRuntime {
+            current_version: "0.1.0".to_string(),
+            release_pubkey: pubkey_base64(&wrong_key),
+            ..runtime
+        };
+        run_with_runtime(
+            &hctx,
+            &UpdateArgs {
+                check: false,
+                version: None,
+                allow_unsigned: true,
+            },
+            &rotated_runtime,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn env_override_rejects_invalid_url_and_disallowed_scheme() {
+    init_test_output();
+    let temp = tempdir().unwrap();
+    let ctx = test_context(
+        "https://panel.example.com".to_string(),
+        temp.path().join("config.json"),
+    );
+
+    let _guard = ENV_MUTEX.lock().await;
+    let previous = std::env::var(UPDATE_BASE_URL_ENV).ok();
+
+    std::env::set_var(UPDATE_BASE_URL_ENV, "not-a-valid-url");
+    let invalid_res = run(&ctx, &UpdateArgs::default()).await;
+
+    std::env::set_var(UPDATE_BASE_URL_ENV, "ftp://releases.example.com");
+    let scheme_res = run(&ctx, &UpdateArgs::default()).await;
+
+    match previous {
+        Some(val) => std::env::set_var(UPDATE_BASE_URL_ENV, val),
+        None => std::env::remove_var(UPDATE_BASE_URL_ENV),
+    }
+
+    assert!(matches!(invalid_res, Err(CliError::Config(_))));
+    assert!(matches!(scheme_res, Err(CliError::Config(_))));
 }

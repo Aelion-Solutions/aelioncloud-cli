@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, SetupCompleteArgs};
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::{SetupCompleteResult, SetupStatus};
 use crate::utils::{create_spinner, print_json, print_section, print_success};
 use colored::Colorize;
@@ -10,9 +10,9 @@ pub async fn status(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Checking setup status...");
 
     let client = ApiClient::new(config);
-    let status: SetupStatus = client.get("/api/setup/status").await?;
-
+    let result: Result<SetupStatus> = client.get("/api/setup/status").await;
     spinner.finish_and_clear();
+    let status = result?;
 
     if context.json_output() {
         print_json(&status);
@@ -44,6 +44,37 @@ pub async fn status(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn complete(context: &CommandContext, args: &SetupCompleteArgs) -> Result<()> {
+    if args.token.trim().is_empty() {
+        return Err(CliError::Config("Setup token cannot be empty".to_string()));
+    }
+    if args.token.chars().any(char::is_control) {
+        return Err(CliError::Config(
+            "Setup token contains invalid control characters".to_string(),
+        ));
+    }
+    if args.admin_username.trim().is_empty() {
+        return Err(CliError::Config(
+            "Admin username cannot be empty".to_string(),
+        ));
+    }
+    if args.admin_email.trim().is_empty() {
+        return Err(CliError::Config("Admin email cannot be empty".to_string()));
+    }
+    if let Some(password) = &args.admin_password {
+        if password.len() < 8 {
+            return Err(CliError::Config(
+                "Admin password must be at least 8 characters".to_string(),
+            ));
+        }
+    }
+    if let Some(max_attempts) = args.max_login_attempts {
+        if !(1..=20).contains(&max_attempts) {
+            return Err(CliError::Config(
+                "Max login attempts must be between 1 and 20".to_string(),
+            ));
+        }
+    }
+
     let mut payload = serde_json::Map::new();
     payload.insert(
         "adminUsername".to_string(),
@@ -114,15 +145,15 @@ pub async fn complete(context: &CommandContext, args: &SetupCompleteArgs) -> Res
 
     let client = ApiClient::new(config);
     let body = serde_json::Value::Object(payload);
-    let result: SetupCompleteResult = client
+    let result: Result<SetupCompleteResult> = client
         .post_with_headers(
             "/api/setup/complete",
             &body,
             &[("X-Setup-Token", args.token.as_str())],
         )
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);

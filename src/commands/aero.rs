@@ -7,20 +7,61 @@ use crate::types::{
 use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
 use colored::Colorize;
 use prettytable::{row, Table};
+use reqwest::Url;
 use serde_json::{json, Value};
 
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
+
+fn validate_player_uuid(uuid: &str) -> Result<()> {
+    if uuid.trim().is_empty() || uuid.chars().any(char::is_control) {
+        return Err(CliError::Config(
+            "Player UUID must not be empty or contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn players(context: &CommandContext, server_id: &str) -> Result<()> {
+    let encoded = encode_path_segment("server ID", server_id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
         format!("Fetching Aero players on {}...", server_id),
     );
     let client = ApiClient::new(config);
-    let encoded = ApiClient::encode_path_segments(server_id);
-    let response: AeroPlayersResponse = client
+    let result: Result<AeroPlayersResponse> = client
         .get(&format!("/api/servers/{}/aero/players", encoded))
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let response = result?;
 
     if context.json_output() {
         print_json(&response);
@@ -52,6 +93,9 @@ pub async fn kick(
     uuid: &str,
     message: Option<String>,
 ) -> Result<()> {
+    let encoded = encode_path_segment("server ID", server_id)?;
+    validate_player_uuid(uuid)?;
+
     let body = json!({
         "uuid": uuid,
         "message": message.clone().unwrap_or_default(),
@@ -74,14 +118,14 @@ pub async fn kick(
         format!("Kicking {} from {}...", uuid, server_id),
     );
     let client = ApiClient::new(config);
-    let encoded = ApiClient::encode_path_segments(server_id);
-    let result: Value = client
+    let result: Result<Value> = client
         .post(
             &format!("/api/servers/{}/aero/players/kick", encoded),
             &body,
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -92,14 +136,31 @@ pub async fn kick(
 }
 
 pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Result<()> {
-    let has_target = args.proxy_server.is_some()
-        || args.server.is_some()
-        || args.server_name.is_some()
-        || args.group.is_some()
-        || args.group_name.is_some();
-    if !has_target {
+    let encoded = encode_path_segment("server ID", &args.server_id)?;
+    validate_player_uuid(&args.uuid)?;
+
+    let targets = [
+        args.proxy_server.as_deref(),
+        args.server.as_deref(),
+        args.server_name.as_deref(),
+        args.group.as_deref(),
+        args.group_name.as_deref(),
+    ];
+    if targets.iter().flatten().any(|v| v.trim().is_empty()) {
+        return Err(CliError::Config(
+            "Transfer target value cannot be empty".to_string(),
+        ));
+    }
+    let target_count = targets.iter().filter(|t| t.is_some()).count();
+    if target_count == 0 {
         return Err(CliError::Config(
             "Specify one transfer target: --proxy-server, --server, --server-name, --group, or --group-name."
+                .to_string(),
+        ));
+    }
+    if target_count > 1 {
+        return Err(CliError::Config(
+            "Specify only one transfer target (--proxy-server, --server, --server-name, --group, or --group-name)."
                 .to_string(),
         ));
     }
@@ -129,14 +190,14 @@ pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Resu
         format!("Transferring {} on {}...", args.uuid, args.server_id),
     );
     let client = ApiClient::new(config);
-    let encoded = ApiClient::encode_path_segments(&args.server_id);
-    let result: AeroTransferResponse = client
+    let result: Result<AeroTransferResponse> = client
         .post(
             &format!("/api/servers/{}/aero/players/transfer", encoded),
             &body,
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
@@ -150,6 +211,8 @@ pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Resu
 }
 
 pub async fn rotate_tokens(context: &CommandContext, server_id: &str) -> Result<()> {
+    let encoded = encode_path_segment("server ID", server_id)?;
+
     if context.dry_run() {
         print_json(&json!({
             "dryRun": true,
@@ -165,14 +228,14 @@ pub async fn rotate_tokens(context: &CommandContext, server_id: &str) -> Result<
         format!("Rotating Aero tokens for {}...", server_id),
     );
     let client = ApiClient::new(config);
-    let encoded = ApiClient::encode_path_segments(server_id);
-    let result: AeroRotateTokensResponse = client
+    let result: Result<AeroRotateTokensResponse> = client
         .post(
             &format!("/api/servers/{}/aero/rotate-tokens", encoded),
             &json!({}),
         )
-        .await?;
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);

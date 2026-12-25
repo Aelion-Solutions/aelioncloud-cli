@@ -1,22 +1,58 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::User;
-use crate::utils::{create_spinner, format_date, print_json, print_section, truncate};
+use crate::utils::{create_spinner, format_date, print_info, print_json, print_section, truncate};
 use colored::Colorize;
 use prettytable::{row, Table};
+use reqwest::Url;
+
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching users...");
 
     let client = ApiClient::new(config);
-    let users: Vec<User> = client.get("/api/users").await?;
-
+    let result: Result<Vec<User>> = client.get("/api/users").await;
     spinner.finish_and_clear();
+    let users = result?;
 
     if context.json_output() {
         print_json(&users);
+        return Ok(());
+    }
+
+    if users.is_empty() {
+        print_info("No users found");
         return Ok(());
     }
 
@@ -60,6 +96,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment("user ID", id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -67,9 +104,9 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let user: User = client.get(&format!("/api/users/{}", id)).await?;
-
+    let result: Result<User> = client.get(&format!("/api/users/{}", encoded_id)).await;
     spinner.finish_and_clear();
+    let user = result?;
 
     if context.json_output() {
         print_json(&user);
