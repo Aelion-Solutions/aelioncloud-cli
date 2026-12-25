@@ -1,0 +1,18 @@
+# RustSec audit policy for aelioncloud-cli.
+# Real security vulnerabilities are NEVER ignored here and fail CI.
+# Only upstream unmaintained-crate warnings without a non-breaking drop-in
+# replacement are explicitly tracked below.
+
+[advisories]
+ignore = [
+    # Unmaintained upstream notice (no known vulnerability): chrono 0.4.x is
+    # used across CLI commands and tracked for a future migration to jiff/time.
+    "RUSTSEC-2026-0543",
+
+    # Unmaintained upstream notices (no known vulnerability): zvariant 4.2,
+    # zvariant_derive 4.2, and zbus_names 3.0 are pulled transitively on Linux
+    # by keyring 3.6 -> zbus 4.4 / secret-service 4.0 until keyring updates to zbus 5+.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]

@@ -16,6 +16,7 @@ pub use public_health::Root as PublicHealth;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoleDetails {
@@ -54,7 +55,7 @@ pub struct User {
     pub two_factor_enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LoginResponse {
     #[serde(default, rename = "accessToken")]
     pub access_token: String,
@@ -73,6 +74,38 @@ pub struct LoginResponse {
     pub two_factor_token: Option<String>,
     #[serde(rename = "recoveryKey")]
     pub recovery_key: Option<String>,
+}
+
+impl fmt::Debug for LoginResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginResponse")
+            .field(
+                "access_token",
+                &if self.access_token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .field("user", &self.user)
+            .field("requires_two_factor", &self.requires_two_factor)
+            .field("requires_two_factor_setup", &self.requires_two_factor_setup)
+            .field(
+                "two_factor_token",
+                &self.two_factor_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "recovery_key",
+                &self.recovery_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -365,12 +398,29 @@ pub struct CreateNodeRequest {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct NodeRegistrationToken {
     pub token: String,
     #[serde(rename = "expiresAt")]
     pub expires_at: Option<String>,
     pub instructions: Option<String>,
+}
+
+impl fmt::Debug for NodeRegistrationToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeRegistrationToken")
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("expires_at", &self.expires_at)
+            .field("instructions", &self.instructions)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -741,7 +791,7 @@ pub struct ApiKeyInfo {
     pub created_at: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreatedApiKeyInfo {
     pub id: String,
     pub name: String,
@@ -755,6 +805,28 @@ pub struct CreatedApiKeyInfo {
     pub last_used_at: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: String,
+}
+
+impl fmt::Debug for CreatedApiKeyInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedApiKeyInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field(
+                "key",
+                &if self.key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("key_prefix", &self.key_prefix)
+            .field("permissions", &self.permissions)
+            .field("expires_at", &self.expires_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -998,3 +1070,7 @@ pub struct AeroRotateTokensResponse {
     #[serde(rename = "controlPort", default)]
     pub control_port: Option<i32>,
 }
+
+#[cfg(test)]
+#[path = "types.tests.rs"]
+mod tests;

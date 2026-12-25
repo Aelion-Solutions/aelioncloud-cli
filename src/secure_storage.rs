@@ -1,7 +1,9 @@
 use crate::error::{CliError, Result};
 #[cfg(all(not(windows), not(test)))]
 use keyring::Entry;
+use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -25,31 +27,51 @@ pub struct SecureStorage {
     legacy_access_entry: Option<Entry>,
     #[cfg(all(not(windows), not(test)))]
     legacy_refresh_entry: Option<Entry>,
-    access_path: PathBuf,
-    refresh_path: PathBuf,
+    access_path: std::result::Result<PathBuf, String>,
+    refresh_path: std::result::Result<PathBuf, String>,
+}
+
+impl fmt::Debug for SecureStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecureStorage")
+            .field("access_path", &self.access_path)
+            .field("refresh_path", &self.refresh_path)
+            .finish()
+    }
 }
 
 impl SecureStorage {
     pub fn new(target: &str) -> Self {
+        match secure_store_dir() {
+            Ok(base_path) => Self::with_dir(target, base_path),
+            Err(err) => Self::with_init_error(target, err),
+        }
+    }
+
+    pub fn with_dir(target: &str, base_path: PathBuf) -> Self {
         let storage_key = storage_key(target);
-        let base_path = secure_store_dir();
 
         #[cfg(windows)]
         {
             Self {
-                access_path: base_path.join(format!("{}-{}.bin", storage_key, ACCESS_TOKEN_SUFFIX)),
-                refresh_path: base_path
-                    .join(format!("{}-{}.bin", storage_key, REFRESH_TOKEN_SUFFIX)),
+                access_path: Ok(
+                    base_path.join(format!("{}-{}.bin", storage_key, ACCESS_TOKEN_SUFFIX))
+                ),
+                refresh_path: Ok(
+                    base_path.join(format!("{}-{}.bin", storage_key, REFRESH_TOKEN_SUFFIX))
+                ),
             }
         }
 
         #[cfg(all(not(windows), test))]
         {
             Self {
-                access_path: base_path
-                    .join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX)),
-                refresh_path: base_path
-                    .join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX)),
+                access_path: Ok(
+                    base_path.join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX))
+                ),
+                refresh_path: Ok(
+                    base_path.join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX))
+                ),
             }
         }
 
@@ -81,23 +103,61 @@ impl SecureStorage {
                 refresh_entry,
                 legacy_access_entry,
                 legacy_refresh_entry,
-                access_path: base_path
-                    .join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX)),
-                refresh_path: base_path
-                    .join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX)),
+                access_path: Ok(
+                    base_path.join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX))
+                ),
+                refresh_path: Ok(
+                    base_path.join(format!("{}-{}.secret", storage_key, REFRESH_TOKEN_SUFFIX))
+                ),
             }
         }
     }
 
+    fn with_init_error(_target: &str, message: String) -> Self {
+        #[cfg(all(not(windows), not(test)))]
+        {
+            Self {
+                access_entry: None,
+                refresh_entry: None,
+                legacy_access_entry: None,
+                legacy_refresh_entry: None,
+                access_path: Err(message.clone()),
+                refresh_path: Err(message),
+            }
+        }
+
+        #[cfg(any(windows, test))]
+        {
+            Self {
+                access_path: Err(message.clone()),
+                refresh_path: Err(message),
+            }
+        }
+    }
+
+    fn resolve_path<'a>(
+        slot: &'a std::result::Result<PathBuf, String>,
+        label: &str,
+    ) -> Result<&'a Path> {
+        slot.as_deref().map_err(|err| {
+            CliError::Config(format!(
+                "Failed to resolve secure storage path for {}: {}",
+                label, err
+            ))
+        })
+    }
+
     pub fn get_access_token(&self) -> Result<Option<String>> {
+        let path = Self::resolve_path(&self.access_path, "access token")?;
+
         #[cfg(windows)]
         {
-            self.read_file_secret(&self.access_path, "access token")
+            self.read_file_secret(path, "access token")
         }
 
         #[cfg(all(not(windows), test))]
         {
-            self.read_unix_file_secret(&self.access_path, "access token")
+            self.read_unix_file_secret(path, "access token")
         }
 
         #[cfg(all(not(windows), not(test)))]
@@ -105,21 +165,23 @@ impl SecureStorage {
             self.read_entry_with_fallback(
                 self.access_entry.as_ref(),
                 self.legacy_access_entry.as_ref(),
-                &self.access_path,
+                path,
                 "access token",
             )
         }
     }
 
     pub fn get_refresh_token(&self) -> Result<Option<String>> {
+        let path = Self::resolve_path(&self.refresh_path, "refresh token")?;
+
         #[cfg(windows)]
         {
-            self.read_file_secret(&self.refresh_path, "refresh token")
+            self.read_file_secret(path, "refresh token")
         }
 
         #[cfg(all(not(windows), test))]
         {
-            self.read_unix_file_secret(&self.refresh_path, "refresh token")
+            self.read_unix_file_secret(path, "refresh token")
         }
 
         #[cfg(all(not(windows), not(test)))]
@@ -127,21 +189,24 @@ impl SecureStorage {
             self.read_entry_with_fallback(
                 self.refresh_entry.as_ref(),
                 self.legacy_refresh_entry.as_ref(),
-                &self.refresh_path,
+                path,
                 "refresh token",
             )
         }
     }
 
     pub fn set_access_token(&self, value: Option<&str>) -> Result<()> {
+        let path = Self::resolve_path(&self.access_path, "access token")?;
+        let normalized = normalize_secret(value);
+
         #[cfg(windows)]
         {
-            self.write_file_secret(&self.access_path, value, "access token")
+            self.write_file_secret(path, normalized, "access token")
         }
 
         #[cfg(all(not(windows), test))]
         {
-            self.write_unix_file_secret(&self.access_path, value, "access token")
+            self.write_unix_file_secret(path, normalized, "access token")
         }
 
         #[cfg(all(not(windows), not(test)))]
@@ -149,22 +214,25 @@ impl SecureStorage {
             self.write_entry_with_fallback(
                 self.access_entry.as_ref(),
                 self.legacy_access_entry.as_ref(),
-                &self.access_path,
-                value,
+                path,
+                normalized,
                 "access token",
             )
         }
     }
 
     pub fn set_refresh_token(&self, value: Option<&str>) -> Result<()> {
+        let path = Self::resolve_path(&self.refresh_path, "refresh token")?;
+        let normalized = normalize_secret(value);
+
         #[cfg(windows)]
         {
-            self.write_file_secret(&self.refresh_path, value, "refresh token")
+            self.write_file_secret(path, normalized, "refresh token")
         }
 
         #[cfg(all(not(windows), test))]
         {
-            self.write_unix_file_secret(&self.refresh_path, value, "refresh token")
+            self.write_unix_file_secret(path, normalized, "refresh token")
         }
 
         #[cfg(all(not(windows), not(test)))]
@@ -172,8 +240,8 @@ impl SecureStorage {
             self.write_entry_with_fallback(
                 self.refresh_entry.as_ref(),
                 self.legacy_refresh_entry.as_ref(),
-                &self.refresh_path,
-                value,
+                path,
+                normalized,
                 "refresh token",
             )
         }
@@ -189,11 +257,13 @@ impl SecureStorage {
     ) -> Result<Option<String>> {
         if let Some(primary) = entry {
             match primary.get_password() {
-                Ok(value) => return Ok(Some(value)),
+                Ok(value) => {
+                    return Ok(normalize_secret(Some(&value)).map(str::to_string));
+                }
                 Err(keyring::Error::NoEntry) => {
                     if let Some(legacy) = legacy_entry {
                         if let Ok(value) = legacy.get_password() {
-                            return Ok(Some(value));
+                            return Ok(normalize_secret(Some(&value)).map(str::to_string));
                         }
                     }
                 }
@@ -260,52 +330,40 @@ impl SecureStorage {
             return Ok(None);
         }
 
-        let secret = fs::read_to_string(path).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to read {} from secure storage: {}",
-                label, err
-            ))
-        })?;
+        let raw =
+            fs::read(path).map_err(|err| storage_err("Failed to read", label, "from", err))?;
 
-        Ok(Some(secret))
+        let secret = match String::from_utf8(raw) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "corrupted {} in secure storage (invalid UTF-8); clearing unreadable file",
+                    label
+                );
+                let _ = remove_file_if_exists(path);
+                return Ok(None);
+            }
+        };
+
+        match normalize_secret(Some(&secret)) {
+            Some(clean) => Ok(Some(clean.to_string())),
+            None => {
+                let _ = remove_file_if_exists(path);
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(not(windows))]
     fn write_unix_file_secret(&self, path: &Path, value: Option<&str>, label: &str) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(secret) = value {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    CliError::Config(format!(
-                        "Failed to prepare secure storage for {}: {}",
-                        label, err
-                    ))
-                })?;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-
-            fs::write(path, secret.as_bytes()).map_err(|err| {
-                CliError::Config(format!(
-                    "Failed to store {} in secure storage: {}",
-                    label, err
-                ))
-            })?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                CliError::Config(format!(
-                    "Failed to secure permissions for {}: {}",
-                    label, err
-                ))
-            })?;
+            atomic_write_secret_bytes(path, secret.as_bytes(), label)?;
             return Ok(());
         }
 
-        remove_file_if_exists(path).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to clear {} from secure storage: {}",
-                label, err
-            ))
-        })
+        remove_file_if_exists(path)
+            .map_err(|err| storage_err("Failed to clear", label, "from", err))
     }
 
     #[cfg(windows)]
@@ -314,63 +372,130 @@ impl SecureStorage {
             return Ok(None);
         }
 
-        let encrypted = fs::read(path).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to read {} from secure storage: {}",
-                label, err
-            ))
-        })?;
+        let encrypted =
+            fs::read(path).map_err(|err| storage_err("Failed to read", label, "from", err))?;
 
-        let decrypted = unprotect_bytes(&encrypted).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to read {} from secure storage: {}",
-                label, err
-            ))
-        })?;
+        if encrypted.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                "empty {} blob in secure storage; clearing file",
+                label
+            );
+            let _ = remove_file_if_exists(path);
+            return Ok(None);
+        }
 
-        String::from_utf8(decrypted).map(Some).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to decode {} from secure storage: {}",
-                label, err
-            ))
-        })
+        let decrypted = match unprotect_bytes(&encrypted) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    reason = %err,
+                    "corrupted or undecryptable {} in secure storage; clearing file",
+                    label
+                );
+                let _ = remove_file_if_exists(path);
+                return Ok(None);
+            }
+        };
+
+        let decoded = match String::from_utf8(decrypted) {
+            Ok(text) => text,
+            Err(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "corrupted {} in secure storage (invalid UTF-8); clearing file",
+                    label
+                );
+                let _ = remove_file_if_exists(path);
+                return Ok(None);
+            }
+        };
+
+        match normalize_secret(Some(&decoded)) {
+            Some(clean) => Ok(Some(clean.to_string())),
+            None => {
+                let _ = remove_file_if_exists(path);
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(windows)]
     fn write_file_secret(&self, path: &Path, value: Option<&str>, label: &str) -> Result<()> {
         if let Some(secret) = value {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    CliError::Config(format!(
-                        "Failed to prepare secure storage for {}: {}",
-                        label, err
-                    ))
-                })?;
-            }
+            let encrypted = protect_bytes(secret.as_bytes())
+                .map_err(|err| storage_err("Failed to store", label, "in", err))?;
 
-            let encrypted = protect_bytes(secret.as_bytes()).map_err(|err| {
-                CliError::Config(format!(
-                    "Failed to store {} in secure storage: {}",
-                    label, err
-                ))
-            })?;
-
-            fs::write(path, encrypted).map_err(|err| {
-                CliError::Config(format!(
-                    "Failed to store {} in secure storage: {}",
-                    label, err
-                ))
-            })?;
+            atomic_write_secret_bytes(path, &encrypted, label)?;
             return Ok(());
         }
 
-        remove_file_if_exists(path).map_err(|err| {
-            CliError::Config(format!(
-                "Failed to clear {} from secure storage: {}",
-                label, err
-            ))
-        })
+        remove_file_if_exists(path)
+            .map_err(|err| storage_err("Failed to clear", label, "from", err))
     }
+}
+
+fn storage_err(action: &str, label: &str, prep: &str, err: impl fmt::Display) -> CliError {
+    CliError::Config(format!(
+        "{} {} {} secure storage: {}",
+        action, label, prep, err
+    ))
+}
+
+fn normalize_secret(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn atomic_write_secret_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "Secure storage path for {} is missing a parent directory",
+                label
+            ))
+        })?;
+
+    fs::create_dir_all(parent).map_err(|err| storage_err("Failed to prepare", label, "in", err))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|err| storage_err("Failed to secure directory for", label, "in", err))?;
+    }
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(".cred-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|err| storage_err("Failed to stage", label, "in", err))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))
+            .map_err(|err| storage_err("Failed to secure permissions for", label, "in", err))?;
+    }
+
+    temp.write_all(bytes)
+        .and_then(|()| temp.flush())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|err| storage_err("Failed to write", label, "to", err))?;
+
+    temp.persist(path)
+        .map_err(|err| storage_err("Failed to commit", label, "to", err.error))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| storage_err("Failed to secure permissions for", label, "in", err))?;
+    }
+
+    Ok(())
 }
 
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
@@ -394,22 +519,53 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn secure_store_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("AELION_SECURE_STORE_DIR") {
+fn secure_store_dir() -> std::result::Result<PathBuf, String> {
+    secure_store_dir_with_sources(
+        std::env::var("AELION_SECURE_STORE_DIR").ok(),
+        dirs::home_dir(),
+    )
+}
+
+fn secure_store_dir_with_sources(
+    env_override: Option<String>,
+    home_dir: Option<PathBuf>,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(custom) = env_override {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return Ok(PathBuf::from(trimmed));
         }
     }
 
-    let home_dir = dirs::home_dir().expect("failed to resolve home directory for secure storage");
-    home_dir.join(".aelion").join("secure-store")
+    let home_dir = home_dir
+        .ok_or_else(|| "Could not determine home directory for secure storage".to_string())?;
+    Ok(home_dir.join(".aelion").join("secure-store"))
+}
+
+#[cfg(windows)]
+struct LocalFreeGuard(*mut u8);
+
+#[cfg(windows)]
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0.cast());
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 fn protect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("Cannot encrypt empty secret".to_string());
+    }
+    let cb_data = u32::try_from(bytes.len())
+        .map_err(|_| "Secret payload exceeds maximum DPAPI buffer size".to_string())?;
+
     let mut input = DATA_BLOB {
-        cbData: bytes.len() as u32,
+        cbData: cb_data,
         pbData: bytes.as_ptr() as *mut u8,
     };
     let mut output = DATA_BLOB {
@@ -430,21 +586,32 @@ fn protect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     };
 
     if result == 0 {
-        return Err("Windows DPAPI encryption failed".to_string());
+        return Err(format!(
+            "Windows DPAPI encryption failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let _guard = LocalFreeGuard(output.pbData);
+    if output.pbData.is_null() || output.cbData == 0 {
+        return Err("Windows DPAPI encryption returned an empty buffer".to_string());
     }
 
     let encrypted =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe {
-        LocalFree(output.pbData.cast());
-    }
     Ok(encrypted)
 }
 
 #[cfg(windows)]
 fn unprotect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("Cannot decrypt empty DPAPI payload".to_string());
+    }
+    let cb_data = u32::try_from(bytes.len())
+        .map_err(|_| "Encrypted payload exceeds maximum DPAPI buffer size".to_string())?;
+
     let mut input = DATA_BLOB {
-        cbData: bytes.len() as u32,
+        cbData: cb_data,
         pbData: bytes.as_ptr() as *mut u8,
     };
     let mut output = DATA_BLOB {
@@ -465,14 +632,19 @@ fn unprotect_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     };
 
     if result == 0 {
-        return Err("Windows DPAPI decryption failed".to_string());
+        return Err(format!(
+            "Windows DPAPI decryption failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let _guard = LocalFreeGuard(output.pbData);
+    if output.pbData.is_null() || output.cbData == 0 {
+        return Ok(Vec::new());
     }
 
     let decrypted =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe {
-        LocalFree(output.pbData.cast());
-    }
     Ok(decrypted)
 }
 
