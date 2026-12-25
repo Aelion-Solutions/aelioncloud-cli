@@ -5,6 +5,7 @@ mod config;
 mod error;
 mod logging;
 mod secure_storage;
+mod signal;
 mod types;
 mod utils;
 
@@ -37,7 +38,7 @@ async fn main() -> ExitCode {
     );
     let context = CommandContext::new(cli.global.clone());
 
-    let result = dispatch(cli.command, &context).await;
+    let result = signal::run_with_ctrl_c(dispatch(cli.command, &context)).await;
     finish_execution(result, context.json_output())
 }
 
@@ -336,6 +337,14 @@ mod tests {
         assert_eq!(
             finish_execution(Err(CliError::NotImplemented("scaffold".to_string())), false),
             ExitCode::from(1)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::Interrupted("ctrl+c".to_string())), false),
+            ExitCode::from(130)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::Interrupted("ctrl+c".to_string())), true),
+            ExitCode::from(130)
         );
     }
 

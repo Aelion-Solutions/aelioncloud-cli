@@ -1,5 +1,6 @@
 use crate::cli::{CommandContext, UpdateArgs};
 use crate::error::{CliError, Result};
+use crate::signal::{global_shield, SignalShield};
 use crate::utils::{
     confirm_action, create_spinner, format_bytes, output_options, print_dry_run, print_info,
     print_json, print_section, print_success,
@@ -14,11 +15,13 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tar::Archive;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::AsyncWriteExt;
 use zip::ZipArchive;
 
 pub(crate) const DEFAULT_UPDATE_BASE_URL: &str =
@@ -28,6 +31,11 @@ pub(crate) const EMBEDDED_RELEASE_PUBKEY: &str = env!("AELION_RELEASE_PUBKEY");
 const UNCONFIGURED_PUBKEY_MARKER: &str = "UNCONFIGURED";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+const DEFAULT_UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_UPDATE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_UPDATE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
@@ -516,22 +524,15 @@ pub(crate) async fn run_with_runtime(
         format!("Verifying release {} metadata...", release.tag_name),
     );
 
-    let checksums_bytes = match download_bytes_bounded(
+    let checksums_bytes = download_bytes_bounded(
         &client,
         &checksums_asset.browser_download_url,
         runtime.allow_http,
         MAX_CHECKSUMS_BYTES,
     )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
+    .await?;
 
-    let sig_result = verify_release_signature(
+    let signature_verified = verify_release_signature(
         &client,
         &release.tag_name,
         &checksums_bytes,
@@ -540,62 +541,43 @@ pub(crate) async fn run_with_runtime(
         runtime.allow_http,
         args.allow_unsigned,
     )
-    .await;
+    .await?;
 
-    let signature_verified = match sig_result {
-        Ok(verified) => verified,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
-
-    let expected_sha256 = match find_expected_sha256(&checksums_bytes, &archive_name) {
-        Ok(digest) => digest,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
+    let expected_sha256 = find_expected_sha256(&checksums_bytes, &archive_name)?;
 
     spinner.set_message(format!("Downloading {}...", archive_asset.name));
-    let archive_bytes = match download_bytes_bounded(
+    let (archive_temp_path, downloaded_sha256, _) = download_to_temp_file_with_sha256(
         &client,
         &archive_asset.browser_download_url,
         runtime.allow_http,
         MAX_ARCHIVE_DOWNLOAD_BYTES,
     )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
+    .await?;
 
     spinner.set_message("Verifying SHA256 digest and extracting binary...");
-    let actual_sha256 = match verify_sha256(&archive_bytes, &expected_sha256) {
-        Ok(digest) => digest,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
+    let actual_sha256 = verify_sha256_hex(&downloaded_sha256, &expected_sha256)?;
 
-    let binary_bytes = match extract_binary_from_archive(&archive_bytes, runtime.platform) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(err);
-        }
-    };
+    let extract_platform = runtime.platform;
+    let extract_target = runtime.target_binary_path.clone();
+    let staged_binary = tokio::task::spawn_blocking(move || {
+        let result = extract_binary_from_file_to_staged(
+            archive_temp_path.as_ref(),
+            extract_platform,
+            &extract_target,
+        );
+        drop(archive_temp_path);
+        result
+    })
+    .await
+    .map_err(|err| CliError::Api(format!("Binary extraction task failed: {}", err)))??;
 
     spinner.set_message("Installing updated aecli binary...");
-    if let Err(err) = replace_binary(&runtime.target_binary_path, &binary_bytes) {
-        spinner.finish_and_clear();
-        return Err(err);
-    }
+    replace_binary_shielded(
+        runtime.target_binary_path.clone(),
+        staged_binary,
+        global_shield(),
+    )
+    .await?;
 
     spinner.finish_and_clear();
 
@@ -810,6 +792,20 @@ pub(crate) fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<U
 }
 
 fn build_http_client(current_version: &str, allow_http: bool) -> Result<Client> {
+    build_http_client_with_timeouts(
+        current_version,
+        allow_http,
+        DEFAULT_UPDATE_CONNECT_TIMEOUT,
+        DEFAULT_UPDATE_REQUEST_TIMEOUT,
+    )
+}
+
+pub(crate) fn build_http_client_with_timeouts(
+    current_version: &str,
+    allow_http: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client> {
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.error("too many HTTP redirects while downloading release");
@@ -826,7 +822,10 @@ fn build_http_client(current_version: &str, allow_http: bool) -> Result<Client> 
     });
 
     Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .pool_idle_timeout(DEFAULT_UPDATE_POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(DEFAULT_UPDATE_TCP_KEEPALIVE)
         .redirect(redirect_policy)
         .user_agent(format!("aecli/{}", current_version))
         .build()
@@ -888,6 +887,17 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         .map_err(|err| CliError::Json(format!("Failed to parse GitHub release metadata: {}", err)))
 }
 
+fn checked_asset_size(total: u64, added: u64, max_bytes: u64, url: &str) -> Result<u64> {
+    let next = total.saturating_add(added);
+    if next > max_bytes {
+        return Err(CliError::Api(format!(
+            "Download rejected: '{}' exceeds safety limit of {} bytes",
+            url, max_bytes
+        )));
+    }
+    Ok(next)
+}
+
 pub(crate) async fn download_bytes_bounded(
     client: &Client,
     url: &str,
@@ -907,25 +917,56 @@ pub(crate) async fn download_bytes_bounded(
         )));
     }
     if let Some(content_length) = response.content_length() {
-        if content_length > max_bytes {
-            return Err(CliError::Api(format!(
-                "Download rejected: '{}' reports {} bytes, exceeding safety limit of {} bytes",
-                url, content_length, max_bytes
-            )));
-        }
+        checked_asset_size(0, content_length, max_bytes, url)?;
     }
 
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-            return Err(CliError::Api(format!(
-                "Download rejected: '{}' exceeds safety limit of {} bytes",
-                url, max_bytes
-            )));
-        }
+        checked_asset_size(buf.len() as u64, chunk.len() as u64, max_bytes, url)?;
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+pub(crate) async fn download_to_temp_file_with_sha256(
+    client: &Client,
+    url: &str,
+    allow_http: bool,
+    max_bytes: u64,
+) -> Result<(TempPath, String, u64)> {
+    let parsed = validate_download_url(url, allow_http)?;
+    let mut response = client.get(parsed).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CliError::Api(format!(
+            "Failed to download '{}' (HTTP {}): {}",
+            url,
+            status,
+            body.trim()
+        )));
+    }
+    if let Some(content_length) = response.content_length() {
+        checked_asset_size(0, content_length, max_bytes, url)?;
+    }
+
+    let (std_file, temp_path) = NamedTempFile::new()?.into_parts();
+    let (written, digest_hex) = {
+        let mut file = tokio::fs::File::from_std(std_file);
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+
+        while let Some(chunk) = response.chunk().await? {
+            total = checked_asset_size(total, chunk.len() as u64, max_bytes, url)?;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        (total, hex::encode(hasher.finalize()))
+    };
+
+    Ok((temp_path, digest_hex, written))
 }
 
 pub(crate) fn parse_verifying_key(raw: &str) -> Result<VerifyingKey> {
@@ -1137,7 +1178,13 @@ pub(crate) fn find_expected_sha256(checksums_bytes: &[u8], archive_name: &str) -
     })
 }
 
+#[cfg(test)]
 pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<String> {
+    let actual_hex = hex::encode(Sha256::digest(data));
+    verify_sha256_hex(&actual_hex, expected_hex)
+}
+
+pub(crate) fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> Result<String> {
     let expected_bytes = hex::decode(expected_hex)
         .map_err(|_| CliError::Api(format!("Invalid expected SHA256 digest '{}'", expected_hex)))?;
     if expected_bytes.len() != 32 {
@@ -1146,11 +1193,16 @@ pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<String> {
             expected_hex
         )));
     }
-    let actual_digest = Sha256::digest(data);
-    let actual_hex = hex::encode(actual_digest);
+    let actual_bytes = hex::decode(actual_hex)
+        .map_err(|_| CliError::Api(format!("Invalid actual SHA256 digest '{}'", actual_hex)))?;
+    if actual_bytes.len() != 32 {
+        return Err(CliError::Api(format!(
+            "Invalid actual SHA256 digest '{}': expected 64 hex characters",
+            actual_hex
+        )));
+    }
 
-    let diff = actual_digest
-        .as_slice()
+    let diff = actual_bytes
         .iter()
         .zip(expected_bytes.iter())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b));
@@ -1161,7 +1213,7 @@ pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<String> {
         )));
     }
 
-    Ok(actual_hex)
+    Ok(actual_hex.to_ascii_lowercase())
 }
 
 pub(crate) fn validate_archive_entry_path(raw_path: &str) -> Result<Vec<String>> {
@@ -1244,6 +1296,7 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_binary_from_archive(
     archive_bytes: &[u8],
     platform: TargetPlatform,
@@ -1257,6 +1310,7 @@ pub(crate) fn extract_binary_from_archive(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn extract_binary_from_archive_with_limits(
     archive_bytes: &[u8],
     platform: TargetPlatform,
@@ -1264,44 +1318,103 @@ pub(crate) fn extract_binary_from_archive_with_limits(
     max_decompressed_bytes: u64,
     max_entries: usize,
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     match platform.archive_ext {
-        "tar.gz" => extract_binary_from_tar_gz_with_limits(
-            archive_bytes,
+        "tar.gz" => extract_binary_from_tar_gz_to_writer(
+            std::io::Cursor::new(archive_bytes),
+            &mut out,
             platform.binary_name,
             max_binary_bytes,
             max_decompressed_bytes,
             max_entries,
-        ),
-        "zip" => extract_binary_from_zip_with_limits(
-            archive_bytes,
+        )?,
+        "zip" => extract_binary_from_zip_to_writer(
+            std::io::Cursor::new(archive_bytes),
+            &mut out,
             platform.binary_name,
             max_binary_bytes,
             max_entries,
-        ),
-        other => Err(CliError::Config(format!(
-            "Unsupported archive format '{}'",
-            other
-        ))),
+        )?,
+        other => {
+            return Err(CliError::Config(format!(
+                "Unsupported archive format '{}'",
+                other
+            )));
+        }
     }
+    Ok(out)
 }
 
-fn extract_binary_from_tar_gz_with_limits(
-    archive_bytes: &[u8],
+pub(crate) fn extract_binary_from_file_to_staged(
+    archive_path: &Path,
+    platform: TargetPlatform,
+    target_path: &Path,
+) -> Result<NamedTempFile> {
+    extract_binary_from_file_to_staged_with_limits(
+        archive_path,
+        platform,
+        target_path,
+        MAX_EXTRACTED_BINARY_BYTES,
+        MAX_DECOMPRESSED_ARCHIVE_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+pub(crate) fn extract_binary_from_file_to_staged_with_limits(
+    archive_path: &Path,
+    platform: TargetPlatform,
+    target_path: &Path,
+    max_binary_bytes: u64,
+    max_decompressed_bytes: u64,
+    max_entries: usize,
+) -> Result<NamedTempFile> {
+    let mut staged = prepare_staged_file(target_path)?;
+    let archive_file = fs::File::open(archive_path)?;
+
+    match platform.archive_ext {
+        "tar.gz" => extract_binary_from_tar_gz_to_writer(
+            BufReader::new(archive_file),
+            &mut staged,
+            platform.binary_name,
+            max_binary_bytes,
+            max_decompressed_bytes,
+            max_entries,
+        )?,
+        "zip" => extract_binary_from_zip_to_writer(
+            archive_file,
+            &mut staged,
+            platform.binary_name,
+            max_binary_bytes,
+            max_entries,
+        )?,
+        other => {
+            return Err(CliError::Config(format!(
+                "Unsupported archive format '{}'",
+                other
+            )));
+        }
+    }
+
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn extract_binary_from_tar_gz_to_writer<R: Read, W: Write>(
+    archive_reader: R,
+    writer: &mut W,
     expected_binary: &str,
     max_binary_bytes: u64,
     max_decompressed_bytes: u64,
     max_entries: usize,
-) -> Result<Vec<u8>> {
-    let decoder = BoundedReader::new(
-        GzDecoder::new(Cursor::new(archive_bytes)),
-        max_decompressed_bytes,
-    );
+) -> Result<()> {
+    let decoder = BoundedReader::new(GzDecoder::new(archive_reader), max_decompressed_bytes);
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|err| CliError::Api(format!("Failed to read tar.gz archive: {}", err)))?;
 
-    let mut extracted: Option<Vec<u8>> = None;
+    let mut found_binary = false;
     let mut entry_count: usize = 0;
 
     for entry_res in entries {
@@ -1341,7 +1454,7 @@ fn extract_binary_from_tar_gz_with_limits(
         }
 
         if entry_type.is_file() && segments.len() == 1 && segments[0] == expected_binary {
-            if extracted.is_some() {
+            if found_binary {
                 return Err(CliError::Api(format!(
                     "Archive rejected: duplicate '{}' entries found",
                     expected_binary
@@ -1359,26 +1472,28 @@ fn extract_binary_from_tar_gz_with_limits(
                     max_binary_bytes
                 )));
             }
-            let buf = read_bounded(&mut entry, max_binary_bytes)?;
-            extracted = Some(buf);
+            copy_bounded(&mut entry, writer, max_binary_bytes)?;
+            found_binary = true;
         }
     }
 
-    extracted.ok_or_else(|| {
-        CliError::Api(format!(
+    if !found_binary {
+        return Err(CliError::Api(format!(
             "Expected binary '{}' was not found in release archive.",
             expected_binary
-        ))
-    })
+        )));
+    }
+    Ok(())
 }
 
-fn extract_binary_from_zip_with_limits(
-    archive_bytes: &[u8],
+fn extract_binary_from_zip_to_writer<R: Read + Seek, W: Write>(
+    archive_reader: R,
+    writer: &mut W,
     expected_binary: &str,
     max_binary_bytes: u64,
     max_entries: usize,
-) -> Result<Vec<u8>> {
-    let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
+) -> Result<()> {
+    let mut archive = ZipArchive::new(archive_reader)
         .map_err(|err| CliError::Api(format!("Failed to read zip archive: {}", err)))?;
 
     if archive.len() > max_entries {
@@ -1388,7 +1503,7 @@ fn extract_binary_from_zip_with_limits(
         )));
     }
 
-    let mut extracted: Option<Vec<u8>> = None;
+    let mut found_binary = false;
 
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -1421,7 +1536,7 @@ fn extract_binary_from_zip_with_limits(
         }
 
         if !entry.is_dir() && segments.len() == 1 && segments[0] == expected_binary {
-            if extracted.is_some() {
+            if found_binary {
                 return Err(CliError::Api(format!(
                     "Archive rejected: duplicate '{}' entries found",
                     expected_binary
@@ -1433,40 +1548,50 @@ fn extract_binary_from_zip_with_limits(
                     max_binary_bytes
                 )));
             }
-            let buf = read_bounded(&mut entry, max_binary_bytes)?;
-            extracted = Some(buf);
+            copy_bounded(&mut entry, writer, max_binary_bytes)?;
+            found_binary = true;
         }
     }
 
-    extracted.ok_or_else(|| {
-        CliError::Api(format!(
+    if !found_binary {
+        return Err(CliError::Api(format!(
             "Expected binary '{}' was not found in release archive.",
             expected_binary
-        ))
-    })
-}
-
-fn read_bounded<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let read_count = reader
-        .take(limit + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| CliError::Api(format!("Failed to extract binary from archive: {}", err)))?;
-    if (read_count as u64) > limit {
-        return Err(CliError::Api(format!(
-            "Archive rejected: extracted binary exceeds safety limit of {} bytes",
-            limit
         )));
     }
-    if buf.is_empty() {
+    Ok(())
+}
+
+fn copy_bounded<R: Read, W: Write>(reader: &mut R, writer: &mut W, limit: u64) -> Result<u64> {
+    let mut buf = vec![0u8; STREAM_COPY_BUFFER_BYTES];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|err| {
+            CliError::Api(format!("Failed to extract binary from archive: {}", err))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(CliError::Api(format!(
+                "Archive rejected: extracted binary exceeds safety limit of {} bytes",
+                limit
+            )));
+        }
+        writer.write_all(&buf[..n])?;
+    }
+
+    if total == 0 {
         return Err(CliError::Api(
             "Archive rejected: extracted binary is empty".to_string(),
         ));
     }
-    Ok(buf)
+    Ok(total)
 }
 
-pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<()> {
+fn prepare_staged_file(target_path: &Path) -> Result<NamedTempFile> {
     if target_path.is_dir() {
         return Err(CliError::Config(format!(
             "Refusing to replace executable '{}': target path is a directory",
@@ -1481,7 +1606,7 @@ pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<
         ))
     })?;
 
-    let mut staged = NamedTempFile::new_in(target_dir).map_err(|err| {
+    NamedTempFile::new_in(target_dir).map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             CliError::Config(format!(
                 "Cannot write to '{}' (permission denied). Re-run with elevated privileges or install aecli in a user-writable directory.",
@@ -1494,11 +1619,42 @@ pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<
                 err
             ))
         }
-    })?;
+    })
+}
 
+pub(crate) async fn replace_binary_shielded(
+    target_path: PathBuf,
+    staged: NamedTempFile,
+    shield: &Arc<SignalShield>,
+) -> Result<()> {
+    shield.check_interrupted()?;
+    let guard = shield.enter_owned();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        replace_binary_from_staged(&target_path, staged)
+    })
+    .await
+    .map_err(|err| CliError::Config(format!("Binary replacement task failed: {}", err)))?
+}
+
+#[cfg(test)]
+pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<()> {
+    let mut staged = prepare_staged_file(target_path)?;
     staged.write_all(binary_bytes)?;
     staged.flush()?;
     staged.as_file().sync_all()?;
+    replace_binary_from_staged(target_path, staged)
+}
+
+pub(crate) fn replace_binary_from_staged(target_path: &Path, staged: NamedTempFile) -> Result<()> {
+    if target_path.is_dir() {
+        return Err(CliError::Config(format!(
+            "Refusing to replace executable '{}': target path is a directory",
+            target_path.display()
+        )));
+    }
+
+    let _shield_guard = global_shield().enter();
 
     #[cfg(unix)]
     {

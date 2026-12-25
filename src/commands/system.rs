@@ -499,6 +499,7 @@ fn build_diagnostic_client(
     component: &str,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .connect_timeout(timeout)
         .timeout(timeout)
         .redirect(ApiClient::safe_redirect_policy())
         .user_agent(format!("aecli/{}/{}", crate::VERSION, component))

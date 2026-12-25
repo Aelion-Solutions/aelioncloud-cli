@@ -1,4 +1,4 @@
-use crate::api::ApiClient;
+use crate::api::{ApiClient, MAX_PANEL_EXPORT_BYTES};
 use crate::cli::{BackupCreateArgs, BackupRestoreArgs, CommandContext};
 use crate::error::{CliError, Result};
 use crate::types::ServerBackup;
@@ -8,37 +8,289 @@ use crate::utils::{
 };
 use colored::Colorize;
 use prettytable::row;
+use reqwest::StatusCode;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::ser::{Formatter, PrettyFormatter};
 use serde_json::Value;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-fn write_export_atomically(path: &Path, content: &str) -> Result<()> {
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent)?;
+struct StreamPrettySeed<'a, W: Write> {
+    writer: &'a mut W,
+    formatter: &'a mut PrettyFormatter<'static>,
+}
 
-    let mut staged = NamedTempFile::new_in(parent)?;
-    staged.write_all(content.as_bytes())?;
-    staged.flush()?;
-    staged.as_file().sync_all()?;
+struct SeqElemSeed<'a, W: Write> {
+    writer: &'a mut W,
+    formatter: &'a mut PrettyFormatter<'static>,
+    first: &'a mut bool,
+}
 
-    #[cfg(unix)]
+impl<'de, W: Write> DeserializeSeed<'de> for SeqElemSeed<'_, W> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+        self.formatter
+            .begin_array_value(self.writer, *self.first)
+            .map_err(serde::de::Error::custom)?;
+        *self.first = false;
+        StreamPrettySeed {
+            writer: self.writer,
+            formatter: self.formatter,
+        }
+        .deserialize(deserializer)
+    }
+}
+
+impl<'de, W: Write> DeserializeSeed<'de> for StreamPrettySeed<'_, W> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, W: Write> Visitor<'de> for StreamPrettySeed<'_, W> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("valid JSON value")
     }
 
-    staged.persist(path).map_err(|err| {
-        CliError::Config(format!(
-            "Failed to write panel backup export to '{}': {}",
-            path.display(),
-            err.error
-        ))
-    })?;
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<(), E> {
+        self.formatter.write_bool(self.writer, v).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<(), E> {
+        self.formatter.write_i64(self.writer, v).map_err(E::custom)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<(), E> {
+        self.formatter.write_u64(self.writer, v).map_err(E::custom)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<(), E> {
+        self.formatter.write_f64(self.writer, v).map_err(E::custom)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<(), E> {
+        serde_json::to_writer(&mut *self.writer, v).map_err(E::custom)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+        self.formatter.write_null(self.writer).map_err(E::custom)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        self.formatter
+            .begin_array(self.writer)
+            .map_err(serde::de::Error::custom)?;
+        let mut first = true;
+        while seq
+            .next_element_seed(SeqElemSeed {
+                writer: self.writer,
+                formatter: self.formatter,
+                first: &mut first,
+            })?
+            .is_some()
+        {
+            self.formatter
+                .end_array_value(self.writer)
+                .map_err(serde::de::Error::custom)?;
+        }
+        self.formatter
+            .end_array(self.writer)
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        self.formatter
+            .begin_object(self.writer)
+            .map_err(serde::de::Error::custom)?;
+        let mut first = true;
+        while let Some(key) = map.next_key::<String>()? {
+            self.formatter
+                .begin_object_key(self.writer, first)
+                .map_err(serde::de::Error::custom)?;
+            first = false;
+            serde_json::to_writer(&mut *self.writer, &key).map_err(serde::de::Error::custom)?;
+            self.formatter
+                .end_object_key(self.writer)
+                .map_err(serde::de::Error::custom)?;
+            self.formatter
+                .begin_object_value(self.writer)
+                .map_err(serde::de::Error::custom)?;
+            map.next_value_seed(StreamPrettySeed {
+                writer: self.writer,
+                formatter: self.formatter,
+            })?;
+            self.formatter
+                .end_object_value(self.writer)
+                .map_err(serde::de::Error::custom)?;
+        }
+        self.formatter
+            .end_object(self.writer)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+struct EnvelopeOutcome {
+    success: Option<bool>,
+    saw_data: bool,
+    error: Option<Value>,
+    message: Option<String>,
+}
+
+struct EnvelopeUnwrapSeed<'a, W: Write> {
+    writer: &'a mut W,
+}
+
+impl<'de, W: Write> DeserializeSeed<'de> for EnvelopeUnwrapSeed<'_, W> {
+    type Value = EnvelopeOutcome;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, W: Write> Visitor<'de> for EnvelopeUnwrapSeed<'_, W> {
+    type Value = EnvelopeOutcome;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut outcome = EnvelopeOutcome {
+            success: None,
+            saw_data: false,
+            error: None,
+            message: None,
+        };
+        let mut formatter = PrettyFormatter::new();
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "success" => {
+                    outcome.success = Some(map.next_value::<bool>()?);
+                }
+                "data" => {
+                    outcome.saw_data = true;
+                    map.next_value_seed(StreamPrettySeed {
+                        writer: self.writer,
+                        formatter: &mut formatter,
+                    })?;
+                }
+                "error" => {
+                    outcome.error = Some(map.next_value::<Value>()?);
+                }
+                "message" => {
+                    outcome.message = map.next_value::<Option<String>>()?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+fn stream_format_backup_file(raw_path: &Path, out_file: &mut File) -> Result<()> {
+    let outcome = {
+        let reader = BufReader::new(File::open(raw_path)?);
+        let mut writer = BufWriter::new(&mut *out_file);
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        let outcome = EnvelopeUnwrapSeed {
+            writer: &mut writer,
+        }
+        .deserialize(&mut de)
+        .map_err(|err| CliError::Api(format!("Failed to parse panel backup JSON: {}", err)))?;
+        de.end()
+            .map_err(|err| CliError::Api(format!("Failed to parse panel backup JSON: {}", err)))?;
+        writer.flush()?;
+        outcome
+    };
+
+    match outcome.success {
+        Some(true) => {
+            if !outcome.saw_data {
+                out_file.write_all(b"null")?;
+            }
+            out_file.flush()?;
+            Ok(())
+        }
+        Some(false) => {
+            let mut err_obj = serde_json::Map::new();
+            err_obj.insert("success".to_string(), Value::Bool(false));
+            if let Some(error) = outcome.error {
+                err_obj.insert("error".to_string(), error);
+            }
+            if let Some(message) = outcome.message {
+                err_obj.insert("message".to_string(), Value::String(message));
+            }
+            Err(ApiClient::into_error_from_value(
+                StatusCode::OK,
+                &Value::Object(err_obj),
+            ))
+        }
+        None => {
+            out_file.seek(SeekFrom::Start(0))?;
+            out_file.set_len(0)?;
+            let reader = BufReader::new(File::open(raw_path)?);
+            let mut writer = BufWriter::new(&mut *out_file);
+            let mut formatter = PrettyFormatter::new();
+            let mut de = serde_json::Deserializer::from_reader(reader);
+            StreamPrettySeed {
+                writer: &mut writer,
+                formatter: &mut formatter,
+            }
+            .deserialize(&mut de)
+            .map_err(|err| CliError::Api(format!("Failed to parse panel backup JSON: {}", err)))?;
+            de.end().map_err(|err| {
+                CliError::Api(format!("Failed to parse panel backup JSON: {}", err))
+            })?;
+            writer.flush()?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_export_destination(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::Config(
+            "Panel backup export path cannot be empty".to_string(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CliError::Config(format!(
+                "Refusing to write panel backup export through symlink: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "Panel backup export destination is a directory: {}",
+                path.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -301,17 +553,55 @@ pub async fn delete(
 }
 
 pub async fn panel_export(context: &CommandContext, output: Option<&Path>) -> Result<()> {
+    panel_export_with_limit(context, output, MAX_PANEL_EXPORT_BYTES).await
+}
+
+pub(crate) async fn panel_export_with_limit(
+    context: &CommandContext,
+    output: Option<&Path>,
+    max_bytes: u64,
+) -> Result<()> {
+    if let Some(path) = output {
+        validate_export_destination(path)?;
+    }
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Exporting full panel backup...");
 
     let client = ApiClient::new(config);
-    let result: Result<Value> = client.get("/api/backup/full").await;
+    let temp_dir = std::env::temp_dir();
+    let result = client
+        .download_to_temp_file("/api/backup/full", &temp_dir, max_bytes)
+        .await;
     spinner.finish_and_clear();
-    let data = result?;
+    let (raw_temp, _) = result?;
 
     if let Some(path) = output {
-        let serialized = serde_json::to_string_pretty(&data)?;
-        write_export_atomically(path, &serialized)?;
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
+
+        let mut staged = NamedTempFile::new_in(parent)?;
+        stream_format_backup_file(raw_temp.as_ref(), staged.as_file_mut())?;
+        drop(raw_temp);
+
+        staged.as_file().sync_all()?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+        }
+
+        staged.persist(path).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to write panel backup export to '{}': {}",
+                path.display(),
+                err.error
+            ))
+        })?;
+
         if context.json_output() {
             print_json(&serde_json::json!({
                 "status": "ok",
@@ -323,7 +613,16 @@ pub async fn panel_export(context: &CommandContext, output: Option<&Path>) -> Re
         return Ok(());
     }
 
-    print_json(&data);
+    let mut staged = NamedTempFile::new_in(&temp_dir)?;
+    stream_format_backup_file(raw_temp.as_ref(), staged.as_file_mut())?;
+    drop(raw_temp);
+
+    staged.as_file_mut().seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(staged.as_file());
+    let mut stdout = std::io::stdout().lock();
+    std::io::copy(&mut reader, &mut stdout)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
     Ok(())
 }
 

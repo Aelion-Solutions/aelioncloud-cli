@@ -49,6 +49,9 @@ pub enum CliError {
 
     #[error("{} {}", "warn".yellow().bold(), redact_secrets(.0))]
     NotImplemented(String),
+
+    #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
+    Interrupted(String),
 }
 
 pub const EXIT_CODE_GENERAL: u8 = 1;
@@ -56,6 +59,7 @@ pub const EXIT_CODE_USAGE: u8 = 2;
 pub const EXIT_CODE_AUTH: u8 = 3;
 pub const EXIT_CODE_NOT_FOUND: u8 = 4;
 pub const EXIT_CODE_NETWORK: u8 = 5;
+pub const EXIT_CODE_INTERRUPTED: u8 = 130;
 
 impl CliError {
     pub fn exit_code_u8(&self) -> u8 {
@@ -65,6 +69,7 @@ impl CliError {
             CliError::Auth(_) | CliError::Forbidden(_) => EXIT_CODE_AUTH,
             CliError::NotFound(_) => EXIT_CODE_NOT_FOUND,
             CliError::Network(_) => EXIT_CODE_NETWORK,
+            CliError::Interrupted(_) => EXIT_CODE_INTERRUPTED,
         }
     }
 
@@ -82,6 +87,7 @@ impl CliError {
             CliError::Network(_) => "network",
             CliError::Json(_) => "json",
             CliError::NotImplemented(_) => "not_implemented",
+            CliError::Interrupted(_) => "interrupted",
         }
     }
 
@@ -94,7 +100,8 @@ impl CliError {
             | CliError::Config(m)
             | CliError::Network(m)
             | CliError::Json(m)
-            | CliError::NotImplemented(m) => m,
+            | CliError::NotImplemented(m)
+            | CliError::Interrupted(m) => m,
         };
         redact_secrets(msg)
     }

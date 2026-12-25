@@ -1,4 +1,4 @@
-use crate::api::ApiClient;
+use crate::api::{ApiClient, DEFAULT_MAX_DOWNLOAD_BYTES};
 use crate::cli::{CommandContext, FileTargetArgs};
 use crate::error::{CliError, Result};
 use crate::types::{FileContentResponse, ServerFileEntry, TemplateFilesResult};
@@ -9,7 +9,7 @@ use crate::utils::{
 use colored::Colorize;
 use prettytable::row;
 use reqwest::multipart::{Form, Part};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 enum FileTarget {
@@ -143,28 +143,6 @@ fn resolve_download_destination(remote_path: &str, output: Option<PathBuf>) -> R
     }
 
     Ok(dest)
-}
-
-fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
-            p
-        }
-        _ => Path::new("."),
-    };
-
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.flush()?;
-    temp.persist(dest).map_err(|err| {
-        CliError::Config(format!(
-            "Failed to finalize download to '{}': {}",
-            dest.display(),
-            err.error
-        ))
-    })?;
-    Ok(())
 }
 
 fn parse_server_file_list(value: serde_json::Value) -> Result<Vec<ServerFileEntry>> {
@@ -501,13 +479,14 @@ pub async fn upload(
     }
 
     let config = context.require_auth()?;
-    let bytes = std::fs::read(local_path)?;
+    let file = tokio::fs::File::open(local_path).await?;
+    let file_size = file.metadata().await?.len();
     let spinner = create_spinner(
         context.spinner_enabled(),
         format!("Uploading {}...", file_name),
     );
 
-    let part = Part::bytes(bytes).file_name(file_name.clone());
+    let part = Part::stream_with_length(file, file_size).file_name(file_name.clone());
     let mut form = Form::new().part("files", part);
     if !target_dir.is_empty() {
         form = form.text("targetPath", target_dir.clone());
@@ -546,6 +525,23 @@ pub async fn download(
     remote_path: &str,
     output: Option<PathBuf>,
 ) -> Result<()> {
+    download_with_limit(
+        context,
+        target,
+        remote_path,
+        output,
+        DEFAULT_MAX_DOWNLOAD_BYTES,
+    )
+    .await
+}
+
+pub(crate) async fn download_with_limit(
+    context: &CommandContext,
+    target: &FileTargetArgs,
+    remote_path: &str,
+    output: Option<PathBuf>,
+    max_bytes: u64,
+) -> Result<()> {
     let resolved = resolve_target(target)?;
     let path = validate_remote_path(remote_path, false)?;
     let dest = resolve_download_destination(&path, output)?;
@@ -577,19 +573,22 @@ pub async fn download(
                 &format!("/api/servers/{}/files/download", encoded_id),
                 &[("path", path.clone())],
             )?;
-            client.get_bytes(&endpoint).await
+            client.download_to_path(&endpoint, &dest, max_bytes).await
         }
         FileTarget::Template { encoded_id, .. } => {
             let encoded = encode_remote_path_segments(&path);
             client
-                .get_bytes(&format!("/api/templates/{}/files/{}", encoded_id, encoded))
+                .download_to_path(
+                    &format!("/api/templates/{}/files/{}", encoded_id, encoded),
+                    &dest,
+                    max_bytes,
+                )
                 .await
         }
     };
 
     spinner.finish_and_clear();
-    let bytes = result?;
-    atomic_write_bytes(&dest, &bytes)?;
+    let written_bytes = result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({
@@ -597,14 +596,14 @@ pub async fn download(
             "action": "download",
             "path": path,
             "output": dest.display().to_string(),
-            "bytes": bytes.len(),
+            "bytes": written_bytes,
         }));
     } else {
         print_success(&format!(
             "Downloaded {} -> {} ({})",
             path,
             dest.display(),
-            format_bytes(bytes.len() as i64)
+            format_bytes(i64::try_from(written_bytes).unwrap_or(i64::MAX))
         ));
     }
     Ok(())

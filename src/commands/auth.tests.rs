@@ -759,6 +759,7 @@ fn redact_secret_sanitizes_all_cli_error_variants() {
         CliError::Network(format!("net {secret}")),
         CliError::Json(format!("json {secret}")),
         CliError::NotImplemented(format!("ni {secret}")),
+        CliError::Interrupted(format!("int {secret}")),
     ];
 
     for err in variants {

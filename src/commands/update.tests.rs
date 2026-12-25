@@ -1,15 +1,19 @@
 use super::{
-    build_http_client, build_release_url, download_bytes_bounded, extract_binary_from_archive,
-    extract_binary_from_archive_with_limits, find_expected_sha256, is_loopback_host, normalize_tag,
-    parse_verifying_key, replace_binary, run, run_with_runtime, validate_archive_entry_path,
-    validate_download_url, verify_ed25519_signature, verify_sha256, PreReleaseIdent, SemVer,
-    TargetPlatform, UpdateRuntime, EMBEDDED_RELEASE_PUBKEY, UPDATE_BASE_URL_ENV,
+    build_http_client, build_http_client_with_timeouts, build_release_url, download_bytes_bounded,
+    download_to_temp_file_with_sha256, extract_binary_from_archive,
+    extract_binary_from_archive_with_limits, extract_binary_from_file_to_staged,
+    extract_binary_from_file_to_staged_with_limits, find_expected_sha256, is_loopback_host,
+    normalize_tag, parse_verifying_key, replace_binary, replace_binary_shielded, run,
+    run_with_runtime, validate_archive_entry_path, validate_download_url, verify_ed25519_signature,
+    verify_sha256, verify_sha256_hex, PreReleaseIdent, SemVer, TargetPlatform, UpdateRuntime,
+    EMBEDDED_RELEASE_PUBKEY, UPDATE_BASE_URL_ENV,
 };
 use crate::cli::{CommandContext, GlobalArgs, UpdateArgs};
 use crate::commands::test_support::{
     confirmed_test_context, dry_run_test_context, init_test_output, test_context,
 };
-use crate::error::CliError;
+use crate::error::{CliError, EXIT_CODE_INTERRUPTED};
+use crate::signal::{run_with_signal, SignalShield};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
@@ -1687,4 +1691,186 @@ async fn env_override_rejects_invalid_url_and_disallowed_scheme() {
     assert!(!is_loopback_host(
         &reqwest::Url::parse("data:text/plain,hello").unwrap()
     ));
+}
+
+#[tokio::test]
+async fn update_http_client_enforces_timeouts_and_streaming_download_to_temp_file() {
+    let server = MockServer::start().await;
+    let payload: Vec<u8> = (0..131_072usize).map(|i| ((i * 7) % 251) as u8).collect();
+    let expected_hash = sha256_hex(&payload);
+
+    Mock::given(method("GET"))
+        .and(path("/slow-asset"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(250))
+                .set_body_bytes(b"late".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/stream-asset"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/missing-asset"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+
+    // 1. Timeout enforcement on update HTTP client
+    let short_timeout_client = build_http_client_with_timeouts(
+        "0.1.0",
+        true,
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(50),
+    )
+    .unwrap();
+    let timeout_err = download_to_temp_file_with_sha256(
+        &short_timeout_client,
+        &format!("{}/slow-asset", server.uri()),
+        true,
+        1024,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(timeout_err, CliError::Network(_)));
+    assert!(timeout_err.to_string().contains("timed out"));
+
+    // 2. Streaming download to temp file computes exact SHA256, cleans up on drop, and enforces cap
+    let client = build_http_client("0.1.0", true).unwrap();
+    let (temp_path, actual_hash, written) = download_to_temp_file_with_sha256(
+        &client,
+        &format!("{}/stream-asset", server.uri()),
+        true,
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, payload.len() as u64);
+    assert_eq!(actual_hash, expected_hash);
+    assert_eq!(fs::read(&temp_path).unwrap(), payload);
+    let tracked = temp_path.to_path_buf();
+    drop(temp_path);
+    assert!(!tracked.exists(), "TempPath must delete file on drop");
+
+    let cap_err = download_to_temp_file_with_sha256(
+        &client,
+        &format!("{}/stream-asset", server.uri()),
+        true,
+        4096,
+    )
+    .await
+    .unwrap_err();
+    assert!(cap_err.to_string().contains("safety limit"));
+
+    let err_404 = download_to_temp_file_with_sha256(
+        &client,
+        &format!("{}/missing-asset", server.uri()),
+        true,
+        1024,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_404.to_string().contains("404"));
+
+    // 3. verify_sha256_hex invalid actual hex/length branches
+    assert!(verify_sha256_hex("not-hex", &"a".repeat(64)).is_err());
+    assert!(verify_sha256_hex("abcd", &"a".repeat(64)).is_err());
+}
+
+#[tokio::test]
+async fn streaming_extract_and_shielded_binary_swap_survive_ctrl_c_intact() {
+    let temp = tempdir().unwrap();
+
+    // 1. Streaming file-to-staged extraction for both tar.gz and zip
+    let linux = TargetPlatform::from_os_arch("linux", "x86_64").unwrap();
+    let new_linux_bin: Vec<u8> = (0..80_000usize).map(|i| (i % 251) as u8).collect();
+    let tar_bytes = build_tar_gz(&[("aecli", &new_linux_bin)]);
+    let tar_path = temp.path().join("release.tar.gz");
+    fs::write(&tar_path, &tar_bytes).unwrap();
+
+    let target_bin = temp.path().join("aecli");
+    fs::write(&target_bin, b"old-aecli-binary").unwrap();
+
+    let staged = extract_binary_from_file_to_staged(&tar_path, linux, &target_bin).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), new_linux_bin);
+
+    // Unsupported archive format error on file-to-staged path
+    let unsupported = TargetPlatform {
+        slug: "custom",
+        archive_ext: "7z",
+        binary_name: "aecli",
+    };
+    assert!(matches!(
+        extract_binary_from_file_to_staged_with_limits(
+            &tar_path,
+            unsupported,
+            &target_bin,
+            1024,
+            2048,
+            16
+        ),
+        Err(CliError::Config(_))
+    ));
+
+    // 2. If Ctrl+C was already signaled before entering swap, replace_binary_shielded aborts
+    //    without touching the existing binary.
+    let pre_interrupted_shield = std::sync::Arc::new(SignalShield::new());
+    pre_interrupted_shield.mark_interrupted();
+    let err = replace_binary_shielded(target_bin.clone(), staged, &pre_interrupted_shield)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CliError::Interrupted(_)));
+    assert_eq!(err.exit_code_u8(), EXIT_CODE_INTERRUPTED);
+    assert_eq!(fs::read(&target_bin).unwrap(), b"old-aecli-binary");
+
+    // 3. When Ctrl+C fires while the binary swap critical section is active, run_with_signal
+    //    waits for the atomic swap to complete so the binary on disk is NEVER half-swapped.
+    let shield = std::sync::Arc::new(SignalShield::new());
+    let shield_for_cmd = std::sync::Arc::clone(&shield);
+    let staged_for_swap =
+        extract_binary_from_file_to_staged(&tar_path, linux, &target_bin).unwrap();
+    let target_for_cmd = target_bin.clone();
+
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_clone = std::sync::Arc::clone(&entered);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let cmd = async move {
+        let outer_guard = shield_for_cmd.enter_owned();
+        entered_clone.notify_one();
+        tokio::task::spawn_blocking(move || {
+            let _guard = outer_guard;
+            let _ = release_rx.recv();
+            super::replace_binary_from_staged(&target_for_cmd, staged_for_swap)
+        })
+        .await
+        .map_err(|err| CliError::Config(err.to_string()))??;
+        Ok(())
+    };
+
+    let driver = async move {
+        entered.notified().await;
+        let _ = ctrl_c_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = release_tx.send(());
+    };
+    let signal_fut = async move {
+        let _ = ctrl_c_rx.await;
+    };
+
+    let (res, ()) = tokio::join!(run_with_signal(cmd, signal_fut, &shield), driver);
+    let interrupted_err = res.unwrap_err();
+    assert!(matches!(interrupted_err, CliError::Interrupted(_)));
+    assert_eq!(interrupted_err.exit_code_u8(), EXIT_CODE_INTERRUPTED);
+    assert_eq!(
+        fs::read(&target_bin).unwrap(),
+        new_linux_bin,
+        "target binary must be completely replaced and never left missing after deferred Ctrl+C"
+    );
 }

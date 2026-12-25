@@ -133,6 +133,13 @@ fn spinner_and_output_helpers_work_without_panicking() {
     let active = create_spinner(true, "working");
     active.finish_and_clear();
 
+    // Dropping an unfinished Spinner must automatically finish and clear it (e.g., on Ctrl+C).
+    let auto_cleared = create_spinner(true, "auto-clear on drop");
+    let inner_handle = auto_cleared.clone();
+    assert!(!inner_handle.is_finished());
+    drop(auto_cleared);
+    assert!(inner_handle.is_finished());
+
     let color_opts = OutputOptions {
         quiet: false,
         json: false,

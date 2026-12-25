@@ -249,6 +249,12 @@ fn semantic_exit_codes_and_json_error_envelopes_are_consistent_and_redacted() {
             "network",
             true,
         ),
+        (
+            CliError::Interrupted("Operation interrupted by user (Ctrl+C)".to_string()),
+            130,
+            "interrupted",
+            false,
+        ),
     ];
 
     for (err, expected_code, expected_kind, expect_hint) in cases {
