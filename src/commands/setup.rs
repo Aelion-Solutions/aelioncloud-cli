@@ -2,7 +2,7 @@ use crate::api::ApiClient;
 use crate::cli::{CommandContext, SetupCompleteArgs};
 use crate::error::{CliError, Result};
 use crate::types::{SetupCompleteResult, SetupStatus};
-use crate::utils::{create_spinner, print_json, print_section, print_success};
+use crate::utils::{create_spinner, print_dry_run, print_json, print_section, print_success};
 use colored::Colorize;
 
 pub async fn status(context: &CommandContext) -> Result<()> {
@@ -16,6 +16,10 @@ pub async fn status(context: &CommandContext) -> Result<()> {
 
     if context.json_output() {
         print_json(&status);
+        return Ok(());
+    }
+
+    if context.quiet() {
         return Ok(());
     }
 
@@ -132,11 +136,18 @@ pub async fn complete(context: &CommandContext, args: &SetupCompleteArgs) -> Res
         if redacted.contains_key("currentPassword") {
             redacted.insert("currentPassword".to_string(), serde_json::json!("********"));
         }
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "setup.complete",
-            "payload": redacted,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would complete initial panel setup for admin '{}'",
+                args.admin_username
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "setup.complete",
+                "payload": redacted,
+            }),
+        );
         return Ok(());
     }
 

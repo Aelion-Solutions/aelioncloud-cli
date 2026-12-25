@@ -3,11 +3,11 @@ use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::{JobCleanupResult, JobInfo};
 use crate::utils::{
-    create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_date, print_dry_run, print_info,
+    print_json, print_section, print_success, truncate,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn jobs(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -30,8 +30,8 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Jobs ({})", jobs.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Type".cyan(),
         "Status".cyan(),
@@ -42,7 +42,7 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
 
     for job in jobs {
         table.add_row(row![
-            truncate(&job.id, 8).bright_black(),
+            job.id.bright_black(),
             job.type_,
             job.status,
             format!("{}%", job.progress),
@@ -60,26 +60,23 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
     Ok(())
 }
 
-pub async fn cleanup(context: &CommandContext) -> Result<()> {
+pub async fn cleanup(context: &CommandContext, force: bool) -> Result<()> {
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "maintenance.cleanup",
-            "olderThanDays": 30,
-        }));
+        print_dry_run(
+            context,
+            "Would clean up old jobs (older than 30 days)",
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "maintenance.cleanup",
+                "olderThanDays": 30,
+            }),
+        );
         return Ok(());
     }
 
-    if !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt("Cleanup old jobs?")
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(context, force, "Cleanup old jobs?")? {
+        print_info("Cleanup cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;

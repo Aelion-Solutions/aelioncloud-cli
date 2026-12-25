@@ -2,10 +2,11 @@ use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::error::{CliError, Result};
 use crate::utils::{
-    create_spinner, print_info, print_json, print_section, print_success, truncate,
+    create_spinner, create_table, print_dry_run, print_info, print_json, print_section,
+    print_success, truncate,
 };
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -120,8 +121,8 @@ pub async fn list(context: &CommandContext, category: Option<String>) -> Result<
     };
     print_section(&title);
 
-    let mut table = Table::new();
-    table.add_row(row!["Key".cyan(), "Value".cyan()]);
+    let mut table = create_table();
+    table.set_titles(row!["Key".cyan(), "Value".cyan()]);
     for (key, value) in &settings {
         table.add_row(row![key, format_setting_display(key, value)]);
     }
@@ -170,12 +171,20 @@ pub async fn set(
     let body = serde_json::json!({ "value": value });
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "settings.set",
-            "key": key,
-            "value": display_json_value,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would update setting '{}' = {}",
+                key,
+                format_setting_display(key, &value)
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "settings.set",
+                "key": key,
+                "value": display_json_value,
+            }),
+        );
         return Ok(());
     }
 

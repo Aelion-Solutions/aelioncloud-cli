@@ -3,6 +3,7 @@ pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod backups;
+pub mod completions;
 pub mod console;
 pub mod context;
 pub mod files;

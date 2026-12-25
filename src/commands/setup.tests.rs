@@ -15,6 +15,17 @@ fn table_context(host: String, config_path: PathBuf) -> CommandContext {
         host: Some(host),
         config: Some(config_path),
         json: false,
+        quiet: false,
+        no_color: true,
+        ..Default::default()
+    })
+}
+
+fn quiet_table_context(host: String, config_path: PathBuf) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host: Some(host),
+        config: Some(config_path),
+        json: false,
         quiet: true,
         no_color: true,
         ..Default::default()
@@ -154,7 +165,7 @@ async fn setup_table_mode_and_full_payload_fields_work() {
     status(&tbl_ctx).await.unwrap();
     complete(&tbl_ctx, &args).await.unwrap();
 
-    // Also cover table mode status with setupRequired=true, adminExists=false
+    // Also cover table mode status with setupRequired=true, adminExists=false (both human and quiet)
     let pending_server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/setup/status"))
@@ -164,10 +175,13 @@ async fn setup_table_mode_and_full_payload_fields_work() {
                 "adminExists": false
             }))),
         )
-        .expect(1)
+        .expect(2)
         .mount(&pending_server)
         .await;
-    status(&table_context(pending_server.uri(), config_path))
+    status(&table_context(pending_server.uri(), config_path.clone()))
+        .await
+        .unwrap();
+    status(&quiet_table_context(pending_server.uri(), config_path))
         .await
         .unwrap();
 }
@@ -260,6 +274,8 @@ async fn setup_validates_inputs_and_never_leaks_secrets_in_errors() {
         ] {
             if expect_auth {
                 assert!(matches!(err, CliError::Auth(_)));
+            } else if status_code == 403 {
+                assert!(matches!(err, CliError::Forbidden(_)));
             } else {
                 assert!(matches!(err, CliError::Api(_)));
             }

@@ -2,9 +2,11 @@ use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::User;
-use crate::utils::{create_spinner, format_date, print_info, print_json, print_section, truncate};
+use crate::utils::{
+    create_spinner, create_table, format_date, print_info, print_json, print_section,
+};
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -27,8 +29,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Users ({})", users.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Username".cyan(),
         "Email".cyan(),
@@ -39,7 +41,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     for user in users {
         table.add_row(row![
-            truncate(&user.id, 8).bright_black(),
+            user.id.bright_black(),
             user.username,
             user.email
                 .unwrap_or_else(|| "N/A".bright_black().to_string()),

@@ -1,4 +1,7 @@
-use super::{fnv1a64, normalize_secret, secure_store_dir_with_sources, storage_key, SecureStorage};
+use super::{
+    fnv1a64, format_plaintext_fallback_warning, normalize_secret, secure_store_dir_with_sources,
+    storage_key, warn_plaintext_fallback_once, SecureStorage,
+};
 use crate::error::CliError;
 use std::fs;
 use std::path::PathBuf;
@@ -277,4 +280,27 @@ fn windows_dpapi_encrypt_decrypt_roundtrip_and_error_paths() {
     fs::write(&access_file, encrypted_spaces).unwrap();
     assert_eq!(storage.get_access_token().unwrap(), None);
     assert!(!access_file.exists());
+}
+
+#[test]
+fn plaintext_fallback_warning_formats_reason_and_path_clearly() {
+    let path = std::path::Path::new("/home/user/.aelion/secure-store/cred-123-access-token.secret");
+    let with_reason = format_plaintext_fallback_warning(
+        "storing",
+        "access token",
+        path,
+        Some("secret-service unavailable"),
+    );
+    assert!(with_reason.contains("OS keyring unavailable"));
+    assert!(with_reason.contains("secret-service unavailable"));
+    assert!(with_reason.contains("0600"));
+    assert!(with_reason.contains("cred-123-access-token.secret"));
+    assert!(with_reason.contains("AELION_API_KEY"));
+
+    let without_reason = format_plaintext_fallback_warning("reading", "refresh token", path, None);
+    assert!(without_reason.contains("OS keyring unavailable while reading refresh token;"));
+    assert!(!without_reason.contains("()"));
+
+    warn_plaintext_fallback_once("storing", "access token", path, Some("no dbus"));
+    warn_plaintext_fallback_once("storing", "refresh token", path, Some("no dbus"));
 }

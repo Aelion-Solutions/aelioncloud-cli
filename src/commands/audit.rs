@@ -2,9 +2,11 @@ use crate::api::ApiClient;
 use crate::cli::{AuditListArgs, CommandContext};
 use crate::error::{CliError, Result};
 use crate::types::AuditLogList;
-use crate::utils::{create_spinner, format_date, print_info, print_json, print_section, truncate};
+use crate::utils::{
+    create_spinner, create_table, format_date, print_info, print_json, print_section,
+};
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn list(context: &CommandContext, args: &AuditListArgs) -> Result<()> {
     if args.limit == 0 {
@@ -58,8 +60,8 @@ pub async fn list(context: &CommandContext, args: &AuditListArgs) -> Result<()> 
         result.total
     ));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "Time".cyan(),
         "User".cyan(),
         "Action".cyan(),
@@ -83,8 +85,6 @@ pub async fn list(context: &CommandContext, args: &AuditListArgs) -> Result<()> 
             entry.resource,
             entry
                 .resource_id
-                .as_deref()
-                .map(|v| truncate(v, 14))
                 .unwrap_or_else(|| "-".bright_black().to_string()),
             entry
                 .ip_address

@@ -1069,7 +1069,7 @@ async fn files_human_list_formatting_and_http_error_statuses() {
         )
         .await
         .unwrap_err(),
-        CliError::Api(_)
+        CliError::Forbidden(_)
     ));
     assert!(matches!(
         delete(
@@ -1083,7 +1083,7 @@ async fn files_human_list_formatting_and_http_error_statuses() {
         )
         .await
         .unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         mkdir(

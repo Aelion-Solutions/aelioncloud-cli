@@ -15,7 +15,7 @@ Prebuilt archives (`linux-x64`, `linux-arm64`, `windows-x64`, `macos-arm64`, `ma
 curl -fsSL https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.sh | sh
 ```
 
-The installer verifies the release archive against `SHA256SUMS.txt` before extracting and installs `aecli` to `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `AECLI_VERSION=v0.1.42` or `AECLI_INSTALL_DIR=/usr/local/bin`.
+The installer verifies both the Ed25519 signature (`SHA256SUMS.txt.sig`) against the embedded release public key and the archive digest against `SHA256SUMS.txt` before extracting (rejecting symlinks and traversal paths), and installs `aecli` to `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `AECLI_VERSION=v0.1.59` or `AECLI_INSTALL_DIR=/usr/local/bin`.
 
 ### Windows (PowerShell)
 
@@ -23,7 +23,7 @@ The installer verifies the release archive against `SHA256SUMS.txt` before extra
 irm https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.ps1 | iex
 ```
 
-The installer verifies `SHA256SUMS.txt` before extracting, installs `aecli.exe` to `%LOCALAPPDATA%\Programs\aecli`, and adds it to your User `PATH`. Pin a version with `$env:AECLI_VERSION = "v0.1.42"` or customize the target folder with `$env:AECLI_INSTALL_DIR`.
+The installer verifies both the Ed25519 signature (`SHA256SUMS.txt.sig`) and `SHA256SUMS.txt` before extracting (defending against zip-slip and symlinks), installs `aecli.exe` to `%LOCALAPPDATA%\Programs\aecli`, and adds it to your User `PATH`. Pin a version with `$env:AECLI_VERSION = "v0.1.59"` or customize the target folder with `$env:AECLI_INSTALL_DIR`.
 
 ### Self-Update
 
@@ -45,11 +45,11 @@ aecli update --dry-run
 # Install or pin a specific release tag
 aecli update --version v0.1.42
 
-# Allow updating an unsigned release (SHA256 checksum is still strictly enforced)
+# Allow updating when SHA256SUMS.txt.sig is absent (invalid signatures always fail; SHA256 is still enforced)
 aecli update --allow-unsigned
 ```
 
-By default, `aecli update` fails closed unless `SHA256SUMS.txt.sig` verifies cleanly against the embedded Ed25519 release public key (`AELION_RELEASE_PUBKEY`) AND the downloaded platform archive matches its SHA256 digest in `SHA256SUMS.txt`. Set `AECLI_UPDATE_BASE_URL` to target a release mirror or local test server.
+By default, `aecli update` fails closed unless `SHA256SUMS.txt.sig` verifies cleanly against the embedded Ed25519 release public key (`AELION_RELEASE_PUBKEY`) AND the downloaded platform archive matches its SHA256 digest in `SHA256SUMS.txt`. A present but invalid/forged signature is always rejected, even with `--allow-unsigned`. Set `AECLI_UPDATE_BASE_URL` to target an HTTPS release mirror or local loopback test server.
 
 ## Build from Source
 
@@ -84,13 +84,35 @@ aecli --profile staging servers list
 
 ## Global Flags
 
-- `--host <URL>` (`-H`): override API host URL for this invocation
-- `--profile <NAME>`: run against a named remote context profile
+- `--host <URL>` (`-H`): override API host URL for this invocation (defaults to `http://localhost:8080`)
+- `--profile <NAME>` (alias: `--context`): run against a named remote context profile
 - `--config <PATH>`: use an alternate config file path
-- `--json`: emit structured JSON output
-- `--dry-run`: preview mutations without executing them
-- `--yes` (`-y`): skip interactive confirmations
-- `--quiet` (`-q`), `--verbose` (`-v`), `--no-color`
+- `--json`: emit structured JSON output (and JSON error envelopes on stderr)
+- `--dry-run`: preview mutations without executing them (human-readable by default, JSON with `--json`)
+- `--yes` (`-y`): skip interactive confirmations (required alongside `--force` in non-interactive shells)
+- `--quiet` (`-q`), `--verbose` (`-v`), `--no-color` (also respects `NO_COLOR` and non-TTY stdout)
+
+### Exit Codes
+
+| Code | Meaning |
+| ---- | ------- |
+| `0` | Success |
+| `1` | General / API / runtime error |
+| `2` | Usage, validation, or configuration error |
+| `3` | Authentication or authorization error (`401` / `403`) |
+| `4` | Resource not found (`404`) |
+| `5` | Network, timeout, or unreachable host error |
+
+### Shell Completions
+
+Generate shell completions for `bash`, `zsh`, `fish`, `powershell`, or `elvish`:
+
+```bash
+aecli completions bash > ~/.local/share/bash-completion/completions/aecli
+aecli completions zsh > "${fpath[1]}/_aecli"
+aecli completions fish > ~/.config/fish/completions/aecli.fish
+aecli completions powershell | Out-String | Invoke-Expression
+```
 
 ## Command Groups
 
@@ -240,6 +262,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting instructions and supported versions.
 
 ## License
 

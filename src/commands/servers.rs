@@ -7,12 +7,11 @@ use crate::types::{
     Server,
 };
 use crate::utils::{
-    create_spinner, format_date, format_status, print_error, print_info, print_json, print_section,
-    print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_date, format_status, print_dry_run,
+    print_error, print_info, print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result<()> {
     if args.name.trim().is_empty() {
@@ -40,11 +39,15 @@ pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.create",
-            "payload": request,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create server '{}'", args.name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.create",
+                "payload": request,
+            }),
+        );
         return Ok(());
     }
 
@@ -130,8 +133,8 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
 
     print_section(&format!("Servers ({})", servers.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Status".cyan(),
@@ -149,15 +152,10 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
             _ => server.type_.clone(),
         };
         table.add_row(row![
-            truncate(&server.id, 10).bright_black(),
+            server.id.bright_black(),
             server.name,
             format_status(server.effective_status()),
-            server
-                .node_id
-                .as_ref()
-                .map(|value| truncate(value, 10))
-                .unwrap_or_else(|| "N/A".to_string())
-                .bright_black(),
+            server.node_id.as_deref().unwrap_or("N/A").bright_black(),
             software_label,
             server
                 .port
@@ -279,11 +277,15 @@ async fn lifecycle_action(
 ) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": format!("servers.{}", action),
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would {} server {}", action, id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": format!("servers.{}", action),
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
@@ -335,12 +337,19 @@ pub async fn command(context: &CommandContext, id: &str, command_tokens: &[Strin
     }
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.command",
-            "serverId": id,
-            "consoleCommand": command_text,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would send console command '{}' to server {}",
+                command_text, id
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.command",
+                "serverId": id,
+                "consoleCommand": command_text,
+            }),
+        );
         return Ok(());
     }
 
@@ -436,8 +445,8 @@ pub async fn proxy_children_list(context: &CommandContext, proxy_id: &str) -> Re
         response.children.len()
     ));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "Child ID".cyan(),
         "Name".cyan(),
         "Registry Name".cyan(),
@@ -448,7 +457,7 @@ pub async fn proxy_children_list(context: &CommandContext, proxy_id: &str) -> Re
 
     for child in response.children {
         table.add_row(row![
-            truncate(&child.child_id, 10).bright_black(),
+            child.child_id.bright_black(),
             child.child_name,
             child.registry_name,
             child.role,
@@ -486,12 +495,16 @@ pub async fn proxy_children_attach(
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.proxy-children.attach",
-            "proxyId": proxy_id,
-            "payload": request,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would attach backend {} to proxy {}", child_id, proxy_id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.proxy-children.attach",
+                "proxyId": proxy_id,
+                "payload": request,
+            }),
+        );
         return Ok(());
     }
 
@@ -532,27 +545,26 @@ pub async fn proxy_children_detach(
     let encoded_child_id = ApiClient::encode_path_segment(child_id)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.proxy-children.detach",
-            "proxyId": proxy_id,
-            "childId": child_id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would detach backend {} from proxy {}", child_id, proxy_id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.proxy-children.detach",
+                "proxyId": proxy_id,
+                "childId": child_id,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Detach backend {} from proxy {}?",
-                child_id, proxy_id
-            ))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Detach backend {} from proxy {}?", child_id, proxy_id),
+    )? {
+        print_info("Detach cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -585,11 +597,15 @@ pub async fn proxy_children_detach(
 pub async fn proxy_children_resync(context: &CommandContext, proxy_id: &str) -> Result<()> {
     let encoded_proxy_id = ApiClient::encode_path_segment(proxy_id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.proxy-children.resync",
-            "proxyId": proxy_id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would resync proxy {}", proxy_id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.proxy-children.resync",
+                "proxyId": proxy_id,
+            }),
+        );
         return Ok(());
     }
 
@@ -620,21 +636,15 @@ pub async fn proxy_children_resync(context: &CommandContext, proxy_id: &str) -> 
     Ok(())
 }
 
-fn confirm_server_delete(id: &str) -> Result<bool> {
-    Confirm::new()
-        .with_prompt(format!("Are you sure you want to delete server {}?", id))
-        .default(false)
-        .interact()
-        .map_err(|err| {
-            CliError::Config(format!(
-                "Confirmation prompt failed (pass --force or --yes in non-interactive shells): {}",
-                err
-            ))
-        })
-}
-
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
-    delete_with_confirm(context, id, force, || confirm_server_delete(id)).await
+    delete_with_confirm(context, id, force, || {
+        confirm_destructive(
+            context,
+            false,
+            format!("Are you sure you want to delete server {}?", id),
+        )
+    })
+    .await
 }
 
 async fn delete_with_confirm<F>(
@@ -648,12 +658,16 @@ where
 {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "servers.delete",
-            "id": id,
-            "force": force || context.skip_confirmations(),
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete server {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.delete",
+                "id": id,
+                "force": force || context.skip_confirmations(),
+            }),
+        );
         return Ok(());
     }
 

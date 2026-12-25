@@ -530,13 +530,13 @@ async fn templates_validation_url_encoding_and_http_errors() {
     }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         entrypoint(&ctx, tricky_id, Some("paper.jar".to_string()), false)
             .await
             .unwrap_err(),
-        CliError::Api(_)
+        CliError::Forbidden(_)
     ));
     assert!(matches!(
         sync(&ctx, tricky_id, true, &[]).await.unwrap_err(),

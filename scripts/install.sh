@@ -3,20 +3,47 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Aelion-Solutions/aelioncloud-cli/main/scripts/install.sh | sh -s -- --version v0.1.59
+#
+# Options:
+#   --version <tag>       Pin a specific release tag (e.g. v0.1.59 or 0.1.59). Defaults to latest.
+#   --install-dir <dir>   Destination directory. Defaults to /usr/local/bin (root) or ~/.local/bin.
+#   --allow-unsigned      Allow install when SHA256SUMS.txt.sig is missing or no Ed25519 verifier
+#                         is installed (SHA256 is still enforced; invalid signatures always fail).
+#   -h, --help            Show this help message.
 #
 # Environment variables:
-#   AECLI_VERSION       Pin a specific release tag (e.g. v0.1.42 or 0.1.42). Defaults to latest.
-#   AECLI_INSTALL_DIR   Destination directory. Defaults to /usr/local/bin (root) or ~/.local/bin.
-#   AECLI_REPO          GitHub repo slug. Defaults to Aelion-Solutions/aelioncloud-cli.
+#   AECLI_VERSION         Pin a specific release tag (overridden by --version).
+#   AECLI_INSTALL_DIR     Destination directory (overridden by --install-dir).
+#   AECLI_ALLOW_UNSIGNED  Set to 1/true to enable --allow-unsigned.
+#   AECLI_REPO            GitHub repo slug. Defaults to Aelion-Solutions/aelioncloud-cli.
+#   AECLI_RELEASE_PUBKEY  Override embedded Ed25519 release public key (raw 32-byte base64/SPKI/PEM).
 
 set -eu
 
 REPO="${AECLI_REPO:-Aelion-Solutions/aelioncloud-cli}"
 GITHUB_API="${AECLI_GITHUB_API:-https://api.github.com}"
 DOWNLOAD_BASE="${AECLI_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download}"
+DEFAULT_RELEASE_PUBKEY="nxs46zrzWzGhUhfYgmpK3wUgBXNTp/iYLNUt0JWZmyw="
+if [ "${AECLI_RELEASE_PUBKEY+set}" = "set" ]; then
+  RELEASE_PUBKEY="${AECLI_RELEASE_PUBKEY}"
+else
+  RELEASE_PUBKEY="${DEFAULT_RELEASE_PUBKEY}"
+fi
+
+VERSION="${AECLI_VERSION:-}"
+INSTALL_DIR="${AECLI_INSTALL_DIR:-}"
+ALLOW_UNSIGNED=0
+case "${AECLI_ALLOW_UNSIGNED:-}" in
+  1|true|TRUE|yes|YES) ALLOW_UNSIGNED=1 ;;
+esac
 
 log() {
   printf '%s\n' "$*"
+}
+
+warn() {
+  printf 'warn: %s\n' "$*" >&2
 }
 
 fail() {
@@ -24,19 +51,95 @@ fail() {
   exit 1
 }
 
+usage() {
+  cat <<'EOF'
+Official installer for Aelion Cloud CLI (aecli).
+
+Usage:
+  install.sh [--version <tag>] [--install-dir <dir>] [--allow-unsigned]
+
+Options:
+  --version <tag>       Pin a specific release tag (e.g. v0.1.59).
+  --install-dir <dir>   Target installation directory.
+  --allow-unsigned      Allow missing signature or missing Ed25519 verifier (invalid signatures always fail).
+  -h, --help            Show this help message.
+EOF
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --version)
+        [ $# -ge 2 ] || fail "--version requires a value"
+        VERSION="$2"
+        shift 2
+        ;;
+      --version=*)
+        VERSION="${1#--version=}"
+        shift
+        ;;
+      --install-dir)
+        [ $# -ge 2 ] || fail "--install-dir requires a value"
+        INSTALL_DIR="$2"
+        shift 2
+        ;;
+      --install-dir=*)
+        INSTALL_DIR="${1#--install-dir=}"
+        shift
+        ;;
+      --allow-unsigned)
+        ALLOW_UNSIGNED=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        fail "unknown option '$1' (run with --help for usage)"
+        ;;
+    esac
+  done
+}
+
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "required command '$1' was not found in PATH"
 }
 
+require_safe_url() {
+  url="$1"
+  case "$url" in
+    https://*) return 0 ;;
+    http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*|http://\[::1\]:*|http://\[::1\]/*)
+      return 0
+      ;;
+    *)
+      fail "refusing insecure URL '${url}' (HTTPS is required)"
+      ;;
+  esac
+}
+
 fetch_to_stdout() {
   url="$1"
+  require_safe_url "$url"
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
-      https://*) curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url" ;;
-      *) curl -fsSL -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url" ;;
+      https://*)
+        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        ;;
+      *)
+        curl -fsSL -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+    case "$url" in
+      https://*)
+        wget --https-only -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        ;;
+      *)
+        wget -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        ;;
+    esac
   else
     fail "curl or wget is required to download aecli"
   fi
@@ -45,16 +148,168 @@ fetch_to_stdout() {
 download_file() {
   url="$1"
   dest="$2"
+  require_safe_url "$url"
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
-      https://*) curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -o "$dest" "$url" ;;
-      *) curl -fsSL -H "User-Agent: aecli-installer" -o "$dest" "$url" ;;
+      https://*)
+        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        ;;
+      *)
+        curl -fsSL -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+    case "$url" in
+      https://*)
+        wget --https-only -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        ;;
+      *)
+        wget -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        ;;
+    esac
   else
     fail "curl or wget is required to download aecli"
   fi
+}
+
+base64_decode() {
+  if printf 'QQ==' | base64 -d >/dev/null 2>&1; then
+    base64 -d
+  elif printf 'QQ==' | base64 -D >/dev/null 2>&1; then
+    base64 -D
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl base64 -d -A
+  else
+    fail "no base64 decoder found (need base64 or openssl)"
+  fi
+}
+
+base64_encode() {
+  if command -v base64 >/dev/null 2>&1; then
+    base64 | tr -d '\r\n'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl base64 -A
+  else
+    fail "no base64 encoder found (need base64 or openssl)"
+  fi
+}
+
+prepare_pubkey_pem() {
+  raw_key="$1"
+  work_dir="$2"
+  out_pem="$3"
+
+  compact="$(printf '%s' "$raw_key" | tr -d '[:space:]')"
+  if [ -z "$compact" ] || [ "$compact" = "UNCONFIGURED" ]; then
+    fail "Ed25519 release public key is empty or unconfigured; refusing unverified install"
+  fi
+
+  case "$raw_key" in
+    *"-----BEGIN"*)
+      printf '%s\n' "$raw_key" > "$out_pem"
+      return 0
+      ;;
+  esac
+
+  printf '%s' "$compact" | base64_decode > "${work_dir}/pub.bin" 2>/dev/null \
+    || fail "failed to base64-decode Ed25519 release public key"
+  raw_len="$(wc -c < "${work_dir}/pub.bin" | tr -d '[:space:]')"
+
+  if [ "$raw_len" -eq 32 ]; then
+    # Wrap raw 32-byte Ed25519 key with RFC 8410 SPKI DER prefix:
+    # 30 2a 30 05 06 03 2b 65 70 03 21 00
+    {
+      printf '\060\052\060\005\006\003\053\145\160\003\041\000'
+      cat "${work_dir}/pub.bin"
+    } > "${work_dir}/pub.der"
+  elif [ "$raw_len" -eq 44 ]; then
+    cp "${work_dir}/pub.bin" "${work_dir}/pub.der"
+  else
+    fail "invalid Ed25519 release public key length (${raw_len} bytes; expected 32 raw or 44 SPKI DER)"
+  fi
+
+  {
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----'
+    base64_encode < "${work_dir}/pub.der" | fold -w 64
+    printf '\n%s\n' '-----END PUBLIC KEY-----'
+  } > "$out_pem"
+}
+
+prepare_raw_sig() {
+  sig_file="$1"
+  out_raw="$2"
+
+  sig_size="$(wc -c < "$sig_file" | tr -d '[:space:]')"
+  if [ "$sig_size" -eq 64 ]; then
+    cp "$sig_file" "$out_raw"
+    return 0
+  fi
+
+  tr -d '[:space:]' < "$sig_file" | base64_decode > "$out_raw" 2>/dev/null \
+    || fail "failed to base64-decode SHA256SUMS.txt.sig"
+  sig_size="$(wc -c < "$out_raw" | tr -d '[:space:]')"
+  [ "$sig_size" -eq 64 ] || fail "invalid Ed25519 signature length in SHA256SUMS.txt.sig (${sig_size} bytes; expected 64)"
+}
+
+verify_ed25519_signature() {
+  sums_file="$1"
+  sig_file="$2"
+  work_dir="$3"
+
+  pub_pem="${work_dir}/release-pub.pem"
+  sig_raw="${work_dir}/SHA256SUMS.txt.sig.raw"
+  prepare_pubkey_pem "$RELEASE_PUBKEY" "$work_dir" "$pub_pem"
+  prepare_raw_sig "$sig_file" "$sig_raw"
+
+  if command -v openssl >/dev/null 2>&1; then
+    err_file="${work_dir}/openssl-verify.err"
+    if openssl pkeyutl -verify -pubin -inkey "$pub_pem" -rawin -in "$sums_file" -sigfile "$sig_raw" >/dev/null 2>"$err_file"; then
+      log "Verified Ed25519 signature on SHA256SUMS.txt (openssl)"
+      return 0
+    fi
+    if ! grep -Eqi '(unknown option|unrecognized|not supported|unsupported|invalid option)' "$err_file"; then
+      fail "Ed25519 signature verification FAILED for SHA256SUMS.txt! Refusing tampered or untrusted release."
+    fi
+  fi
+
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import cryptography' >/dev/null 2>&1; then
+    if python3 - "$pub_pem" "$sums_file" "$sig_raw" <<'PY'
+import sys
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+pub = load_pem_public_key(open(sys.argv[1], "rb").read())
+payload = open(sys.argv[2], "rb").read()
+sig = open(sys.argv[3], "rb").read()
+pub.verify(sig, payload)
+PY
+    then
+      log "Verified Ed25519 signature on SHA256SUMS.txt (python3)"
+      return 0
+    fi
+    fail "Ed25519 signature verification FAILED for SHA256SUMS.txt! Refusing tampered or untrusted release."
+  fi
+
+  if command -v node >/dev/null 2>&1; then
+    if node - "$pub_pem" "$sums_file" "$sig_raw" <<'JS'
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const pub = crypto.createPublicKey(fs.readFileSync(process.argv[2], 'utf8'));
+const ok = crypto.verify(null, fs.readFileSync(process.argv[3]), pub, fs.readFileSync(process.argv[4]));
+process.exit(ok ? 0 : 1);
+JS
+    then
+      log "Verified Ed25519 signature on SHA256SUMS.txt (node)"
+      return 0
+    fi
+    fail "Ed25519 signature verification FAILED for SHA256SUMS.txt! Refusing tampered or untrusted release."
+  fi
+
+  if [ "$ALLOW_UNSIGNED" -eq 1 ]; then
+    warn "No supported Ed25519 verifier (openssl with -rawin, python3+cryptography, or node) was found; continuing with SHA256 verification only because --allow-unsigned was set."
+    return 0
+  fi
+
+  fail "cannot verify Ed25519 signature on SHA256SUMS.txt (install openssl, node, or python3-cryptography, or re-run with --allow-unsigned / AECLI_ALLOW_UNSIGNED=1 to verify SHA256 only)"
 }
 
 compute_sha256() {
@@ -68,6 +323,34 @@ compute_sha256() {
   else
     fail "no SHA256 tool found (need sha256sum, shasum, or openssl) — refusing unverified install"
   fi
+}
+
+validate_tar_archive() {
+  archive_path="$1"
+  work_dir="$2"
+
+  # 1. Inspect detailed tar listing to reject symlinks, hardlinks, devices, FIFOs, and sockets.
+  tar -tvzf "$archive_path" > "${work_dir}/entries-verbose.txt"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    first_char="$(printf '%s' "$line" | cut -c1)"
+    case "$first_char" in
+      -|d) ;;
+      *)
+        fail "refusing archive with unsafe non-regular entry type '${first_char}' (${line})"
+        ;;
+    esac
+  done < "${work_dir}/entries-verbose.txt"
+
+  # 2. Reject archives containing absolute paths, backslashes, drive prefixes, or path traversal entries.
+  tar -tzf "$archive_path" > "${work_dir}/entries.txt"
+  while IFS= read -r entry; do
+    case "$entry" in
+      /*|*../*|*/..|..|*:*|*\\*)
+        fail "refusing archive with unsafe entry path '${entry}'"
+        ;;
+    esac
+  done < "${work_dir}/entries.txt"
 }
 
 detect_platform() {
@@ -90,8 +373,8 @@ detect_platform() {
 }
 
 resolve_tag() {
-  if [ -n "${AECLI_VERSION:-}" ]; then
-    raw="$AECLI_VERSION"
+  if [ -n "$VERSION" ]; then
+    raw="$VERSION"
   else
     release_json="$(fetch_to_stdout "${GITHUB_API}/repos/${REPO}/releases/latest")"
     raw="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
@@ -111,17 +394,23 @@ resolve_tag() {
 }
 
 main() {
+  parse_args "$@"
+
   need_cmd tar
   need_cmd awk
   need_cmd sed
   need_cmd mktemp
+  need_cmd cut
+  need_cmd fold
+  need_cmd tr
+  need_cmd wc
 
   platform="$(detect_platform)"
   tag="$(resolve_tag)"
   archive="aecli-${tag}-${platform}.tar.gz"
 
-  if [ -n "${AECLI_INSTALL_DIR:-}" ]; then
-    install_dir="$AECLI_INSTALL_DIR"
+  if [ -n "$INSTALL_DIR" ]; then
+    install_dir="$INSTALL_DIR"
   elif [ "$(id -u)" -eq 0 ]; then
     install_dir="/usr/local/bin"
   else
@@ -133,9 +422,21 @@ main() {
 
   archive_url="${DOWNLOAD_BASE}/${tag}/${archive}"
   sums_url="${DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt"
+  sig_url="${DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt.sig"
 
   log "Installing aecli ${tag} (${platform})..."
   download_file "$sums_url" "${tmpdir}/SHA256SUMS.txt"
+
+  if download_file "$sig_url" "${tmpdir}/SHA256SUMS.txt.sig" 2>/dev/null; then
+    verify_ed25519_signature "${tmpdir}/SHA256SUMS.txt" "${tmpdir}/SHA256SUMS.txt.sig" "$tmpdir"
+  else
+    if [ "$ALLOW_UNSIGNED" -eq 1 ]; then
+      warn "SHA256SUMS.txt.sig was not found for ${tag}; continuing with SHA256 verification only (--allow-unsigned)."
+    else
+      fail "failed to download SHA256SUMS.txt.sig for ${tag}; refusing unsigned install (re-run with --allow-unsigned or AECLI_ALLOW_UNSIGNED=1 to verify SHA256 only)"
+    fi
+  fi
+
   download_file "$archive_url" "${tmpdir}/${archive}"
 
   expected_sha="$(awk -v target="$archive" '
@@ -160,18 +461,14 @@ main() {
   fi
   log "Verified SHA256 (${actual_sha})"
 
-  # Reject archives containing absolute paths or path traversal entries.
-  tar -tzf "${tmpdir}/${archive}" > "${tmpdir}/entries.txt"
-  while IFS= read -r entry; do
-    case "$entry" in
-      /*|*../*|*/..|..|*:*)
-        fail "refusing archive with unsafe entry path '${entry}'"
-        ;;
-    esac
-  done < "${tmpdir}/entries.txt"
+  validate_tar_archive "${tmpdir}/${archive}" "$tmpdir"
 
   mkdir -p "${tmpdir}/extract"
   tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract"
+
+  if [ -n "$(find "${tmpdir}/extract" -type l 2>/dev/null)" ]; then
+    fail "refusing archive containing symlinks after extraction"
+  fi
 
   bin_src=""
   if [ -f "${tmpdir}/extract/aecli" ] && [ ! -L "${tmpdir}/extract/aecli" ]; then

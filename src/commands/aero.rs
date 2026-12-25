@@ -4,9 +4,12 @@ use crate::error::{CliError, Result};
 use crate::types::{
     AeroPlayersResponse, AeroRotateTokensResponse, AeroTransferRequest, AeroTransferResponse,
 };
-use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
+use crate::utils::{
+    create_spinner, create_table, print_dry_run, print_info, print_json, print_section,
+    print_success,
+};
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 use serde_json::{json, Value};
 
 fn validate_player_uuid(uuid: &str) -> Result<()> {
@@ -47,8 +50,8 @@ pub async fn players(context: &CommandContext, server_id: &str) -> Result<()> {
         server_id,
         response.players.len()
     ));
-    let mut table = Table::new();
-    table.add_row(row!["Name".cyan(), "UUID".cyan()]);
+    let mut table = create_table();
+    table.set_titles(row!["Name".cyan(), "UUID".cyan()]);
     for player in response.players {
         table.add_row(row![player.name, player.uuid]);
     }
@@ -71,13 +74,17 @@ pub async fn kick(
     });
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "aero.kick",
-            "serverId": server_id,
-            "uuid": uuid,
-            "message": message,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would kick player {} from server {}", uuid, server_id),
+            &json!({
+                "dryRun": true,
+                "command": "aero.kick",
+                "serverId": server_id,
+                "uuid": uuid,
+                "message": message,
+            }),
+        );
         return Ok(());
     }
 
@@ -144,12 +151,19 @@ pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Resu
     };
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "aero.transfer",
-            "serverId": args.server_id,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would transfer player {} on server {}",
+                args.uuid, args.server_id
+            ),
+            &json!({
+                "dryRun": true,
+                "command": "aero.transfer",
+                "serverId": args.server_id,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -183,11 +197,15 @@ pub async fn rotate_tokens(context: &CommandContext, server_id: &str) -> Result<
     let encoded = ApiClient::encode_path_segment(server_id)?;
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "aero.rotate_tokens",
-            "serverId": server_id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would rotate Aero bridge tokens for server {}", server_id),
+            &json!({
+                "dryRun": true,
+                "command": "aero.rotate_tokens",
+                "serverId": server_id,
+            }),
+        );
         return Ok(());
     }
 

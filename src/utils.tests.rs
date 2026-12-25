@@ -1,9 +1,10 @@
 use super::{
-    create_spinner, create_spinner_with, dry_run_or_not_implemented, format_bytes, format_date,
-    format_status, init_output, not_implemented, output_options, print_error, print_info,
-    print_info_with, print_json, print_not_implemented, print_not_implemented_with, print_section,
-    print_section_with, print_success, print_success_with, scaffold_payload, truncate,
-    OutputOptions,
+    confirm_action_with, create_spinner, create_spinner_with, create_table,
+    dry_run_or_not_implemented, format_bytes, format_date, format_status, init_output,
+    not_implemented, output_options, print_dry_run, print_dry_run_with, print_error, print_info,
+    print_info_with, print_json, print_section, print_section_with, print_success,
+    print_success_with, print_warn, print_warn_with, scaffold_payload, should_enable_color,
+    truncate, OutputOptions,
 };
 use crate::cli::{CommandContext, GlobalArgs};
 use crate::error::CliError;
@@ -70,14 +71,28 @@ fn not_implemented_returns_expected_error_in_json_and_text_modes() {
         json: true,
         ..Default::default()
     });
-    let error = not_implemented(&json_ctx, "users list", serde_json::json!({})).unwrap_err();
+    let error = not_implemented(&json_ctx, "users list", serde_json::json!({}), None).unwrap_err();
     assert!(matches!(error, CliError::NotImplemented(_)));
 
     let text_ctx = CommandContext::new(GlobalArgs {
         json: false,
         ..Default::default()
     });
-    let error = not_implemented(&text_ctx, "users list", serde_json::json!({})).unwrap_err();
+    let error = not_implemented(
+        &text_ctx,
+        "users list",
+        serde_json::json!({}),
+        Some("custom guidance"),
+    )
+    .unwrap_err();
+    assert!(matches!(error, CliError::NotImplemented(ref msg) if msg == "custom guidance"));
+
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        json: false,
+        quiet: true,
+        ..Default::default()
+    });
+    let error = not_implemented(&quiet_ctx, "users list", serde_json::json!({}), None).unwrap_err();
     assert!(matches!(error, CliError::NotImplemented(_)));
 }
 
@@ -127,8 +142,6 @@ fn spinner_and_output_helpers_work_without_panicking() {
     colored_spinner.finish_and_clear();
 
     print_json(&serde_json::json!({ "ok": true }));
-    print_not_implemented("demo");
-    print_not_implemented_with(&color_opts, "demo");
     print_success("completed");
     print_success_with(&color_opts, "completed");
     print_info("info message");
@@ -144,4 +157,156 @@ fn spinner_and_output_helpers_work_without_panicking() {
         }
     }
     print_json(&FailingSerialize);
+}
+
+#[test]
+fn should_enable_color_respects_flags_json_no_color_env_and_tty() {
+    assert!(should_enable_color(false, false, None, true));
+    assert!(should_enable_color(false, false, Some(""), true));
+    assert!(!should_enable_color(true, false, None, true));
+    assert!(!should_enable_color(false, true, None, true));
+    assert!(!should_enable_color(false, false, Some("1"), true));
+    assert!(!should_enable_color(false, false, Some("true"), true));
+    assert!(!should_enable_color(false, false, None, false));
+}
+
+#[test]
+fn confirm_action_with_fails_loudly_in_non_tty_and_json_modes_without_force_or_yes() {
+    let default_ctx = CommandContext::new(GlobalArgs::default());
+    let yes_ctx = CommandContext::new(GlobalArgs {
+        yes: true,
+        ..Default::default()
+    });
+    let json_ctx = CommandContext::new(GlobalArgs {
+        json: true,
+        ..Default::default()
+    });
+
+    // --force or --yes short-circuits without prompting even in non-TTY / JSON mode
+    assert!(confirm_action_with(
+        &default_ctx,
+        true,
+        "Delete?".into(),
+        false,
+        false,
+        |_, _| { unreachable!("--force must not prompt") }
+    )
+    .unwrap());
+    assert!(
+        confirm_action_with(&yes_ctx, false, "Delete?".into(), false, false, |_, _| {
+            unreachable!("--yes must not prompt")
+        })
+        .unwrap()
+    );
+
+    // Non-TTY without --yes/--force MUST fail loudly with Config error (exit code 2)
+    let non_tty_err = confirm_action_with(
+        &default_ctx,
+        false,
+        "Delete?".into(),
+        false,
+        false,
+        |_, _| unreachable!("non-TTY must fail before prompting"),
+    )
+    .unwrap_err();
+    assert!(matches!(non_tty_err, CliError::Config(_)));
+    assert!(non_tty_err.to_string().contains("--yes or --force"));
+
+    // --json without --yes/--force MUST also fail loudly even on a TTY
+    let json_err = confirm_action_with(&json_ctx, false, "Delete?".into(), false, true, |_, _| {
+        unreachable!("json mode must not prompt")
+    })
+    .unwrap_err();
+    assert!(matches!(json_err, CliError::Config(_)));
+
+    // Interactive TTY invokes prompt callback
+    assert!(confirm_action_with(
+        &default_ctx,
+        false,
+        "Delete?".into(),
+        false,
+        true,
+        |_, _| Ok(true)
+    )
+    .unwrap());
+    assert!(!confirm_action_with(
+        &default_ctx,
+        false,
+        "Delete?".into(),
+        false,
+        true,
+        |_, _| Ok(false)
+    )
+    .unwrap());
+}
+
+#[test]
+fn dry_run_table_and_warn_helpers_cover_human_json_and_quiet_modes() {
+    let human_opts = OutputOptions {
+        quiet: false,
+        json: false,
+        color: false,
+    };
+    let quiet_opts = OutputOptions {
+        quiet: true,
+        json: false,
+        color: false,
+    };
+    let human_ctx = CommandContext::new(GlobalArgs {
+        dry_run: true,
+        no_color: true,
+        ..Default::default()
+    });
+    let json_ctx = CommandContext::new(GlobalArgs {
+        dry_run: true,
+        json: true,
+        no_color: true,
+        ..Default::default()
+    });
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        dry_run: true,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+
+    let payload = serde_json::json!({
+        "dryRun": true,
+        "command": "servers.delete",
+        "id": "srv_1",
+        "force": true,
+        "count": 2,
+        "optional": null,
+        "nested": { "a": 1 }
+    });
+    print_dry_run_with(
+        &human_opts,
+        &human_ctx,
+        "Would delete server srv_1",
+        &payload,
+    );
+    print_dry_run_with(
+        &human_opts,
+        &json_ctx,
+        "Would delete server srv_1",
+        &payload,
+    );
+    print_dry_run_with(
+        &quiet_opts,
+        &quiet_ctx,
+        "Would delete server srv_1",
+        &payload,
+    );
+    print_dry_run(&json_ctx, "Would delete server srv_1", &payload);
+
+    print_warn("watch out Bearer secret-warn-tok");
+    print_warn_with(&human_opts, "watch out Bearer secret-warn-tok");
+    print_warn_with(&quiet_opts, "suppressed");
+
+    let mut table = create_table();
+    table.set_titles(prettytable::row!["ID", "Name"]);
+    table.add_row(prettytable::row!["srv_full_untruncated_id", "Lobby"]);
+    let rendered = table.to_string();
+    assert!(rendered.contains("srv_full_untruncated_id"));
+    assert!(!rendered.contains('|'));
 }

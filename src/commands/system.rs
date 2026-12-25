@@ -1,5 +1,5 @@
 use crate::api::ApiClient;
-use crate::cli::CommandContext;
+use crate::cli::{non_empty_env, CommandContext};
 use crate::config::{AuthKind, Config};
 use crate::error::{redact_secrets, CliError, Result};
 use crate::logging::log_dir;
@@ -24,19 +24,25 @@ struct DoctorConnectivityReport {
 #[derive(Debug, Serialize)]
 struct DoctorAuthReport {
     token_present: bool,
+    valid: bool,
     auth_method: String,
+    auth_source: String,
     status: String,
+    #[serde(skip_serializing)]
+    http_status: Option<u16>,
     suggestion: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct DoctorReport {
+    healthy: bool,
     version: &'static str,
     release: &'static str,
     rust: &'static str,
     profile: Option<String>,
     host: String,
     host_override: bool,
+    host_source: String,
     config_path: String,
     config_exists: bool,
     log_dir: String,
@@ -74,6 +80,10 @@ pub async fn status(context: &CommandContext) -> Result<()> {
 
         if context.json_output() {
             print_json(&health);
+            return Ok(());
+        }
+
+        if context.quiet() {
             return Ok(());
         }
 
@@ -138,6 +148,10 @@ pub async fn status(context: &CommandContext) -> Result<()> {
         return Ok(());
     }
 
+    if context.quiet() {
+        return Ok(());
+    }
+
     print_section("System Status");
     println!();
     println!(
@@ -175,6 +189,10 @@ pub async fn health(context: &CommandContext) -> Result<()> {
         return Ok(());
     }
 
+    if context.quiet() {
+        return Ok(());
+    }
+
     print_success("Health check passed");
     println!();
     println!(
@@ -192,23 +210,62 @@ pub async fn health(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn doctor(context: &CommandContext) -> Result<()> {
-    let config = context.load_config()?;
+    doctor_with_env(context, &non_empty_env).await
+}
+
+pub(crate) async fn doctor_with_env(
+    context: &CommandContext,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let config = context.load_config_with_env(env_lookup)?;
     let config_path = Config::resolved_path(context.config_path())?;
     let log_directory = log_dir()?;
     let spinner = create_spinner(context.spinner_enabled(), "Running diagnostics...");
 
+    let env_host = env_lookup("AELION_HOST");
+    let env_api_key = env_lookup("AELION_API_KEY");
+    let env_token = env_lookup("AELION_TOKEN");
+
+    let host_override = context.global().host.is_some() || env_host.is_some();
+    let host_source = if context.global().host.is_some() {
+        "command flag (--host)".to_string()
+    } else if env_host.is_some() {
+        "environment (AELION_HOST)".to_string()
+    } else if let Some(profile) = &config.selected_profile {
+        format!("profile '{}'", profile)
+    } else if config_path.exists() {
+        "saved config".to_string()
+    } else {
+        "default fallback".to_string()
+    };
+
+    let auth_source = if env_api_key.is_some() {
+        "environment (AELION_API_KEY)".to_string()
+    } else if env_token.is_some() {
+        "environment (AELION_TOKEN)".to_string()
+    } else if config.is_authenticated() {
+        "secure storage".to_string()
+    } else {
+        "none".to_string()
+    };
+
     let connectivity = check_health_endpoint(&config).await;
-    let auth = check_auth_endpoint(&config).await;
+    let mut auth = check_auth_endpoint(&config).await;
+    auth.auth_source = auth_source;
 
     spinner.finish_and_clear();
 
+    let healthy = connectivity.reachable && (!auth.token_present || auth.valid);
+
     let report = DoctorReport {
+        healthy,
         version: crate::VERSION,
         release: env!("AELION_RELEASE_TYPE"),
         rust: env!("AELION_RUSTC_VERSION"),
         profile: config.selected_profile.clone(),
         host: config.host.clone(),
-        host_override: context.global().host.is_some(),
+        host_override,
+        host_source,
         config_path: config_path.display().to_string(),
         config_exists: config_path.exists(),
         log_dir: log_directory.display().to_string(),
@@ -219,9 +276,34 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
 
     if context.json_output() {
         print_json(&report);
-        return Ok(());
+    } else if !context.quiet() {
+        print_doctor_human(&report);
     }
 
+    if !report.connectivity.reachable {
+        return Err(if report.connectivity.status.is_some() {
+            CliError::Api(format!("Doctor failed: {}", report.connectivity.detail))
+        } else {
+            CliError::Network(format!(
+                "Doctor failed: {} ({})",
+                report.connectivity.detail, report.connectivity.health_url
+            ))
+        });
+    }
+
+    if report.auth.token_present && !report.auth.valid {
+        return Err(match report.auth.http_status {
+            Some(401) => CliError::Auth(format!("Doctor failed: {}", report.auth.status)),
+            Some(403) => CliError::Forbidden(format!("Doctor failed: {}", report.auth.status)),
+            None => CliError::Network(format!("Doctor failed: {}", report.auth.status)),
+            _ => CliError::Api(format!("Doctor failed: {}", report.auth.status)),
+        });
+    }
+
+    Ok(())
+}
+
+fn print_doctor_human(report: &DoctorReport) {
     print_section("Doctor");
     println!();
     println!(
@@ -247,11 +329,11 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
         "  {:<16} {}",
         "Host Source:".bright_black(),
         if report.host_override {
-            "command flag".yellow().to_string()
+            report.host_source.yellow().to_string()
         } else if report.config_exists {
-            "saved config".green().to_string()
+            report.host_source.green().to_string()
         } else {
-            "default fallback".bright_black().to_string()
+            report.host_source.bright_black().to_string()
         }
     );
     println!(
@@ -320,6 +402,11 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
     );
     println!(
         "  {:<16} {}",
+        "Auth Source:".bright_black(),
+        report.auth.auth_source
+    );
+    println!(
+        "  {:<16} {}",
         "Method:".bright_black(),
         report.auth.auth_method
     );
@@ -328,8 +415,6 @@ pub async fn doctor(context: &CommandContext) -> Result<()> {
         println!("  {:<16} {}", "Try:".bright_black(), suggestion);
     }
     println!();
-
-    Ok(())
 }
 
 pub async fn version(context: &CommandContext) -> Result<()> {
@@ -344,6 +429,11 @@ pub async fn version(context: &CommandContext) -> Result<()> {
             "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
             "backend": backend,
         }));
+        return Ok(());
+    }
+
+    if context.quiet() {
+        println!("{}", crate::VERSION);
         return Ok(());
     }
 
@@ -385,7 +475,7 @@ pub async fn version(context: &CommandContext) -> Result<()> {
             println!("  {:<12} {}", "Version:".bright_black(), version);
         }
         if let Some(node_version) = backend.node_version {
-            println!("  {:<12} {}", "Node:".bright_black(), node_version);
+            println!("  {:<12} {}", "Runtime:".bright_black(), node_version);
         }
         if let Some(uptime) = backend.uptime {
             println!("  {:<12} {}", "Uptime:".bright_black(), uptime);
@@ -510,8 +600,11 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
     else {
         return DoctorAuthReport {
             token_present: false,
+            valid: false,
             auth_method: "none".to_string(),
+            auth_source: "none".to_string(),
             status: "No stored access token.".to_string(),
+            http_status: None,
             suggestion: Some("Run aecli login to authenticate.".to_string()),
         };
     };
@@ -522,9 +615,12 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
     let Ok(client) = client else {
         return DoctorAuthReport {
             token_present: true,
+            valid: false,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: "Token found, but auth diagnostics could not create an HTTP client."
                 .to_string(),
+            http_status: None,
             suggestion: Some(
                 "Retry the command after checking local TLS or proxy settings.".to_string(),
             ),
@@ -540,23 +636,32 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
     match request.send().await {
         Ok(response) if response.status().is_success() => DoctorAuthReport {
             token_present: true,
+            valid: true,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: "Stored token is accepted by /api/auth/me.".to_string(),
+            http_status: Some(response.status().as_u16()),
             suggestion: None,
         },
         Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
             DoctorAuthReport {
                 token_present: true,
+                valid: false,
                 auth_method: auth_method_label(config.auth_kind()).to_string(),
+                auth_source: "unknown".to_string(),
                 status: "Stored token was rejected by the backend.".to_string(),
+                http_status: Some(401),
                 suggestion: Some("Run aecli login again to refresh the saved token.".to_string()),
             }
         }
         Ok(response) if response.status() == reqwest::StatusCode::FORBIDDEN => DoctorAuthReport {
             token_present: true,
+            valid: false,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: "Stored credentials authenticated, but the current API key is missing required permissions."
                 .to_string(),
+            http_status: Some(403),
             suggestion: Some(
                 "Generate an API key with broader permissions or use a JWT login."
                     .to_string(),
@@ -564,20 +669,29 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
         },
         Ok(response) => DoctorAuthReport {
             token_present: true,
+            valid: false,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: format!("Auth check returned {}.", response.status()),
+            http_status: Some(response.status().as_u16()),
             suggestion: Some("Check backend auth route availability and logs.".to_string()),
         },
         Err(error) if error.is_connect() || error.is_timeout() => DoctorAuthReport {
             token_present: true,
+            valid: false,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: "Token found, but auth endpoint could not be reached.".to_string(),
+            http_status: None,
             suggestion: Some("Fix connectivity first, then rerun aecli doctor.".to_string()),
         },
         Err(error) => DoctorAuthReport {
             token_present: true,
+            valid: false,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
+            auth_source: "unknown".to_string(),
             status: format!("Auth check failed: {}", redact_secrets(&error.to_string())),
+            http_status: None,
             suggestion: Some(
                 "Re-run with -v for logs and inspect the backend auth route.".to_string(),
             ),

@@ -5,9 +5,12 @@ use crate::types::{
     AelionPluginsResponse, CustomPluginInstallResponse, CustomPluginPrefetchResponse,
     CustomPluginSourcesResponse, PluginPrefetchResponse,
 };
-use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
+use crate::utils::{
+    create_spinner, create_table, print_dry_run, print_info, print_json, print_section,
+    print_success,
+};
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 use serde_json::{json, Value};
 
 pub async fn list(context: &CommandContext) -> Result<()> {
@@ -29,8 +32,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     }
 
     print_section(&format!("Plugin Catalog ({})", response.packages.len()));
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Availability".cyan(),
@@ -73,11 +76,15 @@ pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
     let encoded_pkg = ApiClient::encode_path_segment(package)?;
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "plugins.prefetch",
-            "packageId": package,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would queue prefetch for plugin '{}'", package),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.prefetch",
+                "packageId": package,
+            }),
+        );
         return Ok(());
     }
 
@@ -112,12 +119,16 @@ pub async fn cache_delete(context: &CommandContext, package: &str, version: &str
     let encoded_ver = ApiClient::encode_path_segment(version)?;
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "plugins.cache.delete",
-            "packageId": package,
-            "version": version,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete cached plugin {}@{}", package, version),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.cache.delete",
+                "packageId": package,
+                "version": version,
+            }),
+        );
         return Ok(());
     }
 
@@ -157,12 +168,16 @@ pub async fn cache_clear(context: &CommandContext, package: &str, mode: &str) ->
     }
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "plugins.cache.clear",
-            "packageId": package,
-            "mode": normalized,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would clear {} cache entries for '{}'", normalized, package),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.cache.clear",
+                "packageId": package,
+                "mode": normalized,
+            }),
+        );
         return Ok(());
     }
 
@@ -216,8 +231,8 @@ pub async fn custom_list(context: &CommandContext) -> Result<()> {
         "Custom Plugin Sources ({})",
         response.sources.len()
     ));
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Repo".cyan(),
         "Pinned".cyan(),
@@ -259,11 +274,15 @@ pub async fn custom_prefetch(context: &CommandContext, source_id: &str) -> Resul
     let encoded_src = ApiClient::encode_path_segment(source_id)?;
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "plugins.custom.prefetch",
-            "sourceId": source_id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would prefetch custom plugin source '{}'", source_id),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.custom.prefetch",
+                "sourceId": source_id,
+            }),
+        );
         return Ok(());
     }
 
@@ -302,12 +321,19 @@ pub async fn custom_install(
     let encoded_srv = ApiClient::encode_path_segment(server_id)?;
 
     if context.dry_run() {
-        print_json(&json!({
-            "dryRun": true,
-            "command": "plugins.custom.install",
-            "sourceId": source_id,
-            "serverId": server_id,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would install custom plugin '{}' onto server {}",
+                source_id, server_id
+            ),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.custom.install",
+                "sourceId": source_id,
+                "serverId": server_id,
+            }),
+        );
         return Ok(());
     }
 

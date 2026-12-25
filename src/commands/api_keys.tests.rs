@@ -1,8 +1,8 @@
 use super::{create, list, revoke};
 use crate::cli::{CommandContext, GlobalArgs};
 use crate::commands::test_support::{
-    cleanup_config, dry_run_test_context, init_test_output, save_authenticated_config,
-    success_envelope, test_context,
+    cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
+    save_authenticated_config, success_envelope, test_context,
 };
 use crate::config::AuthKind;
 use crate::error::CliError;
@@ -14,6 +14,17 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn table_context(host: String, config_path: PathBuf) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host: Some(host),
+        config: Some(config_path),
+        json: false,
+        quiet: false,
+        no_color: true,
+        ..Default::default()
+    })
+}
+
+fn quiet_table_context(host: String, config_path: PathBuf) -> CommandContext {
     CommandContext::new(GlobalArgs {
         host: Some(host),
         config: Some(config_path),
@@ -130,7 +141,7 @@ async fn create_posts_default_and_custom_permissions_and_handles_dry_run() {
                 "createdAt": "2026-05-01T10:00:00Z"
             }))),
         )
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -151,16 +162,22 @@ async fn create_posts_default_and_custom_permissions_and_handles_dry_run() {
     let json_ctx = test_context(server.uri(), config_path.clone());
     create(&json_ctx, "Default Key", None, &[]).await.unwrap();
 
-    // Table mode with custom permissions and expiry
+    // Table mode (human) with custom permissions and expiry
     let tbl_ctx = table_context(server.uri(), config_path.clone());
     let custom_perms = vec!["servers.read".to_string(), "nodes.read".to_string()];
     create(&tbl_ctx, "Deploy Bot", Some(30), &custom_perms)
         .await
         .unwrap();
 
+    // Quiet mode prints only the generated key
+    let quiet_ctx = quiet_table_context(server.uri(), config_path.clone());
+    create(&quiet_ctx, "Quiet Bot", None, &custom_perms)
+        .await
+        .unwrap();
+
     // Verify exact request payloads sent to the mock server
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
 
     let first_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(first_body["name"], "Default Key");
@@ -255,16 +272,22 @@ async fn revoke_deletes_key_encodes_special_chars_and_blocks_path_traversal() {
     );
 
     let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
-    revoke(&dry_ctx, "key_1").await.unwrap();
+    revoke(&dry_ctx, "key_1", false).await.unwrap();
 
-    let json_ctx = test_context(server.uri(), config_path.clone());
-    revoke(&json_ctx, "key_1").await.unwrap();
+    // Without --yes or --force in non-interactive / JSON mode, revoke MUST fail loudly!
+    let unconfirmed_ctx = test_context(server.uri(), config_path.clone());
+    let confirm_err = revoke(&unconfirmed_ctx, "key_1", false).await.unwrap_err();
+    assert!(matches!(confirm_err, CliError::Config(_)));
+    assert!(confirm_err.to_string().contains("--yes or --force"));
+
+    let json_ctx = confirmed_test_context(server.uri(), config_path.clone());
+    revoke(&json_ctx, "key_1", false).await.unwrap();
 
     let tbl_ctx = table_context(server.uri(), config_path.clone());
-    revoke(&tbl_ctx, "key_1").await.unwrap();
+    revoke(&tbl_ctx, "key_1", true).await.unwrap();
 
     // Query/fragment characters are percent-encoded inside a single path segment
-    revoke(&json_ctx, "key?admin=1#frag").await.unwrap();
+    revoke(&json_ctx, "key?admin=1#frag", false).await.unwrap();
 
     // Path traversal and malformed IDs are rejected before any HTTP request is issued
     for bad_id in [
@@ -279,7 +302,7 @@ async fn revoke_deletes_key_encodes_special_chars_and_blocks_path_traversal() {
         "key\0id",
         "key\nid",
     ] {
-        let err = revoke(&json_ctx, bad_id).await.unwrap_err();
+        let err = revoke(&json_ctx, bad_id, true).await.unwrap_err();
         assert!(
             matches!(err, CliError::Config(_)),
             "expected Config error for {:?}, got {:?}",
@@ -306,7 +329,7 @@ async fn api_keys_handles_unauthenticated_and_http_errors_without_leaking_tokens
         Err(CliError::Auth(_))
     ));
     assert!(matches!(
-        revoke(&unauth_ctx, "key_1").await,
+        revoke(&unauth_ctx, "key_1", true).await,
         Err(CliError::Auth(_))
     ));
 
@@ -362,15 +385,19 @@ async fn api_keys_handles_unauthenticated_and_http_errors_without_leaking_tokens
             AuthKind::Jwt,
             secret_token,
         );
-        let err_ctx = test_context(err_server.uri(), config_path.clone());
+        let err_ctx = confirmed_test_context(err_server.uri(), config_path.clone());
 
         for err in [
             list(&err_ctx).await.unwrap_err(),
             create(&err_ctx, "Key", None, &[]).await.unwrap_err(),
-            revoke(&err_ctx, "key_1").await.unwrap_err(),
+            revoke(&err_ctx, "key_1", true).await.unwrap_err(),
         ] {
             if expect_auth {
                 assert!(matches!(err, CliError::Auth(_)), "got {:?}", err);
+            } else if status_code == 403 {
+                assert!(matches!(err, CliError::Forbidden(_)), "got {:?}", err);
+            } else if status_code == 404 {
+                assert!(matches!(err, CliError::NotFound(_)), "got {:?}", err);
             } else {
                 assert!(matches!(err, CliError::Api(_)), "got {:?}", err);
             }

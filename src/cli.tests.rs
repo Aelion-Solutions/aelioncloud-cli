@@ -1,10 +1,10 @@
 use super::{
-    non_empty_env, AeroCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli,
-    CommandContext, Commands, ConsoleCommands, ContextCommands, CustomPluginsCommands,
-    FilesCommands, GlobalArgs, GroupsCommands, LoginArgs, LogsCommands, MaintenanceCommands,
-    NodesCommands, PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands,
-    SessionsCommands, SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands,
-    UpdateArgs, UsersCommands,
+    non_empty_env, spinner_enabled_for, AeroCommands, ApiKeyCommands, AuditCommands,
+    BackupsCommands, Cli, CommandContext, Commands, CompletionsArgs, ConsoleCommands,
+    ContextCommands, CustomPluginsCommands, FilesCommands, GlobalArgs, GroupsCommands, LoginArgs,
+    LogsCommands, MaintenanceCommands, NodesCommands, PluginCacheCommands, PluginsCommands,
+    ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands, SetupCommands,
+    SetupCompleteArgs, TemplatesCommands, UpdateArgs, UsersCommands,
 };
 use crate::config::{AuthKind, Config};
 use clap::Parser;
@@ -263,7 +263,23 @@ fn parse_all_command_groups_and_aliases() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "maintenance", "cleanup"]).command,
-        Commands::Maintenance(MaintenanceCommands::Cleanup)
+        Commands::Maintenance(MaintenanceCommands::Cleanup { force: false })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "maintenance", "cleanup", "--force"]).command,
+        Commands::Maintenance(MaintenanceCommands::Cleanup { force: true })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "completions", "bash"]).command,
+        Commands::Completions(CompletionsArgs {
+            shell: clap_complete::Shell::Bash
+        })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "completions", "powershell"]).command,
+        Commands::Completions(CompletionsArgs {
+            shell: clap_complete::Shell::PowerShell
+        })
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "status"]).command,
@@ -436,6 +452,75 @@ fn command_context_exposes_global_preferences() {
     assert!(context.skip_confirmations());
     assert!(context.global().json);
     assert!(context.config_path().is_none());
+
+    assert!(spinner_enabled_for(false, false, true));
+    assert!(!spinner_enabled_for(true, false, true));
+    assert!(!spinner_enabled_for(false, true, true));
+    assert!(!spinner_enabled_for(false, false, false));
+}
+
+#[test]
+fn parse_context_flag_alias_singular_command_aliases_and_after_help() {
+    let cli = Cli::parse_from(["aecli", "--context", "prod", "server", "ls"]);
+    assert_eq!(cli.global.profile.as_deref(), Some("prod"));
+    assert!(matches!(
+        cli.command,
+        Commands::Servers(ServersCommands::List(_))
+    ));
+
+    assert!(matches!(
+        Cli::parse_from(["aecli", "ctx", "ls"]).command,
+        Commands::Context(ContextCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "node", "ls"]).command,
+        Commands::Nodes(NodesCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "group", "ls"]).command,
+        Commands::Groups(GroupsCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "template", "ls"]).command,
+        Commands::Templates(TemplatesCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "backup", "ls", "--server", "srv_1"]).command,
+        Commands::Backups(BackupsCommands::List { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugin", "ls"]).command,
+        Commands::Plugins(PluginsCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "user", "ls"]).command,
+        Commands::Users(UsersCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "session", "ls"]).command,
+        Commands::Sessions(SessionsCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "api-key", "revoke", "k_1", "--force"]).command,
+        Commands::ApiKeys(ApiKeyCommands::Revoke { ref id, force: true }) if id == "k_1"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "file", "ls", "--server", "srv_1"]).command,
+        Commands::Files(FilesCommands::List { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "setting", "ls"]).command,
+        Commands::Settings(SettingsCommands::List { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "log", "system"]).command,
+        Commands::Logs(LogsCommands::System { .. })
+    ));
+
+    use clap::CommandFactory;
+    let help = Cli::command().render_long_help().to_string();
+    assert!(help.contains("Examples:"));
+    assert!(help.contains("completions"));
 }
 
 #[test]
@@ -699,11 +784,19 @@ fn parse_defaults_aliases_hyphen_values_and_subcommands() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "sessions", "revoke", "s_1"]).command,
-        Commands::Sessions(SessionsCommands::Revoke { ref id }) if id == "s_1"
+        Commands::Sessions(SessionsCommands::Revoke { ref id, force: false }) if id == "s_1"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "sessions", "revoke", "s_1", "--force"]).command,
+        Commands::Sessions(SessionsCommands::Revoke { ref id, force: true }) if id == "s_1"
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "sessions", "revoke-all"]).command,
-        Commands::Sessions(SessionsCommands::RevokeAll)
+        Commands::Sessions(SessionsCommands::RevokeAll { force: false })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "sessions", "revoke-all", "-f"]).command,
+        Commands::Sessions(SessionsCommands::RevokeAll { force: true })
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "users", "ls"]).command,

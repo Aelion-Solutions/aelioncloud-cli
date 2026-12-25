@@ -1,7 +1,10 @@
 use chrono::{DateTime, Local};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+use prettytable::format::{FormatBuilder, LinePosition, LineSeparator};
+use prettytable::Table;
 use serde::Serialize;
+use std::io::IsTerminal;
 use std::sync::OnceLock;
 
 use crate::cli::{CommandContext, GlobalArgs};
@@ -16,15 +19,158 @@ pub struct OutputOptions {
 
 static OUTPUT_OPTIONS: OnceLock<OutputOptions> = OnceLock::new();
 
+pub(crate) fn should_enable_color(
+    no_color_flag: bool,
+    json: bool,
+    no_color_env: Option<&str>,
+    stdout_is_tty: bool,
+) -> bool {
+    if no_color_flag || json || !stdout_is_tty {
+        return false;
+    }
+    if no_color_env.is_some_and(|value| !value.is_empty()) {
+        return false;
+    }
+    true
+}
+
 pub fn init_output(args: GlobalArgs) {
+    let no_color_env = std::env::var("NO_COLOR").ok();
+    let color = should_enable_color(
+        args.no_color,
+        args.json,
+        no_color_env.as_deref(),
+        std::io::stdout().is_terminal(),
+    );
     let options = OutputOptions {
         quiet: args.quiet,
         json: args.json,
-        color: !args.no_color,
+        color,
     };
 
-    let _ = OUTPUT_OPTIONS.set(options.clone());
-    colored::control::set_override(options.color);
+    let _ = OUTPUT_OPTIONS.set(options);
+    if !color {
+        colored::control::set_override(false);
+    } else {
+        colored::control::unset_override();
+    }
+}
+
+pub fn create_table() -> Table {
+    let mut table = Table::new();
+    let format = FormatBuilder::new()
+        .column_separator(' ')
+        .borders(' ')
+        .separators(
+            &[LinePosition::Title],
+            LineSeparator::new('-', ' ', ' ', ' '),
+        )
+        .padding(0, 2)
+        .build();
+    table.set_format(format);
+    table
+}
+
+pub fn confirm_destructive(
+    context: &CommandContext,
+    force: bool,
+    prompt: impl Into<String>,
+) -> Result<bool> {
+    confirm_action(context, force, prompt, false)
+}
+
+pub fn confirm_action(
+    context: &CommandContext,
+    force: bool,
+    prompt: impl Into<String>,
+    default_val: bool,
+) -> Result<bool> {
+    confirm_action_with(
+        context,
+        force,
+        prompt.into(),
+        default_val,
+        std::io::stdin().is_terminal(),
+        |msg, default_choice| {
+            dialoguer::Confirm::new()
+                .with_prompt(msg)
+                .default(default_choice)
+                .interact()
+                .map_err(|err| {
+                    CliError::Config(format!(
+                        "Confirmation prompt failed (re-run with --yes or --force in non-interactive shells): {}",
+                        err
+                    ))
+                })
+        },
+    )
+}
+
+pub(crate) fn confirm_action_with<F>(
+    context: &CommandContext,
+    force: bool,
+    prompt: String,
+    default_val: bool,
+    stdin_is_tty: bool,
+    prompt_fn: F,
+) -> Result<bool>
+where
+    F: FnOnce(&str, bool) -> Result<bool>,
+{
+    if force || context.skip_confirmations() {
+        return Ok(true);
+    }
+    if !stdin_is_tty || context.json_output() {
+        return Err(CliError::Config(
+            "Confirmation required in non-interactive or --json mode. Re-run with --yes or --force."
+                .to_string(),
+        ));
+    }
+    prompt_fn(&prompt, default_val)
+}
+
+pub fn print_dry_run(context: &CommandContext, summary: &str, payload: &serde_json::Value) {
+    print_dry_run_with(output_options(), context, summary, payload);
+}
+
+pub(crate) fn print_dry_run_with(
+    options: &OutputOptions,
+    context: &CommandContext,
+    summary: &str,
+    payload: &serde_json::Value,
+) {
+    if context.json_output() {
+        print_json(payload);
+        return;
+    }
+    if context.quiet() || options.quiet {
+        return;
+    }
+    println!("{} {}", label_dry_run(), summary);
+    if let Some(obj) = payload.as_object() {
+        for (key, value) in obj {
+            if key == "dryRun" || key == "command" || value.is_null() {
+                continue;
+            }
+            let rendered = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            println!("  {:<16} {}", format!("{}:", key).bright_black(), rendered);
+        }
+    }
+}
+
+pub fn print_warn(msg: &str) {
+    print_warn_with(output_options(), msg);
+}
+
+pub(crate) fn print_warn_with(options: &OutputOptions, msg: &str) {
+    if !options.quiet && !options.json {
+        eprintln!("{} {}", label_warn(), redact_secrets(msg));
+    }
 }
 
 pub fn output_options() -> &'static OutputOptions {
@@ -72,20 +218,6 @@ pub fn print_json<T: Serialize>(value: &T) {
     }
 }
 
-pub fn print_not_implemented(command: &str) {
-    print_not_implemented_with(output_options(), command);
-}
-
-pub(crate) fn print_not_implemented_with(options: &OutputOptions, command: &str) {
-    if !options.quiet {
-        eprintln!(
-            "{} {} is scaffolded, but the API workflow is not implemented yet.",
-            label_warn(),
-            command
-        );
-    }
-}
-
 pub fn scaffold_payload(command: &str, details: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "status": "scaffolded",
@@ -98,19 +230,23 @@ pub fn not_implemented(
     context: &CommandContext,
     command: &str,
     details: serde_json::Value,
+    message: Option<&str>,
 ) -> Result<()> {
+    let resolved_message = message.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "{} is scaffolded, but the API workflow is not implemented yet.",
+            command
+        )
+    });
     let payload = scaffold_payload(command, details);
 
     if context.json_output() {
         print_json(&payload);
-    } else {
-        print_not_implemented(command);
+    } else if !context.quiet() {
+        print_warn(&resolved_message);
     }
 
-    Err(CliError::NotImplemented(format!(
-        "{} is scaffolded, but the API workflow is not implemented yet.",
-        command
-    )))
+    Err(CliError::NotImplemented(resolved_message))
 }
 
 #[cfg(test)]
@@ -128,7 +264,7 @@ pub fn dry_run_or_not_implemented(
         return Ok(());
     }
 
-    not_implemented(context, command, details)
+    not_implemented(context, command, details, None)
 }
 
 pub fn format_status(status: &str) -> String {
@@ -230,6 +366,10 @@ fn label_info() -> colored::ColoredString {
 
 fn label_warn() -> colored::ColoredString {
     "warn".yellow().bold()
+}
+
+fn label_dry_run() -> colored::ColoredString {
+    "dry-run".yellow().bold()
 }
 
 fn label_wait() -> colored::ColoredString {

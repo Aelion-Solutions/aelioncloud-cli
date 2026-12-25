@@ -5,6 +5,9 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PLAINTEXT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 use winapi::um::dpapi::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
@@ -27,6 +30,8 @@ pub struct SecureStorage {
     legacy_access_entry: Option<Entry>,
     #[cfg(all(not(windows), not(test)))]
     legacy_refresh_entry: Option<Entry>,
+    #[cfg(all(not(windows), not(test)))]
+    keyring_init_error: Option<String>,
     access_path: std::result::Result<PathBuf, String>,
     refresh_path: std::result::Result<PathBuf, String>,
 }
@@ -77,16 +82,29 @@ impl SecureStorage {
 
         #[cfg(all(not(windows), not(test)))]
         {
-            let access_entry = Entry::new(
+            let mut keyring_init_error: Option<String> = None;
+            let access_entry = match Entry::new(
                 SERVICE_NAME,
                 &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX),
-            )
-            .ok();
-            let refresh_entry = Entry::new(
+            ) {
+                Ok(entry) => Some(entry),
+                Err(err) => {
+                    keyring_init_error = Some(err.to_string());
+                    None
+                }
+            };
+            let refresh_entry = match Entry::new(
                 SERVICE_NAME,
                 &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX),
-            )
-            .ok();
+            ) {
+                Ok(entry) => Some(entry),
+                Err(err) => {
+                    if keyring_init_error.is_none() {
+                        keyring_init_error = Some(err.to_string());
+                    }
+                    None
+                }
+            };
             let legacy_access_entry = Entry::new(
                 SERVICE_NAME,
                 &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
@@ -103,6 +121,7 @@ impl SecureStorage {
                 refresh_entry,
                 legacy_access_entry,
                 legacy_refresh_entry,
+                keyring_init_error,
                 access_path: Ok(
                     base_path.join(format!("{}-{}.secret", storage_key, ACCESS_TOKEN_SUFFIX))
                 ),
@@ -121,6 +140,7 @@ impl SecureStorage {
                 refresh_entry: None,
                 legacy_access_entry: None,
                 legacy_refresh_entry: None,
+                keyring_init_error: None,
                 access_path: Err(message.clone()),
                 refresh_path: Err(message),
             }
@@ -255,6 +275,7 @@ impl SecureStorage {
         fallback_path: &Path,
         label: &str,
     ) -> Result<Option<String>> {
+        let mut fallback_reason: Option<String> = self.keyring_init_error.clone();
         if let Some(primary) = entry {
             match primary.get_password() {
                 Ok(value) => {
@@ -268,16 +289,21 @@ impl SecureStorage {
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "OS keyring unavailable while reading {}; falling back to 0600 file store",
-                        label
-                    );
+                    fallback_reason = Some(err.to_string());
                 }
             }
         }
 
-        self.read_unix_file_secret(fallback_path, label)
+        let secret = self.read_unix_file_secret(fallback_path, label)?;
+        if secret.is_some() {
+            warn_plaintext_fallback_once(
+                "reading",
+                label,
+                fallback_path,
+                fallback_reason.as_deref(),
+            );
+        }
+        Ok(secret)
     }
 
     #[cfg(all(not(windows), not(test)))]
@@ -291,6 +317,7 @@ impl SecureStorage {
     ) -> Result<()> {
         match value {
             Some(secret) => {
+                let mut fallback_reason: Option<String> = self.keyring_init_error.clone();
                 if let Some(primary) = entry {
                     match primary.set_password(secret) {
                         Ok(()) => {
@@ -301,16 +328,19 @@ impl SecureStorage {
                             return Ok(());
                         }
                         Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                "OS keyring unavailable while storing {}; falling back to 0600 file store",
-                                label
-                            );
+                            fallback_reason = Some(err.to_string());
                         }
                     }
                 }
 
-                self.write_unix_file_secret(fallback_path, Some(secret), label)
+                self.write_unix_file_secret(fallback_path, Some(secret), label)?;
+                warn_plaintext_fallback_once(
+                    "storing",
+                    label,
+                    fallback_path,
+                    fallback_reason.as_deref(),
+                );
+                Ok(())
             }
             None => {
                 if let Some(primary) = entry {
@@ -441,6 +471,40 @@ fn storage_err(action: &str, label: &str, prep: &str, err: impl fmt::Display) ->
         "{} {} {} secure storage: {}",
         action, label, prep, err
     ))
+}
+
+pub(crate) fn format_plaintext_fallback_warning(
+    action: &str,
+    label: &str,
+    fallback_path: &Path,
+    reason: Option<&str>,
+) -> String {
+    let reason_detail = reason
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" ({})", r))
+        .unwrap_or_default();
+    format!(
+        "OS keyring unavailable while {} {}{}; falling back to plaintext 0600 file '{}'. Configure a system keyring or use AELION_API_KEY/AELION_TOKEN to avoid on-disk credentials.",
+        action,
+        label,
+        reason_detail,
+        fallback_path.display()
+    )
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn warn_plaintext_fallback_once(
+    action: &str,
+    label: &str,
+    fallback_path: &Path,
+    reason: Option<&str>,
+) {
+    let message = format_plaintext_fallback_warning(action, label, fallback_path, reason);
+    tracing::warn!(path = %fallback_path.display(), "{}", message);
+    if !PLAINTEXT_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("warn: {}", message);
+    }
 }
 
 fn normalize_secret(value: Option<&str>) -> Option<&str> {

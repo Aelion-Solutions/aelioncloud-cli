@@ -635,11 +635,11 @@ async fn nodes_validation_url_encoding_and_http_errors() {
     }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         token(&ctx, tricky_id).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::Forbidden(_)
     ));
     assert!(matches!(
         health(&ctx, tricky_id, true).await.unwrap_err(),

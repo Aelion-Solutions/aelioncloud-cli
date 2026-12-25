@@ -367,6 +367,10 @@ async fn users_get_blocks_path_traversal_encodes_id_and_handles_errors() {
         ] {
             if expect_auth {
                 assert!(matches!(err, CliError::Auth(_)));
+            } else if status_code == 403 {
+                assert!(matches!(err, CliError::Forbidden(_)));
+            } else if status_code == 404 {
+                assert!(matches!(err, CliError::NotFound(_)));
             } else {
                 assert!(matches!(err, CliError::Api(_)));
             }

@@ -86,7 +86,7 @@ async fn cleanup_posts_cleanup_request_to_stub_server() {
         );
 
         let context = confirmed_test_context(base_url.clone(), config_path.clone());
-        cleanup(&context).await.unwrap();
+        cleanup(&context, false).await.unwrap();
 
         cleanup_config(config_path.as_path());
         return;
@@ -114,7 +114,7 @@ async fn cleanup_posts_cleanup_request_to_stub_server() {
     );
 
     let context = confirmed_test_context(server.uri(), config_path.clone());
-    cleanup(&context).await.unwrap();
+    cleanup(&context, false).await.unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -164,11 +164,18 @@ async fn maintenance_table_mode_empty_jobs_dry_run_and_fallback_message_work() {
 
     // Dry run sends zero HTTP requests
     let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
-    cleanup(&dry_ctx).await.unwrap();
+    cleanup(&dry_ctx, false).await.unwrap();
+
+    // Non-interactive cleanup without --yes or --force fails loudly
+    let unconfirmed_ctx = test_context(server.uri(), config_path.clone());
+    assert!(matches!(
+        cleanup(&unconfirmed_ctx, false).await.unwrap_err(),
+        CliError::Config(_)
+    ));
 
     let tbl_ctx = table_context(server.uri(), config_path.clone(), true);
     jobs(&tbl_ctx).await.unwrap();
-    cleanup(&tbl_ctx).await.unwrap();
+    cleanup(&tbl_ctx, true).await.unwrap();
 
     // Cleanup with explicit message in table mode + empty jobs list
     let server2 = MockServer::start().await;
@@ -201,9 +208,12 @@ async fn maintenance_table_mode_empty_jobs_dry_run_and_fallback_message_work() {
     jobs(&test_context(server2.uri(), config_path.clone()))
         .await
         .unwrap();
-    cleanup(&table_context(server2.uri(), config_path.clone(), true))
-        .await
-        .unwrap();
+    cleanup(
+        &table_context(server2.uri(), config_path.clone(), true),
+        true,
+    )
+    .await
+    .unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -217,7 +227,10 @@ async fn maintenance_handles_unauthenticated_and_http_errors() {
 
     let unauth_ctx = confirmed_test_context(server.uri(), config_path.clone());
     assert!(matches!(jobs(&unauth_ctx).await, Err(CliError::Auth(_))));
-    assert!(matches!(cleanup(&unauth_ctx).await, Err(CliError::Auth(_))));
+    assert!(matches!(
+        cleanup(&unauth_ctx, true).await,
+        Err(CliError::Auth(_))
+    ));
 
     Mock::given(method("GET"))
         .and(path("/api/jobs"))
@@ -247,7 +260,7 @@ async fn maintenance_handles_unauthenticated_and_http_errors() {
     assert!(err.to_string().contains("jobs.read"));
     assert!(!err.to_string().contains("maint-secret-token"));
 
-    let err = cleanup(&ctx).await.unwrap_err();
+    let err = cleanup(&ctx, true).await.unwrap_err();
     assert!(err.to_string().contains("Worker unavailable"));
     assert!(!err.to_string().contains("maint-secret-token"));
 

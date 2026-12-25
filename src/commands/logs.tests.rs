@@ -64,7 +64,7 @@ async fn server_logs_fetches_snapshot_in_json_and_human_modes_with_all_levels() 
                 "hasMore": true
             }))),
         )
-        .expect(2)
+        .expect(3)
         .mount(&mock_server)
         .await;
 
@@ -79,6 +79,7 @@ async fn server_logs_fetches_snapshot_in_json_and_human_modes_with_all_levels() 
 
     let json_ctx = test_context(mock_server.uri(), config_path.clone());
     server(&json_ctx, "srv_1", 50, false).await.unwrap();
+    server(&json_ctx, "srv_1", 50, true).await.unwrap();
 
     let human_ctx = human_context(mock_server.uri(), config_path.clone());
     server(&human_ctx, "srv_1", 50, true).await.unwrap();
@@ -276,6 +277,16 @@ async fn logs_propagate_http_error_statuses_and_empty_body() {
             assert!(
                 matches!(err, CliError::Auth(_)),
                 "expected Auth error for {status_code}, got {err:?}"
+            );
+        } else if status_code == 403 {
+            assert!(
+                matches!(err, CliError::Forbidden(_)),
+                "expected Forbidden error for 403, got {err:?}"
+            );
+        } else if status_code == 404 {
+            assert!(
+                matches!(err, CliError::NotFound(_)),
+                "expected NotFound error for 404, got {err:?}"
             );
         } else {
             assert!(

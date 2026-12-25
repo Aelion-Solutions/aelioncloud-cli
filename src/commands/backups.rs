@@ -3,12 +3,11 @@ use crate::cli::{BackupCreateArgs, BackupRestoreArgs, CommandContext};
 use crate::error::{CliError, Result};
 use crate::types::ServerBackup;
 use crate::utils::{
-    create_spinner, format_bytes, format_date, format_status, print_info, print_json,
-    print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_bytes, format_date, format_status,
+    print_dry_run, print_info, print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -70,8 +69,8 @@ pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
 
     print_section(&format!("Backups for {} ({})", server_id, backups.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "Snapshot ID".cyan(),
         "Status".cyan(),
         "Size".cyan(),
@@ -82,7 +81,7 @@ pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
     for backup in backups {
         let snap_id = backup.snapshot_id.as_deref().unwrap_or(&backup.id);
         table.add_row(row![
-            truncate(snap_id, 24),
+            snap_id,
             format_status(backup.status.as_deref().unwrap_or("completed")),
             backup
                 .size
@@ -114,12 +113,16 @@ pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result
     });
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "backups.create",
-            "serverId": args.server,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create backup snapshot for server {}", args.server),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "backups.create",
+                "serverId": args.server,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -163,28 +166,33 @@ pub async fn restore(context: &CommandContext, args: &BackupRestoreArgs) -> Resu
     });
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "backups.restore",
-            "serverId": args.server,
-            "snapshotId": args.snapshot_id,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would restore snapshot {} onto server {}",
+                args.snapshot_id, args.server
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "backups.restore",
+                "serverId": args.server,
+                "snapshotId": args.snapshot_id,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
-    if !args.force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Restore snapshot {} onto server {}?",
-                args.snapshot_id, args.server
-            ))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        args.force,
+        format!(
+            "Restore snapshot {} onto server {}?",
+            args.snapshot_id, args.server
+        ),
+    )? {
+        print_info("Restore cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -235,27 +243,29 @@ pub async fn delete(
     let encoded_snapshot = ApiClient::encode_path_segment(snapshot_id)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "backups.delete",
-            "serverId": server_id,
-            "snapshotId": snapshot_id,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would delete snapshot {} from server {}",
+                snapshot_id, server_id
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "backups.delete",
+                "serverId": server_id,
+                "snapshotId": snapshot_id,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Delete snapshot {} from server {}?",
-                snapshot_id, server_id
-            ))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Delete snapshot {} from server {}?", snapshot_id, server_id),
+    )? {
+        print_info("Deletion cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;

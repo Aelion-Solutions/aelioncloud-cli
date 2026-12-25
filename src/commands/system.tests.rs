@@ -1,7 +1,7 @@
 use super::{
     auth_method_label, check_auth_endpoint_with_timeout, check_health_endpoint_with_timeout,
-    collect_backend_version_info, decode_public_health, doctor, format_status_label, format_uptime,
-    health, normalize_status_label, status, version,
+    collect_backend_version_info, decode_public_health, doctor, doctor_with_env,
+    format_status_label, format_uptime, health, normalize_status_label, status, version,
 };
 use crate::cli::{CommandContext, GlobalArgs};
 use crate::commands::test_support::{
@@ -73,7 +73,7 @@ async fn status_uses_detailed_health_when_authenticated_in_json_and_human_modes(
             ResponseTemplate::new(200)
                 .set_body_json(success_envelope(detailed_health_fixture(true))),
         )
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -91,6 +91,16 @@ async fn status_uses_detailed_health_when_authenticated_in_json_and_human_modes(
 
     let human_ctx = human_context(Some(server.uri()), config_path.clone());
     status(&human_ctx).await.unwrap();
+
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(config_path.clone()),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    status(&quiet_ctx).await.unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -149,7 +159,7 @@ async fn status_falls_back_to_public_health_when_unauthenticated_or_detailed_fai
     Mock::given(method("GET"))
         .and(path("/api/health"))
         .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
 
@@ -158,8 +168,18 @@ async fn status_falls_back_to_public_health_when_unauthenticated_or_detailed_fai
     let json_ctx = test_context(server.uri(), unauth_config.clone());
     status(&json_ctx).await.unwrap();
 
-    let human_ctx = human_context(Some(server.uri()), unauth_config);
+    let human_ctx = human_context(Some(server.uri()), unauth_config.clone());
     status(&human_ctx).await.unwrap();
+
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(unauth_config),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    status(&quiet_ctx).await.unwrap();
 
     // Authenticated user whose detailed health fails falls back to public /api/health
     let auth_config = temp_dir.path().join("auth.json");
@@ -205,7 +225,7 @@ async fn health_succeeds_in_json_and_human_modes() {
     Mock::given(method("GET"))
         .and(path("/api/health"))
         .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ready")))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -215,8 +235,18 @@ async fn health_succeeds_in_json_and_human_modes() {
     let json_ctx = test_context(server.uri(), config_path.clone());
     health(&json_ctx).await.unwrap();
 
-    let human_ctx = human_context(Some(server.uri()), config_path);
+    let human_ctx = human_context(Some(server.uri()), config_path.clone());
     health(&human_ctx).await.unwrap();
+
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(config_path),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    health(&quiet_ctx).await.unwrap();
 }
 
 #[tokio::test]
@@ -259,13 +289,159 @@ async fn doctor_runs_full_diagnostics_for_saved_config_override_profile_and_unau
     let unauth_ctx = human_context(Some(server.uri()), unauth_path);
     doctor(&unauth_ctx).await.unwrap();
 
-    // 4. Unreachable host in human mode (exercises reachable=false, suggestion, no HTTP status)
+    // 4. Unreachable host in human mode returns Network error (exit code 5)
     let dead_url = unused_local_url();
     let dead_path = temp_dir.path().join("dead.json");
     let dead_ctx = human_context(Some(dead_url), dead_path);
-    doctor(&dead_ctx).await.unwrap();
+    let dead_err = doctor(&dead_ctx).await.unwrap_err();
+    assert!(matches!(dead_err, CliError::Network(_)));
+    assert_eq!(dead_err.exit_code_u8(), 5);
 
     cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn doctor_detects_env_overrides_and_exits_nonzero_when_unhealthy() {
+    init_test_output();
+    let temp_dir = tempdir().unwrap();
+
+    // 1. Healthy server reached via AELION_HOST + AELION_API_KEY env vars
+    let ok_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&ok_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("x-api-key", "ael_env_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&ok_server)
+        .await;
+
+    let env_ctx = human_context(None, temp_dir.path().join("env.json"));
+    let ok_uri = ok_server.uri();
+    doctor_with_env(&env_ctx, &|key| match key {
+        "AELION_HOST" => Some(ok_uri.clone()),
+        "AELION_API_KEY" => Some("ael_env_key".to_string()),
+        _ => None,
+    })
+    .await
+    .unwrap();
+
+    // 2. Rejected AELION_TOKEN (401) -> returns Auth error (exit code 3)
+    let bad_auth_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&bad_auth_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .and(header("authorization", "Bearer expired-env-jwt"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&bad_auth_server)
+        .await;
+
+    let bad_auth_uri = bad_auth_server.uri();
+    let auth_err = doctor_with_env(&env_ctx, &|key| match key {
+        "AELION_HOST" => Some(bad_auth_uri.clone()),
+        "AELION_TOKEN" => Some("expired-env-jwt".to_string()),
+        _ => None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(auth_err, CliError::Auth(_)));
+    assert_eq!(auth_err.exit_code_u8(), 3);
+
+    // 3. Forbidden API key (403) -> returns Forbidden error (exit code 3)
+    let forb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&forb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&forb_server)
+        .await;
+    let forb_uri = forb_server.uri();
+    let forb_err = doctor_with_env(&env_ctx, &|key| match key {
+        "AELION_HOST" => Some(forb_uri.clone()),
+        "AELION_API_KEY" => Some("ael_limited".to_string()),
+        _ => None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(forb_err, CliError::Forbidden(_)));
+    assert_eq!(forb_err.exit_code_u8(), 3);
+
+    // 4. Unhealthy HTTP 503 on /api/health -> returns Api error (exit code 1)
+    let unhealthy_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&unhealthy_server)
+        .await;
+    let unhealthy_ctx = CommandContext::new(GlobalArgs {
+        host: Some(unhealthy_server.uri()),
+        config: Some(temp_dir.path().join("unhealthy.json")),
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    let un_err = doctor(&unhealthy_ctx).await.unwrap_err();
+    assert!(matches!(un_err, CliError::Api(_)));
+    assert_eq!(un_err.exit_code_u8(), 1);
+
+    // 5. Healthy /api/health + 500 on /api/auth/me -> returns Api error (exit code 1)
+    let auth500_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&auth500_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&auth500_server)
+        .await;
+    let auth500_uri = auth500_server.uri();
+    let err500 = doctor_with_env(&env_ctx, &|key| match key {
+        "AELION_HOST" => Some(auth500_uri.clone()),
+        "AELION_TOKEN" => Some("some-jwt".to_string()),
+        _ => None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err500, CliError::Api(_)));
+    assert_eq!(err500.exit_code_u8(), 1);
+
+    // 6. Healthy /api/health + blocked cross-origin redirect on /api/auth/me -> returns Network error (exit code 5)
+    let authnet_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&authnet_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", "https://external.example.com/"),
+        )
+        .mount(&authnet_server)
+        .await;
+    let authnet_uri = authnet_server.uri();
+    let errnet = doctor_with_env(&env_ctx, &|key| match key {
+        "AELION_HOST" => Some(authnet_uri.clone()),
+        "AELION_TOKEN" => Some("some-jwt".to_string()),
+        _ => None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(errnet, CliError::Network(_)));
+    assert_eq!(errnet.exit_code_u8(), 5);
 }
 
 #[tokio::test]
@@ -441,6 +617,15 @@ async fn version_collects_full_backend_info_and_handles_envelopes_and_fallbacks(
     version(&json_ctx).await.unwrap();
     let human_ctx = human_context(Some(full_server.uri()), full_cfg.clone());
     version(&human_ctx).await.unwrap();
+    let quiet_ctx = CommandContext::new(GlobalArgs {
+        host: Some(full_server.uri()),
+        config: Some(full_cfg.clone()),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    version(&quiet_ctx).await.unwrap();
     cleanup_config(full_cfg.as_path());
 
     // 2. Disconnected database in detailed health

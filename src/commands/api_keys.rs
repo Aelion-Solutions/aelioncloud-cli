@@ -3,11 +3,12 @@ use crate::cli::CommandContext;
 use crate::error::{CliError, Result};
 use crate::types::{ApiKeyInfo, CreateApiKeyRequest, CreatedApiKeyInfo};
 use crate::utils::{
-    create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_date, print_dry_run, print_info,
+    print_json, print_section, print_success, truncate,
 };
 use chrono::{Duration, Utc};
 use colored::Colorize;
-use prettytable::{row, Table};
+use prettytable::row;
 
 const DEFAULT_CLI_API_KEY_PERMISSIONS: &[&str] = &[
     "servers.read",
@@ -38,8 +39,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("API Keys ({})", keys.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Prefix".cyan(),
@@ -50,7 +51,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     for key in keys {
         table.add_row(row![
-            truncate(&key.id, 8).bright_black(),
+            key.id.bright_black(),
             key.name,
             key.key_prefix.bright_black(),
             if key.permissions.is_empty() {
@@ -115,13 +116,17 @@ pub async fn create(
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "api-keys.create",
-            "name": name,
-            "permissions": permissions,
-            "expiresAt": expires_at,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create API key '{}'", name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "api-keys.create",
+                "name": name,
+                "permissions": permissions,
+                "expiresAt": expires_at,
+            }),
+        );
         return Ok(());
     }
 
@@ -143,6 +148,11 @@ pub async fn create(
         return Ok(());
     }
 
+    if context.quiet() {
+        println!("{}", key.key);
+        return Ok(());
+    }
+
     print_success("API key created successfully");
     println!();
     println!("  {:<14} {}", "Name:".bright_black(), key.name.bold());
@@ -161,15 +171,28 @@ pub async fn create(
     Ok(())
 }
 
-pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
+pub async fn revoke(context: &CommandContext, id: &str, force: bool) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "api-keys.revoke",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would revoke API key {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "api-keys.revoke",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Are you sure you want to revoke API key {}?", id),
+    )? {
+        print_info("Revocation cancelled");
         return Ok(());
     }
 

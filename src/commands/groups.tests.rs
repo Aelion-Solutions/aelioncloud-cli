@@ -766,13 +766,13 @@ async fn groups_validation_url_encoding_and_http_errors() {
     }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     let mut upd_tricky = empty_update_args(tricky_id);
     upd_tricky.min = Some(1);
     assert!(matches!(
         update(&ctx, &upd_tricky).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         scale(
@@ -787,11 +787,11 @@ async fn groups_validation_url_encoding_and_http_errors() {
         )
         .await
         .unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         delete(&ctx, tricky_id, true).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::Forbidden(_)
     ));
     assert!(matches!(
         rollout(

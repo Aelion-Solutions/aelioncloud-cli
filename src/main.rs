@@ -38,7 +38,7 @@ async fn main() -> ExitCode {
     let context = CommandContext::new(cli.global.clone());
 
     let result = dispatch(cli.command, &context).await;
-    finish_execution(result)
+    finish_execution(result, context.json_output())
 }
 
 async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
@@ -61,8 +61,12 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
         Commands::Whoami => auth::whoami(context).await,
         Commands::Sessions(cmd) => match cmd {
             SessionsCommands::List => auth::list_sessions(context).await,
-            SessionsCommands::Revoke { id } => auth::revoke_session(context, &id).await,
-            SessionsCommands::RevokeAll => auth::revoke_all_sessions(context).await,
+            SessionsCommands::Revoke { id, force } => {
+                auth::revoke_session(context, &id, force).await
+            }
+            SessionsCommands::RevokeAll { force } => {
+                auth::revoke_all_sessions(context, force).await
+            }
         },
         Commands::Users(cmd) => match cmd {
             UsersCommands::List => users::list(context).await,
@@ -195,7 +199,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ApiKeyCommands::Create(args) => {
                 api_keys::create(context, &args.name, args.expires_in_days, &args.permissions).await
             }
-            ApiKeyCommands::Revoke { id } => api_keys::revoke(context, &id).await,
+            ApiKeyCommands::Revoke { id, force } => api_keys::revoke(context, &id, force).await,
         },
         Commands::Nodes(cmd) => match cmd {
             NodesCommands::List => nodes::list(context).await,
@@ -245,24 +249,32 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
         },
         Commands::Maintenance(cmd) => match cmd {
             MaintenanceCommands::Jobs => maintenance::jobs(context).await,
-            MaintenanceCommands::Cleanup => maintenance::cleanup(context).await,
+            MaintenanceCommands::Cleanup { force } => maintenance::cleanup(context, force).await,
         },
         Commands::Status => system::status(context).await,
         Commands::Health => system::health(context).await,
         Commands::Doctor => system::doctor(context).await,
         Commands::Update(args) => update::run(context, &args).await,
+        Commands::Completions(args) => completions::run(args.shell),
         Commands::Version => system::version(context).await,
     }
 }
 
-fn finish_execution(result: Result<()>) -> ExitCode {
+fn finish_execution(result: Result<()>, json_output: bool) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            tracing::error!(error = %err, "command failed");
-            let suppress_error_output = matches!(err, CliError::NotImplemented(_));
-            if !suppress_error_output {
-                eprintln!("{}", err);
+            tracing::error!(error = %err, exit_code = err.exit_code_u8(), "command failed");
+            if json_output {
+                let payload = err.to_json_value();
+                if let Ok(serialized) = serde_json::to_string(&payload) {
+                    eprintln!("{}", serialized);
+                }
+            } else {
+                let suppress_error_output = matches!(err, CliError::NotImplemented(_));
+                if !suppress_error_output {
+                    eprintln!("{}", err);
+                }
             }
             err.exit_code()
         }
@@ -295,18 +307,35 @@ mod tests {
 
     #[test]
     fn finish_execution_returns_clean_exit_codes() {
-        assert_eq!(finish_execution(Ok(())), ExitCode::SUCCESS);
+        assert_eq!(finish_execution(Ok(()), false), ExitCode::SUCCESS);
+        assert_eq!(finish_execution(Ok(()), true), ExitCode::SUCCESS);
         assert_eq!(
-            finish_execution(Err(CliError::Api("boom".to_string()))),
-            ExitCode::FAILURE
+            finish_execution(Err(CliError::Api("boom".to_string())), false),
+            ExitCode::from(1)
         );
         assert_eq!(
-            finish_execution(Err(CliError::Auth("expired".to_string()))),
-            ExitCode::FAILURE
+            finish_execution(Err(CliError::Config("bad arg".to_string())), true),
+            ExitCode::from(2)
         );
         assert_eq!(
-            finish_execution(Err(CliError::NotImplemented("scaffold".to_string()))),
-            ExitCode::FAILURE
+            finish_execution(Err(CliError::Auth("expired".to_string())), false),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::Forbidden("denied".to_string())), true),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::NotFound("missing".to_string())), true),
+            ExitCode::from(4)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::Network("refused".to_string())), false),
+            ExitCode::from(5)
+        );
+        assert_eq!(
+            finish_execution(Err(CliError::NotImplemented("scaffold".to_string())), false),
+            ExitCode::from(1)
         );
     }
 
@@ -336,6 +365,7 @@ mod tests {
 
         for argv in [
             vec!["aecli", "version"],
+            vec!["aecli", "completions", "bash"],
             vec!["aecli", "health"],
             vec!["aecli", "setup", "status"],
             vec!["aecli", "context", "list"],
