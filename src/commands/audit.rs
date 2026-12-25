@@ -1,12 +1,18 @@
 use crate::api::ApiClient;
 use crate::cli::{AuditListArgs, CommandContext};
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::AuditLogList;
 use crate::utils::{create_spinner, format_date, print_info, print_json, print_section, truncate};
 use colored::Colorize;
 use prettytable::{row, Table};
 
 pub async fn list(context: &CommandContext, args: &AuditListArgs) -> Result<()> {
+    if args.limit == 0 {
+        return Err(CliError::Config(
+            "Audit log limit must be at least 1".to_string(),
+        ));
+    }
+
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching audit logs...");
 
@@ -32,9 +38,9 @@ pub async fn list(context: &CommandContext, args: &AuditListArgs) -> Result<()> 
 
     let endpoint = ApiClient::build_query_path("/api/logs/audit", &params)?;
     let client = ApiClient::new(config);
-    let result: AuditLogList = client.get(&endpoint).await?;
-
+    let result: Result<AuditLogList> = client.get(&endpoint).await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);

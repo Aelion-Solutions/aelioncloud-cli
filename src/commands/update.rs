@@ -29,7 +29,13 @@ pub(crate) const EMBEDDED_RELEASE_PUBKEY: &str = env!("AELION_RELEASE_PUBKEY");
 const UNCONFIGURED_PUBKEY_MARKER: &str = "UNCONFIGURED";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = MAX_EXTRACTED_BINARY_BYTES;
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_EXTRACTED_BINARY_BYTES + 16 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 1024;
+const MAX_HTTP_REDIRECTS: usize = 10;
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
@@ -320,7 +326,8 @@ pub(crate) async fn run_with_runtime(
 ) -> Result<()> {
     let current_semver = SemVer::parse(&runtime.current_version)?;
     let release_url = build_release_url(&runtime.base_url, args.version.as_deref())?;
-    let client = build_http_client(&runtime.current_version)?;
+    validate_download_url(&release_url, runtime.allow_http)?;
+    let client = build_http_client(&runtime.current_version, runtime.allow_http)?;
 
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -329,7 +336,13 @@ pub(crate) async fn run_with_runtime(
             None => "Checking for aecli updates...".to_string(),
         },
     );
-    let release = fetch_release(&client, &release_url).await?;
+    let release = match fetch_release(&client, &release_url).await {
+        Ok(release) => release,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
     spinner.finish_and_clear();
 
     let target_semver = SemVer::parse(&release.tag_name)?;
@@ -500,12 +513,20 @@ pub(crate) async fn run_with_runtime(
         format!("Verifying release {} metadata...", release.tag_name),
     );
 
-    let checksums_bytes = download_bytes(
+    let checksums_bytes = match download_bytes_bounded(
         &client,
         &checksums_asset.browser_download_url,
         runtime.allow_http,
+        MAX_CHECKSUMS_BYTES,
     )
-    .await?;
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(err);
+        }
+    };
 
     let sig_result = verify_release_signature(
         &client,
@@ -535,10 +556,11 @@ pub(crate) async fn run_with_runtime(
     };
 
     spinner.set_message(format!("Downloading {}...", archive_asset.name));
-    let archive_bytes = match download_bytes(
+    let archive_bytes = match download_bytes_bounded(
         &client,
         &archive_asset.browser_download_url,
         runtime.allow_http,
+        MAX_ARCHIVE_DOWNLOAD_BYTES,
     )
     .await
     {
@@ -598,7 +620,7 @@ pub(crate) async fn run_with_runtime(
     ));
     print_info(&format!(
         "SHA256 verified ({}) | Ed25519 signature: {}",
-        &actual_sha256[..16],
+        actual_sha256.get(..16).unwrap_or(&actual_sha256),
         if signature_verified {
             "verified".green().to_string()
         } else {
@@ -636,7 +658,8 @@ fn print_check_summary(report: &UpdateCheckReport) {
         report.asset_name,
         report
             .asset_size
-            .map(|s| format_bytes(s as i64))
+            .and_then(|s| i64::try_from(s).ok())
+            .map(format_bytes)
             .unwrap_or_else(|| {
                 if report.asset_available {
                     "available".to_string()
@@ -706,7 +729,11 @@ pub(crate) fn normalize_tag(raw: &str) -> Result<String> {
             "Release version tag cannot be empty".to_string(),
         ));
     }
-    if trimmed.contains("..")
+    if trimmed == "."
+        || trimmed.eq_ignore_ascii_case("v")
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
@@ -718,6 +745,8 @@ pub(crate) fn normalize_tag(raw: &str) -> Result<String> {
     }
     if trimmed.starts_with('v') {
         Ok(trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix('V') {
+        Ok(format!("v{}", rest))
     } else {
         Ok(format!("v{}", trimmed))
     }
@@ -740,10 +769,16 @@ pub(crate) fn build_release_url(base_url: &str, version: Option<&str>) -> Result
     }
 }
 
-fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<Url> {
+pub(crate) fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<Url> {
     let parsed = Url::parse(raw_url).map_err(|err| {
         CliError::Network(format!("Invalid release asset URL '{}': {}", raw_url, err))
     })?;
+    if parsed.host_str().is_none() {
+        return Err(CliError::Network(format!(
+            "Invalid release asset URL '{}': missing host",
+            raw_url
+        )));
+    }
     match parsed.scheme() {
         "https" => Ok(parsed),
         "http" if allow_http => Ok(parsed),
@@ -754,9 +789,25 @@ fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<Url> {
     }
 }
 
-fn build_http_client(current_version: &str) -> Result<Client> {
+fn build_http_client(current_version: &str, allow_http: bool) -> Result<Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
+            return attempt.error("too many HTTP redirects while downloading release");
+        }
+        let scheme = attempt.url().scheme().to_string();
+        match scheme.as_str() {
+            "https" => attempt.follow(),
+            "http" if allow_http => attempt.follow(),
+            other => attempt.error(format!(
+                "refusing redirect to insecure or unsupported URL scheme '{}'",
+                other
+            )),
+        }
+    });
+
     Client::builder()
         .timeout(Duration::from_secs(120))
+        .redirect(redirect_policy)
         .user_agent(format!("aecli/{}", current_version))
         .build()
         .map_err(|err| CliError::Network(format!("Failed to initialize HTTP client: {}", err)))
@@ -817,9 +868,14 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         .map_err(|err| CliError::Json(format!("Failed to parse GitHub release metadata: {}", err)))
 }
 
-async fn download_bytes(client: &Client, url: &str, allow_http: bool) -> Result<Vec<u8>> {
+pub(crate) async fn download_bytes_bounded(
+    client: &Client,
+    url: &str,
+    allow_http: bool,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
     let parsed = validate_download_url(url, allow_http)?;
-    let response = client.get(parsed).send().await?;
+    let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -830,8 +886,26 @@ async fn download_bytes(client: &Client, url: &str, allow_http: bool) -> Result<
             body.trim()
         )));
     }
-    let bytes = response.bytes().await?;
-    Ok(bytes.to_vec())
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes {
+            return Err(CliError::Api(format!(
+                "Download rejected: '{}' reports {} bytes, exceeding safety limit of {} bytes",
+                url, content_length, max_bytes
+            )));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(CliError::Api(format!(
+                "Download rejected: '{}' exceeds safety limit of {} bytes",
+                url, max_bytes
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub(crate) fn parse_verifying_key(raw: &str) -> Result<VerifyingKey> {
@@ -944,8 +1018,13 @@ async fn verify_release_signature(
 
     match (verifying_key, signature_asset) {
         (Ok(key), Some(sig_asset)) => {
-            let sig_bytes =
-                download_bytes(client, &sig_asset.browser_download_url, allow_http).await?;
+            let sig_bytes = download_bytes_bounded(
+                client,
+                &sig_asset.browser_download_url,
+                allow_http,
+                MAX_SIGNATURE_BYTES,
+            )
+            .await?;
             match verify_ed25519_signature(&key, checksums_bytes, &sig_bytes) {
                 Ok(()) => Ok(true),
                 Err(err) if !allow_unsigned => Err(err),
@@ -1014,11 +1093,8 @@ pub(crate) fn find_expected_sha256(checksums_bytes: &[u8], archive_name: &str) -
             )));
         };
 
-        let normalized_file = file_token
-            .strip_prefix('*')
-            .unwrap_or(file_token)
-            .strip_prefix("./")
-            .unwrap_or_else(|| file_token.strip_prefix('*').unwrap_or(file_token));
+        let without_star = file_token.strip_prefix('*').unwrap_or(file_token);
+        let normalized_file = without_star.strip_prefix("./").unwrap_or(without_star);
 
         if normalized_file == archive_name {
             if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1051,10 +1127,21 @@ pub(crate) fn find_expected_sha256(checksums_bytes: &[u8], archive_name: &str) -
 pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<String> {
     let expected_bytes = hex::decode(expected_hex)
         .map_err(|_| CliError::Api(format!("Invalid expected SHA256 digest '{}'", expected_hex)))?;
+    if expected_bytes.len() != 32 {
+        return Err(CliError::Api(format!(
+            "Invalid expected SHA256 digest '{}': expected 64 hex characters",
+            expected_hex
+        )));
+    }
     let actual_digest = Sha256::digest(data);
     let actual_hex = hex::encode(actual_digest);
 
-    if actual_digest.as_slice() != expected_bytes.as_slice() {
+    let diff = actual_digest
+        .as_slice()
+        .iter()
+        .zip(expected_bytes.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
         return Err(CliError::Api(format!(
             "SHA256 checksum mismatch! Expected {}, got {}. Refusing to install tampered or corrupted archive.",
             expected_hex, actual_hex
@@ -1115,13 +1202,69 @@ pub(crate) fn validate_archive_entry_path(raw_path: &str) -> Result<Vec<String>>
     Ok(segments)
 }
 
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let max_to_read = (self.remaining.saturating_add(1)).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..max_to_read])?;
+        if (n as u64) > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed archive exceeds safety limit",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 pub(crate) fn extract_binary_from_archive(
     archive_bytes: &[u8],
     platform: TargetPlatform,
 ) -> Result<Vec<u8>> {
+    extract_binary_from_archive_with_limits(
+        archive_bytes,
+        platform,
+        MAX_EXTRACTED_BINARY_BYTES,
+        MAX_DECOMPRESSED_ARCHIVE_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+pub(crate) fn extract_binary_from_archive_with_limits(
+    archive_bytes: &[u8],
+    platform: TargetPlatform,
+    max_binary_bytes: u64,
+    max_decompressed_bytes: u64,
+    max_entries: usize,
+) -> Result<Vec<u8>> {
     match platform.archive_ext {
-        "tar.gz" => extract_binary_from_tar_gz(archive_bytes, platform.binary_name),
-        "zip" => extract_binary_from_zip(archive_bytes, platform.binary_name),
+        "tar.gz" => extract_binary_from_tar_gz_with_limits(
+            archive_bytes,
+            platform.binary_name,
+            max_binary_bytes,
+            max_decompressed_bytes,
+            max_entries,
+        ),
+        "zip" => extract_binary_from_zip_with_limits(
+            archive_bytes,
+            platform.binary_name,
+            max_binary_bytes,
+            max_entries,
+        ),
         other => Err(CliError::Config(format!(
             "Unsupported archive format '{}'",
             other
@@ -1129,16 +1272,34 @@ pub(crate) fn extract_binary_from_archive(
     }
 }
 
-fn extract_binary_from_tar_gz(archive_bytes: &[u8], expected_binary: &str) -> Result<Vec<u8>> {
-    let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+fn extract_binary_from_tar_gz_with_limits(
+    archive_bytes: &[u8],
+    expected_binary: &str,
+    max_binary_bytes: u64,
+    max_decompressed_bytes: u64,
+    max_entries: usize,
+) -> Result<Vec<u8>> {
+    let decoder = BoundedReader::new(
+        GzDecoder::new(Cursor::new(archive_bytes)),
+        max_decompressed_bytes,
+    );
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|err| CliError::Api(format!("Failed to read tar.gz archive: {}", err)))?;
 
     let mut extracted: Option<Vec<u8>> = None;
+    let mut entry_count: usize = 0;
 
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(CliError::Api(format!(
+                "Archive rejected: entry count exceeds safety limit of {}",
+                max_entries
+            )));
+        }
+
         let mut entry = entry_res
             .map_err(|err| CliError::Api(format!("Corrupt tar.gz archive entry: {}", err)))?;
 
@@ -1149,9 +1310,19 @@ fn extract_binary_from_tar_gz(archive_bytes: &[u8], expected_binary: &str) -> Re
         let segments = validate_archive_entry_path(raw_path)?;
 
         let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type.is_symlink() || entry_type.is_hard_link() || entry.link_name_bytes().is_some()
+        {
             return Err(CliError::Api(format!(
                 "Archive rejected: symlink/hardlink entry '{}' is not permitted",
+                raw_path
+            )));
+        }
+        if entry_type.is_character_special()
+            || entry_type.is_block_special()
+            || entry_type.is_fifo()
+        {
+            return Err(CliError::Api(format!(
+                "Archive rejected: special device/FIFO entry '{}' is not permitted",
                 raw_path
             )));
         }
@@ -1163,7 +1334,19 @@ fn extract_binary_from_tar_gz(archive_bytes: &[u8], expected_binary: &str) -> Re
                     expected_binary
                 )));
             }
-            let buf = read_bounded(&mut entry, MAX_EXTRACTED_BINARY_BYTES)?;
+            let declared_size = entry.header().size().map_err(|err| {
+                CliError::Api(format!(
+                    "Corrupt tar.gz entry size for '{}': {}",
+                    raw_path, err
+                ))
+            })?;
+            if declared_size > max_binary_bytes {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: extracted binary exceeds safety limit of {} bytes",
+                    max_binary_bytes
+                )));
+            }
+            let buf = read_bounded(&mut entry, max_binary_bytes)?;
             extracted = Some(buf);
         }
     }
@@ -1176,9 +1359,21 @@ fn extract_binary_from_tar_gz(archive_bytes: &[u8], expected_binary: &str) -> Re
     })
 }
 
-fn extract_binary_from_zip(archive_bytes: &[u8], expected_binary: &str) -> Result<Vec<u8>> {
+fn extract_binary_from_zip_with_limits(
+    archive_bytes: &[u8],
+    expected_binary: &str,
+    max_binary_bytes: u64,
+    max_entries: usize,
+) -> Result<Vec<u8>> {
     let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
         .map_err(|err| CliError::Api(format!("Failed to read zip archive: {}", err)))?;
+
+    if archive.len() > max_entries {
+        return Err(CliError::Api(format!(
+            "Archive rejected: entry count exceeds safety limit of {}",
+            max_entries
+        )));
+    }
 
     let mut extracted: Option<Vec<u8>> = None;
 
@@ -1199,6 +1394,18 @@ fn extract_binary_from_zip(archive_bytes: &[u8], expected_binary: &str) -> Resul
                 raw_name
             )));
         }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170000;
+            if matches!(
+                file_type,
+                0o120000 | 0o060000 | 0o020000 | 0o010000 | 0o140000
+            ) {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: special file entry '{}' is not permitted",
+                    raw_name
+                )));
+            }
+        }
 
         if !entry.is_dir() && segments.len() == 1 && segments[0] == expected_binary {
             if extracted.is_some() {
@@ -1207,7 +1414,13 @@ fn extract_binary_from_zip(archive_bytes: &[u8], expected_binary: &str) -> Resul
                     expected_binary
                 )));
             }
-            let buf = read_bounded(&mut entry, MAX_EXTRACTED_BINARY_BYTES)?;
+            if entry.size() > max_binary_bytes {
+                return Err(CliError::Api(format!(
+                    "Archive rejected: extracted binary exceeds safety limit of {} bytes",
+                    max_binary_bytes
+                )));
+            }
+            let buf = read_bounded(&mut entry, max_binary_bytes)?;
             extracted = Some(buf);
         }
     }
@@ -1241,6 +1454,13 @@ fn read_bounded<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn replace_binary(target_path: &Path, binary_bytes: &[u8]) -> Result<()> {
+    if target_path.is_dir() {
+        return Err(CliError::Config(format!(
+            "Refusing to replace executable '{}': target path is a directory",
+            target_path.display()
+        )));
+    }
+
     let target_dir = target_path.parent().ok_or_else(|| {
         CliError::Config(format!(
             "Cannot determine parent directory for executable '{}'",
@@ -1312,9 +1532,13 @@ fn replace_binary_windows(target_path: &Path, staged: NamedTempFile) -> Result<(
             ))
         })?;
 
-    let backup_path = target_path.with_file_name(format!("{}.old", file_name));
-    if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
+    let mut backup_path = target_path.with_file_name(format!("{}.old", file_name));
+    if backup_path.exists() && fs::remove_file(&backup_path).is_err() {
+        backup_path =
+            target_path.with_file_name(format!("{}.{}.old", file_name, std::process::id()));
+        if backup_path.exists() {
+            let _ = fs::remove_file(&backup_path);
+        }
     }
 
     // Close the staged file handle before renaming on Windows.
@@ -1335,7 +1559,15 @@ fn replace_binary_windows(target_path: &Path, staged: NamedTempFile) -> Result<(
 
     if let Err(err) = fs::rename(&staged_path, target_path) {
         if had_existing {
-            let _ = fs::rename(&backup_path, target_path);
+            if let Err(rollback_err) = fs::rename(&backup_path, target_path) {
+                return Err(CliError::Config(format!(
+                    "Failed to move updated executable into place at '{}' ({}), and rollback from '{}' also failed ({})",
+                    target_path.display(),
+                    err,
+                    backup_path.display(),
+                    rollback_err
+                )));
+            }
         }
         return Err(CliError::Config(format!(
             "Failed to move updated executable into place at '{}': {}",

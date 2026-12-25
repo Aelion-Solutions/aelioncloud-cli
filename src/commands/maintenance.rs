@@ -3,7 +3,7 @@ use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::{JobCleanupResult, JobInfo};
 use crate::utils::{
-    create_spinner, format_date, print_json, print_section, print_success, truncate,
+    create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
 };
 use colored::Colorize;
 use dialoguer::Confirm;
@@ -14,12 +14,17 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Fetching jobs...");
 
     let client = ApiClient::new(config);
-    let jobs: Vec<JobInfo> = client.get("/api/jobs").await?;
-
+    let result: Result<Vec<JobInfo>> = client.get("/api/jobs").await;
     spinner.finish_and_clear();
+    let jobs = result?;
 
     if context.json_output() {
         print_json(&jobs);
+        return Ok(());
+    }
+
+    if jobs.is_empty() {
+        print_info("No jobs found");
         return Ok(());
     }
 
@@ -81,23 +86,26 @@ pub async fn cleanup(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Cleaning up jobs...");
 
     let client = ApiClient::new(config);
-    let result: JobCleanupResult = client
+    let result: Result<JobCleanupResult> = client
         .post("/api/jobs/cleanup", &serde_json::json!({}))
-        .await?;
-
+        .await;
     spinner.finish_and_clear();
+    let result = result?;
 
     if context.json_output() {
         print_json(&result);
         return Ok(());
     }
 
-    print_success(
-        result
-            .message
-            .as_deref()
-            .unwrap_or(&format!("Cleaned up {} old jobs", result.count)),
-    );
+    let fallback;
+    let msg = match result.message.as_deref() {
+        Some(message) if !message.is_empty() => message,
+        _ => {
+            fallback = format!("Cleaned up {} old jobs", result.count);
+            &fallback
+        }
+    };
+    print_success(msg);
     Ok(())
 }
 

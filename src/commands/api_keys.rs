@@ -1,13 +1,14 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::{ApiKeyInfo, CreateApiKeyRequest, CreatedApiKeyInfo};
 use crate::utils::{
-    create_spinner, format_date, print_json, print_section, print_success, truncate,
+    create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
 };
 use chrono::{Duration, Utc};
 use colored::Colorize;
 use prettytable::{row, Table};
+use reqwest::Url;
 
 const DEFAULT_CLI_API_KEY_PERMISSIONS: &[&str] = &[
     "servers.read",
@@ -17,17 +18,52 @@ const DEFAULT_CLI_API_KEY_PERMISSIONS: &[&str] = &[
     "logs.read",
 ];
 
+fn encode_path_segment(label: &str, value: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(CliError::Config(format!("{} cannot be empty", label)));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CliError::Config(format!(
+            "Invalid {}: contains control characters",
+            label
+        )));
+    }
+    if value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return Err(CliError::Config(format!(
+            "Invalid {}: must not contain path separators or traversal segments",
+            label
+        )));
+    }
+
+    let mut url = Url::parse("http://aelion.local/")
+        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
+    url.path_segments_mut()
+        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
+        .push(value);
+    Ok(url.path().trim_start_matches('/').to_string())
+}
+
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching API keys...");
 
     let client = ApiClient::new(config);
-    let keys: Vec<ApiKeyInfo> = client.get("/api/users/me/api-keys").await?;
-
+    let result: Result<Vec<ApiKeyInfo>> = client.get("/api/users/me/api-keys").await;
     spinner.finish_and_clear();
+    let keys = result?;
 
     if context.json_output() {
         print_json(&keys);
+        return Ok(());
+    }
+
+    if keys.is_empty() {
+        print_info("No API keys found");
         return Ok(());
     }
 
@@ -74,6 +110,15 @@ pub async fn create(
     expires_in_days: Option<u32>,
     permissions: &[String],
 ) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(CliError::Config("API key name cannot be empty".to_string()));
+    }
+    if permissions.iter().any(|perm| perm.trim().is_empty()) {
+        return Err(CliError::Config(
+            "API key permissions must not contain empty entries".to_string(),
+        ));
+    }
+
     let permissions = if permissions.is_empty() {
         DEFAULT_CLI_API_KEY_PERMISSIONS
             .iter()
@@ -83,8 +128,22 @@ pub async fn create(
         permissions.to_vec()
     };
 
-    let expires_at =
-        expires_in_days.map(|days| (Utc::now() + Duration::days(days as i64)).to_rfc3339());
+    let expires_at = match expires_in_days {
+        Some(0) => {
+            return Err(CliError::Config(
+                "Expiration days must be at least 1".to_string(),
+            ));
+        }
+        Some(days) => {
+            let expiry = Utc::now()
+                .checked_add_signed(Duration::days(i64::from(days)))
+                .ok_or_else(|| {
+                    CliError::Config("Expiration duration is out of range".to_string())
+                })?;
+            Some(expiry.to_rfc3339())
+        }
+        None => None,
+    };
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -106,9 +165,9 @@ pub async fn create(
         permissions,
         expires_at,
     };
-    let key: CreatedApiKeyInfo = client.post("/api/users/me/api-keys", &request).await?;
-
+    let result: Result<CreatedApiKeyInfo> = client.post("/api/users/me/api-keys", &request).await;
     spinner.finish_and_clear();
+    let key = result?;
 
     if context.json_output() {
         print_json(&key);
@@ -134,6 +193,8 @@ pub async fn create(
 }
 
 pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment("API key ID", id)?;
+
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -150,11 +211,12 @@ pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    client
-        .delete(&format!("/api/users/me/api-keys/{}", id))
-        .await?;
-
+    let result = client
+        .delete(&format!("/api/users/me/api-keys/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    result?;
+
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": "revoke", "id": id }));
     } else {
@@ -162,3 +224,7 @@ pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "api_keys.tests.rs"]
+mod tests;
