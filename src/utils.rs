@@ -7,8 +7,9 @@ use serde::Serialize;
 use std::io::IsTerminal;
 use std::sync::OnceLock;
 
-use crate::cli::{CommandContext, GlobalArgs};
+use crate::cli::{CommandContext, GlobalArgs, PaginationArgs};
 use crate::error::{redact_secrets, CliError, Result};
+use crate::types::PaginationMeta;
 
 #[derive(Debug, Clone)]
 pub struct OutputOptions {
@@ -236,6 +237,7 @@ pub fn print_json<T: Serialize>(value: &T) {
     }
 }
 
+#[cfg(test)]
 pub fn scaffold_payload(command: &str, details: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "status": "scaffolded",
@@ -244,6 +246,7 @@ pub fn scaffold_payload(command: &str, details: serde_json::Value) -> serde_json
     })
 }
 
+#[cfg(test)]
 pub fn not_implemented(
     context: &CommandContext,
     command: &str,
@@ -356,6 +359,57 @@ pub fn print_info(msg: &str) {
 pub(crate) fn print_info_with(options: &OutputOptions, msg: &str) {
     if !options.quiet && !options.json {
         println!("{} {}", label_info(), msg);
+    }
+}
+
+pub fn append_pagination_params(
+    params: &mut Vec<(&'static str, String)>,
+    pagination: &PaginationArgs,
+) -> Result<()> {
+    if let Some(limit) = pagination.limit {
+        if limit == 0 || limit > 500 {
+            return Err(CliError::Config(
+                "Pagination --limit must be between 1 and 500".to_string(),
+            ));
+        }
+        params.push(("limit", limit.to_string()));
+    }
+    if let Some(offset) = pagination.offset {
+        params.push(("offset", offset.to_string()));
+    }
+    Ok(())
+}
+
+pub fn format_pagination_footer(returned: usize, meta: &PaginationMeta) -> Option<String> {
+    if meta.total == 0 {
+        return None;
+    }
+    let is_paginated = meta.has_more || meta.offset > 0 || returned < meta.total;
+    if !is_paginated {
+        return None;
+    }
+    if returned == 0 {
+        return Some(format!(
+            "Showing 0 of {} (offset {})",
+            meta.total, meta.offset
+        ));
+    }
+    let start = meta.offset.saturating_add(1);
+    let end = meta.offset.saturating_add(returned).min(meta.total);
+    if meta.has_more {
+        let next_offset = meta.offset.saturating_add(returned);
+        Some(format!(
+            "Showing {}-{} of {} (pass --offset {} for next page)",
+            start, end, meta.total, next_offset
+        ))
+    } else {
+        Some(format!("Showing {}-{} of {}", start, end, meta.total))
+    }
+}
+
+pub fn print_pagination_footer(returned: usize, meta: Option<&PaginationMeta>) {
+    if let Some(footer) = meta.and_then(|m| format_pagination_footer(returned, m)) {
+        print_info(&footer);
     }
 }
 

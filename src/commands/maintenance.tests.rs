@@ -266,3 +266,41 @@ async fn maintenance_handles_unauthenticated_and_http_errors() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn maintenance_jobs_paginated_forwards_query_params() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/jobs"))
+        .and(wiremock::matchers::query_param("limit", "25"))
+        .and(wiremock::matchers::query_param("offset", "25"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [job_fixture("job_p1")],
+            "pagination": { "total": 60, "limit": 25, "offset": 25, "hasMore": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = table_context(server.uri(), config_path.clone(), true);
+    super::jobs_paginated(
+        &ctx,
+        &crate::cli::PaginationArgs {
+            limit: Some(25),
+            offset: Some(25),
+        },
+    )
+    .await
+    .unwrap();
+    cleanup_config(config_path.as_path());
+}

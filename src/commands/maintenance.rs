@@ -1,22 +1,38 @@
 use crate::api::ApiClient;
-use crate::cli::CommandContext;
+use crate::cli::{CommandContext, PaginationArgs};
 use crate::error::Result;
 use crate::types::{JobCleanupResult, JobInfo};
 use crate::utils::{
-    confirm_destructive, create_spinner, create_table, format_date, print_dry_run, print_info,
-    print_json, print_section, print_success, truncate,
+    append_pagination_params, confirm_destructive, create_spinner, create_table, format_date,
+    print_dry_run, print_info, print_json, print_pagination_footer, print_section, print_success,
+    truncate,
 };
 use colored::Colorize;
 use prettytable::row;
 
+#[cfg(test)]
 pub async fn jobs(context: &CommandContext) -> Result<()> {
+    jobs_paginated(context, &PaginationArgs::default()).await
+}
+
+pub async fn jobs_paginated(context: &CommandContext, pagination: &PaginationArgs) -> Result<()> {
+    let mut params = Vec::new();
+    append_pagination_params(&mut params, pagination)?;
+    let endpoint = if params.is_empty() {
+        "/api/jobs".to_string()
+    } else {
+        ApiClient::build_query_path("/api/jobs", &params)?
+    };
+
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching jobs...");
 
     let client = ApiClient::new(config);
-    let result: Result<Vec<JobInfo>> = client.get("/api/jobs").await;
+    let result = client.get_paginated::<Vec<JobInfo>>(&endpoint).await;
     spinner.finish_and_clear();
-    let jobs = result?;
+    let paginated = result?;
+    let jobs = paginated.data;
+    let page_meta = paginated.pagination;
 
     if context.json_output() {
         print_json(&jobs);
@@ -25,10 +41,12 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
 
     if jobs.is_empty() {
         print_info("No jobs found");
+        print_pagination_footer(0, page_meta.as_ref());
         return Ok(());
     }
 
-    print_section(&format!("Jobs ({})", jobs.len()));
+    let count = jobs.len();
+    print_section(&format!("Jobs ({})", count));
 
     let mut table = create_table();
     table.set_titles(row![
@@ -57,6 +75,7 @@ pub async fn jobs(context: &CommandContext) -> Result<()> {
     }
 
     table.printstd();
+    print_pagination_footer(count, page_meta.as_ref());
     Ok(())
 }
 

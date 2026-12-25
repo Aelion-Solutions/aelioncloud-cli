@@ -1,14 +1,17 @@
 use crate::config::{AuthKind, Config};
 use crate::error::{redact_secrets, CliError, Result};
-use crate::types::ApiErrorEnvelope;
+use crate::types::{ApiErrorEnvelope, PaginatedResponse, PaginationMeta};
+use flate2::read::GzDecoder;
 use reqwest::header::RETRY_AFTER;
 use reqwest::multipart::Form;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
@@ -27,6 +30,256 @@ const MAX_ERROR_SNIPPET_LEN: usize = 240;
 
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PANEL_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+
+pub const CONNECT_FLAG_COMPRESSED: u8 = 0x01;
+pub const CONNECT_FLAG_END_STREAM: u8 = 0x02;
+pub const MAX_CONNECT_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const CONNECT_ENVELOPE_HEADER_LEN: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectFrame {
+    Message(Vec<u8>),
+    EndStream,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectEndStreamEnvelope {
+    error: Option<ConnectWireError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectWireError {
+    code: Option<String>,
+    message: Option<String>,
+}
+
+pub fn encode_connect_frame<B: Serialize>(body: &B) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(body)?;
+    if payload.len() > MAX_CONNECT_FRAME_BYTES {
+        return Err(CliError::Config(format!(
+            "Connect request frame exceeds maximum allowed size ({} bytes)",
+            MAX_CONNECT_FRAME_BYTES
+        )));
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        CliError::Config("Connect request frame exceeds 32-bit length prefix".to_string())
+    })?;
+    let mut out = Vec::with_capacity(CONNECT_ENVELOPE_HEADER_LEN + payload.len());
+    out.push(0x00);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub struct ConnectFrameDecoder {
+    buffer: Vec<u8>,
+    max_frame_bytes: usize,
+    gzip_allowed: bool,
+    end_stream_seen: bool,
+}
+
+impl ConnectFrameDecoder {
+    pub fn new(max_frame_bytes: usize, gzip_allowed: bool) -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_frame_bytes,
+            gzip_allowed,
+            end_stream_seen: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    pub fn has_pending_bytes(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.end_stream_seen
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<ConnectFrame>> {
+        if self.end_stream_seen || self.buffer.len() < CONNECT_ENVELOPE_HEADER_LEN {
+            return Ok(None);
+        }
+
+        let flags = self.buffer[0];
+        let payload_len = u32::from_be_bytes([
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.buffer[4],
+        ]) as usize;
+
+        if payload_len > self.max_frame_bytes {
+            return Err(CliError::Api(format!(
+                "Connect stream frame exceeds maximum allowed size ({} bytes)",
+                self.max_frame_bytes
+            )));
+        }
+
+        let total_len = CONNECT_ENVELOPE_HEADER_LEN + payload_len;
+        if self.buffer.len() < total_len {
+            return Ok(None);
+        }
+
+        let raw_payload = self.buffer[CONNECT_ENVELOPE_HEADER_LEN..total_len].to_vec();
+        self.buffer.drain(..total_len);
+
+        let payload = if (flags & CONNECT_FLAG_COMPRESSED) != 0 {
+            if !self.gzip_allowed {
+                return Err(CliError::Api(
+                    "Connect stream used unsupported compressed frame encoding".to_string(),
+                ));
+            }
+            decompress_gzip_bounded(&raw_payload, self.max_frame_bytes)?
+        } else {
+            raw_payload
+        };
+
+        if (flags & CONNECT_FLAG_END_STREAM) != 0 {
+            self.end_stream_seen = true;
+            return parse_connect_end_stream(&payload).map(|()| Some(ConnectFrame::EndStream));
+        }
+
+        Ok(Some(ConnectFrame::Message(payload)))
+    }
+}
+
+fn decompress_gzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(data);
+    let mut out = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|err| CliError::Api(format!("Failed to decompress Connect frame: {}", err)))?;
+    if out.len() > max_bytes {
+        return Err(CliError::Api(format!(
+            "Decompressed Connect frame exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        )));
+    }
+    Ok(out)
+}
+
+fn map_connect_code_error(code: &str, raw_message: &str) -> CliError {
+    let message = redact_secrets(raw_message.trim());
+    match code {
+        "unauthenticated" => ApiClient::auth_error_with_hint(message),
+        "permission_denied" => CliError::Forbidden(if message.is_empty() {
+            "Permission denied".to_string()
+        } else {
+            format!("Permission denied: {}", message)
+        }),
+        "not_found" => CliError::NotFound(if message.is_empty() {
+            "Not found".to_string()
+        } else {
+            format!("Not found: {}", message)
+        }),
+        "invalid_argument" => CliError::Config(if message.is_empty() {
+            "Invalid RPC argument".to_string()
+        } else {
+            message
+        }),
+        "unavailable" | "deadline_exceeded" => CliError::Network(if message.is_empty() {
+            format!("RPC stream {}", code)
+        } else {
+            message
+        }),
+        _ => {
+            if message.is_empty() {
+                CliError::Api(format!("RPC Error ({})", code))
+            } else if code.is_empty() {
+                CliError::Api(format!("RPC Error: {}", message))
+            } else {
+                CliError::Api(format!("RPC Error ({}): {}", code, message))
+            }
+        }
+    }
+}
+
+fn parse_connect_end_stream(payload: &[u8]) -> Result<()> {
+    if payload.is_empty() || payload.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let envelope: ConnectEndStreamEnvelope = serde_json::from_slice(payload).map_err(|err| {
+        CliError::Api(format!(
+            "Failed to decode Connect end-of-stream envelope: {}",
+            err
+        ))
+    })?;
+    if let Some(err) = envelope.error {
+        let code = err.code.as_deref().unwrap_or_default();
+        let message = err.message.as_deref().unwrap_or_default();
+        return Err(map_connect_code_error(code, message));
+    }
+    Ok(())
+}
+
+pub struct ConnectStream {
+    response: Response,
+    decoder: ConnectFrameDecoder,
+    queued: VecDeque<ConnectFrame>,
+    eof: bool,
+}
+
+impl ConnectStream {
+    fn new(response: Response, gzip_allowed: bool) -> Self {
+        Self {
+            response,
+            decoder: ConnectFrameDecoder::new(MAX_CONNECT_FRAME_BYTES, gzip_allowed),
+            queued: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    pub async fn next_message<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        loop {
+            if let Some(frame) = self.queued.pop_front() {
+                return match frame {
+                    ConnectFrame::EndStream => {
+                        self.eof = true;
+                        Ok(None)
+                    }
+                    ConnectFrame::Message(payload) => {
+                        let decoded = serde_json::from_slice(&payload).map_err(|err| {
+                            CliError::Api(format!(
+                                "Failed to decode Connect stream message: {}",
+                                err
+                            ))
+                        })?;
+                        Ok(Some(decoded))
+                    }
+                };
+            }
+
+            if self.eof || self.decoder.is_ended() {
+                return Ok(None);
+            }
+
+            match self.response.chunk().await? {
+                Some(chunk) => {
+                    self.decoder.push(&chunk);
+                    while let Some(frame) = self.decoder.next_frame()? {
+                        self.queued.push_back(frame);
+                    }
+                }
+                None => {
+                    self.eof = true;
+                    if self.decoder.has_pending_bytes() {
+                        return Err(CliError::Network(
+                            "Connect stream closed unexpectedly with a truncated frame".to_string(),
+                        ));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RetryPolicy {
@@ -47,6 +300,7 @@ impl Default for RetryPolicy {
 
 pub struct ApiClient {
     client: std::result::Result<Client, String>,
+    connect_timeout: Duration,
     config: Config,
     retry_policy: RetryPolicy,
 }
@@ -74,6 +328,7 @@ impl ApiClient {
             .map_err(CliError::Config)?;
         Ok(Self {
             client: Ok(client),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             config,
             retry_policy: RetryPolicy::default(),
         })
@@ -87,6 +342,7 @@ impl ApiClient {
         let client = Self::build_client(connect_timeout, request_timeout);
         Self {
             client,
+            connect_timeout,
             config,
             retry_policy: RetryPolicy::default(),
         }
@@ -111,6 +367,17 @@ impl ApiClient {
             .user_agent(format!("aelion-cli/{}", crate::VERSION))
             .build()
             .map_err(|err| format!("Failed to build HTTP client: {}", err))
+    }
+
+    fn build_streaming_client(connect_timeout: Duration) -> std::result::Result<Client, String> {
+        Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+            .redirect(Self::safe_redirect_policy())
+            .user_agent(format!("aelion-cli/{}", crate::VERSION))
+            .build()
+            .map_err(|err| format!("Failed to build streaming HTTP client: {}", err))
     }
 
     pub fn safe_redirect_policy() -> Policy {
@@ -203,11 +470,12 @@ impl ApiClient {
         Ok(full)
     }
 
-    fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|err| CliError::Config(err.clone()))?;
+    fn request_with_client(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         let url = self.resolve_url(path)?;
         let safe_path = sanitize_path_for_log(path);
         tracing::debug!(method = %method, path = safe_path, "sending api request");
@@ -234,6 +502,14 @@ impl ApiClient {
         }
 
         Ok(req)
+    }
+
+    fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|err| CliError::Config(err.clone()))?;
+        self.request_with_client(client, method, path)
     }
 
     fn parse_error_value(status: StatusCode, value: &Value, fallback_body: &str) -> CliError {
@@ -351,16 +627,33 @@ impl ApiClient {
         Self::classify_status_error(status, &snippet, retry_after)
     }
 
+    #[cfg(test)]
     fn decode_value<T: DeserializeOwned>(
         status: StatusCode,
         value: Value,
         fallback_body: &str,
     ) -> Result<T> {
+        Self::decode_paginated_value(status, value, fallback_body).map(|resp| resp.data)
+    }
+
+    fn decode_paginated_value<T: DeserializeOwned>(
+        status: StatusCode,
+        value: Value,
+        fallback_body: &str,
+    ) -> Result<PaginatedResponse<T>> {
         if let Some(success) = value.get("success").and_then(|entry| entry.as_bool()) {
             if success {
                 let data = value.get("data").cloned().unwrap_or(Value::Null);
-                return serde_json::from_value(data).map_err(|err| {
+                let parsed: T = serde_json::from_value(data).map_err(|err| {
                     CliError::Api(format!("Failed to decode API response data: {}", err))
+                })?;
+                let pagination = value
+                    .get("pagination")
+                    .filter(|entry| !entry.is_null())
+                    .and_then(|entry| serde_json::from_value::<PaginationMeta>(entry.clone()).ok());
+                return Ok(PaginatedResponse {
+                    data: parsed,
+                    pagination,
                 });
             }
 
@@ -368,14 +661,26 @@ impl ApiClient {
         }
 
         if status.is_success() {
-            return serde_json::from_value(value)
-                .map_err(|err| CliError::Api(format!("Failed to decode API response: {}", err)));
+            let parsed: T = serde_json::from_value(value)
+                .map_err(|err| CliError::Api(format!("Failed to decode API response: {}", err)))?;
+            return Ok(PaginatedResponse {
+                data: parsed,
+                pagination: None,
+            });
         }
 
         Err(Self::parse_error_value(status, &value, fallback_body))
     }
 
     async fn decode_json_response<T: DeserializeOwned>(response: Response) -> Result<T> {
+        Self::decode_paginated_json_response(response)
+            .await
+            .map(|resp| resp.data)
+    }
+
+    async fn decode_paginated_json_response<T: DeserializeOwned>(
+        response: Response,
+    ) -> Result<PaginatedResponse<T>> {
         let status = response.status();
         let retry_after = extract_retry_after(&response);
         let text = response.text().await?;
@@ -395,7 +700,7 @@ impl ApiClient {
         }
 
         match serde_json::from_str::<Value>(&text) {
-            Ok(value) => Self::decode_value(status, value, &text),
+            Ok(value) => Self::decode_paginated_value(status, value, &text),
             Err(_) if !status.is_success() => Err(Self::parse_non_json_error(
                 status,
                 &text,
@@ -529,6 +834,19 @@ impl ApiClient {
             "received api response"
         );
         Self::decode_json_response(response).await
+    }
+
+    pub async fn get_paginated<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<PaginatedResponse<T>> {
+        let response = self.send_request(Method::GET, path, None).await?;
+        tracing::debug!(
+            path = sanitize_path_for_log(path),
+            status = %response.status(),
+            "received paginated api response"
+        );
+        Self::decode_paginated_json_response(response).await
     }
 
     #[cfg(test)]
@@ -745,6 +1063,69 @@ impl ApiClient {
         Self::decode_json_response(response).await
     }
 
+    fn parse_connect_http_error(
+        status: StatusCode,
+        text: &str,
+        retry_after: Option<&str>,
+    ) -> CliError {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            let code = value
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let message = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| text.trim());
+
+            if status == StatusCode::UNAUTHORIZED || code == "unauthenticated" {
+                return Self::auth_error_with_hint(redact_secrets(message));
+            }
+            if status == StatusCode::FORBIDDEN || code == "permission_denied" {
+                return CliError::Forbidden(format!(
+                    "Permission denied: {}",
+                    redact_secrets(message)
+                ));
+            }
+            if status == StatusCode::NOT_FOUND || code == "not_found" {
+                return CliError::NotFound(format!("Not found: {}", redact_secrets(message)));
+            }
+            return CliError::Api(format!("RPC Error {}: {}", status, redact_secrets(message)));
+        }
+
+        let snippet = sanitize_error_body_snippet(text);
+        if status == StatusCode::UNAUTHORIZED {
+            return Self::auth_error_with_hint(if snippet.is_empty() {
+                "RPC authentication failed (HTTP 401)".to_string()
+            } else {
+                format!("Authentication failed: {}", snippet)
+            });
+        }
+        if status == StatusCode::FORBIDDEN {
+            return CliError::Forbidden(if snippet.is_empty() {
+                "RPC request forbidden (HTTP 403)".to_string()
+            } else {
+                format!("Permission denied: {}", snippet)
+            });
+        }
+        if status == StatusCode::NOT_FOUND {
+            return CliError::NotFound(if snippet.is_empty() {
+                "RPC endpoint or resource not found (HTTP 404)".to_string()
+            } else {
+                format!("Not found: {}", snippet)
+            });
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Self::parse_non_json_error(status, text, retry_after);
+        }
+
+        if snippet.is_empty() {
+            CliError::Api(format!("RPC Error {}", status))
+        } else {
+            CliError::Api(format!("RPC Error {}: {}", status, snippet))
+        }
+    }
+
     pub async fn post_connect_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
@@ -773,73 +1154,65 @@ impl ApiClient {
                 .map_err(|err| CliError::Api(format!("Failed to decode RPC response: {}", err)));
         }
 
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            let code = value
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let message = value
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| text.trim());
+        Err(Self::parse_connect_http_error(
+            status,
+            &text,
+            retry_after.as_deref(),
+        ))
+    }
 
-            if status == StatusCode::UNAUTHORIZED || code == "unauthenticated" {
-                return Err(Self::auth_error_with_hint(redact_secrets(message)));
-            }
-            if status == StatusCode::FORBIDDEN || code == "permission_denied" {
-                return Err(CliError::Forbidden(format!(
-                    "Permission denied: {}",
-                    redact_secrets(message)
-                )));
-            }
-            if status == StatusCode::NOT_FOUND || code == "not_found" {
-                return Err(CliError::NotFound(format!(
-                    "Not found: {}",
-                    redact_secrets(message)
-                )));
-            }
-            return Err(CliError::Api(format!(
-                "RPC Error {}: {}",
-                status,
-                redact_secrets(message)
-            )));
-        }
+    pub async fn open_connect_stream<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<ConnectStream> {
+        let client =
+            Self::build_streaming_client(self.connect_timeout).map_err(CliError::Config)?;
+        let framed_body = encode_connect_frame(body)?;
+        let response = self
+            .request_with_client(&client, Method::POST, path)?
+            .header("Content-Type", "application/connect+json")
+            .header("Accept", "application/connect+json")
+            .header("Connect-Protocol-Version", "1")
+            .header("Connect-Accept-Encoding", "gzip")
+            .body(framed_body)
+            .send()
+            .await?;
+        let status = response.status();
+        tracing::debug!(
+            path = sanitize_path_for_log(path),
+            status = %status,
+            "opened connect-rpc stream"
+        );
 
-        let snippet = sanitize_error_body_snippet(&text);
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Self::auth_error_with_hint(if snippet.is_empty() {
-                "RPC authentication failed (HTTP 401)".to_string()
-            } else {
-                format!("Authentication failed: {}", snippet)
-            }));
-        }
-        if status == StatusCode::FORBIDDEN {
-            return Err(CliError::Forbidden(if snippet.is_empty() {
-                "RPC request forbidden (HTTP 403)".to_string()
-            } else {
-                format!("Permission denied: {}", snippet)
-            }));
-        }
-        if status == StatusCode::NOT_FOUND {
-            return Err(CliError::NotFound(if snippet.is_empty() {
-                "RPC endpoint or resource not found (HTTP 404)".to_string()
-            } else {
-                format!("Not found: {}", snippet)
-            }));
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(Self::parse_non_json_error(
+        if !status.is_success() {
+            let retry_after = extract_retry_after(&response);
+            let text = response.text().await?;
+            return Err(Self::parse_connect_http_error(
                 status,
                 &text,
                 retry_after.as_deref(),
             ));
         }
 
-        if snippet.is_empty() {
-            Err(CliError::Api(format!("RPC Error {}", status)))
-        } else {
-            Err(CliError::Api(format!("RPC Error {}: {}", status, snippet)))
-        }
+        let content_encoding = response
+            .headers()
+            .get("connect-content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let gzip_allowed = match content_encoding.as_str() {
+            "" | "identity" | "gzip" => true,
+            other => {
+                return Err(CliError::Api(format!(
+                    "Unsupported Connect stream encoding '{}'",
+                    other
+                )));
+            }
+        };
+
+        Ok(ConnectStream::new(response, gzip_allowed))
     }
 }
 

@@ -808,3 +808,41 @@ async fn groups_validation_url_encoding_and_http_errors() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn groups_list_paginated_forwards_query_params() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/groups"))
+        .and(wiremock::matchers::query_param("limit", "5"))
+        .and(wiremock::matchers::query_param("offset", "5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [],
+            "pagination": { "total": 5, "limit": 5, "offset": 5, "hasMore": false }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = human_context(server.uri(), config_path.clone());
+    super::list_paginated(
+        &ctx,
+        &crate::cli::PaginationArgs {
+            limit: Some(5),
+            offset: Some(5),
+        },
+    )
+    .await
+    .unwrap();
+    cleanup_config(config_path.as_path());
+}

@@ -144,7 +144,7 @@ pub enum Commands {
     #[command(subcommand, alias = "backup")]
     Backups(BackupsCommands),
 
-    /// Attach to server consoles [experimental: streaming not yet available]
+    /// Attach to live server consoles
     #[command(subcommand)]
     Console(ConsoleCommands),
 
@@ -360,11 +360,22 @@ pub enum SessionsCommands {
     },
 }
 
+#[derive(Debug, Clone, Args, Default)]
+pub struct PaginationArgs {
+    /// Maximum number of items to return (1-500)
+    #[arg(long)]
+    pub limit: Option<usize>,
+
+    /// Number of items to skip for pagination
+    #[arg(long)]
+    pub offset: Option<usize>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum UsersCommands {
     /// List users
     #[command(alias = "ls")]
-    List,
+    List(PaginationArgs),
 
     /// Get user details
     Get { id: String },
@@ -458,6 +469,9 @@ pub struct ServerListArgs {
     /// Filter by status
     #[arg(long)]
     pub status: Option<String>,
+
+    #[command(flatten)]
+    pub pagination: PaginationArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -610,7 +624,7 @@ pub struct TemplateCreateArgs {
 pub enum TemplatesCommands {
     /// List all templates
     #[command(alias = "ls")]
-    List,
+    List(PaginationArgs),
 
     /// Get template details
     Get { id: String },
@@ -846,7 +860,7 @@ pub struct GroupRolloutArgs {
 pub enum GroupsCommands {
     /// List all server groups
     #[command(alias = "ls")]
-    List,
+    List(PaginationArgs),
 
     /// Get server group details
     Get { id: String },
@@ -1073,7 +1087,7 @@ pub struct NodeUpdateArgs {
 pub enum NodesCommands {
     /// List all nodes
     #[command(alias = "ls")]
-    List,
+    List(PaginationArgs),
 
     /// Get node details
     Get { id: String },
@@ -1387,34 +1401,56 @@ pub enum ApiKeyCommands {
     },
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct ConsoleAttachArgs {
+    /// Server ID
+    pub id: String,
+
+    /// Attach in read-only mode without reading commands from stdin
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Maximum number of recent history lines to print on attach (0 hides history)
+    #[arg(long, value_name = "N")]
+    pub lines: Option<usize>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConsoleCommands {
-    /// Attach to a server console [not yet implemented; use 'aecli servers command' or 'aecli logs server']
-    Attach { id: String },
+    /// Attach to a live server console stream (type ':detach' or press Ctrl+C to exit)
+    Attach(ConsoleAttachArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LogsCommands {
-    /// View logs for a server
+    /// View or stream logs for a server
     Server {
         id: String,
 
         /// Number of lines to request
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, alias = "limit", default_value_t = 100)]
         lines: usize,
 
-        /// Follow live log output [not yet supported; prints latest snapshot with a notice]
+        /// Pagination offset for snapshot queries
+        #[arg(long)]
+        offset: Option<usize>,
+
+        /// Stream live log entries via Connect-RPC (press Ctrl+C to exit)
         #[arg(long)]
         follow: bool,
     },
 
-    /// View system logs
+    /// View or stream system logs
     System {
         /// Number of lines to request
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, alias = "limit", default_value_t = 100)]
         lines: usize,
 
-        /// Follow live log output [not yet supported; prints latest snapshot with a notice]
+        /// Pagination offset for snapshot queries
+        #[arg(long)]
+        offset: Option<usize>,
+
+        /// Stream live log entries via Connect-RPC (press Ctrl+C to exit)
         #[arg(long)]
         follow: bool,
     },
@@ -1464,13 +1500,267 @@ pub enum PluginCacheCommands {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum CustomPluginProvider {
+    #[default]
+    Github,
+    Forgejo,
+    Maven,
+}
+
+impl CustomPluginProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CustomPluginProvider::Github => "github",
+            CustomPluginProvider::Forgejo => "forgejo",
+            CustomPluginProvider::Maven => "maven",
+        }
+    }
+}
+
+#[derive(Clone, Args)]
+pub struct CustomPluginAddArgs {
+    /// Unique lowercase plugin source ID (letters, digits, hyphens)
+    #[arg(long)]
+    pub id: String,
+
+    /// Human-readable display name (defaults to --id)
+    #[arg(long)]
+    pub display_name: Option<String>,
+
+    /// Upstream release provider (github, forgejo, or maven)
+    #[arg(long, value_enum, default_value_t = CustomPluginProvider::Github)]
+    pub provider: CustomPluginProvider,
+
+    /// Repository slug (owner/repo) for github or forgejo providers
+    #[arg(long, alias = "github-repo")]
+    pub repo: Option<String>,
+
+    /// Forgejo/Gitea instance HTTPS base URL (required for --provider forgejo)
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// Maven/Reposilite repository HTTPS URL (required for --provider maven)
+    #[arg(long)]
+    pub maven_repo_url: Option<String>,
+
+    /// Maven groupId (required for --provider maven, e.g. com.example.plugins)
+    #[arg(long)]
+    pub group_id: Option<String>,
+
+    /// Maven software-to-artifact mapping (repeatable, e.g. --artifact PAPER=my-plugin)
+    #[arg(long = "artifact", value_name = "SOFTWARE=ARTIFACT")]
+    pub artifacts: Vec<String>,
+
+    /// Optional Maven artifact classifier (e.g. shaded, all)
+    #[arg(long)]
+    pub classifier: Option<String>,
+
+    /// Release asset filename prefix per software (repeatable, e.g. --asset-prefix PAPER=my-plugin-)
+    #[arg(long = "asset-prefix", value_name = "SOFTWARE=PREFIX")]
+    pub asset_prefixes: Vec<String>,
+
+    /// Optional stale JAR cleanup prefix per software (repeatable, SOFTWARE=PREFIX)
+    #[arg(long = "cleanup-prefix", value_name = "SOFTWARE=PREFIX")]
+    pub cleanup_prefixes: Vec<String>,
+
+    /// Target server software (repeatable; derived from --asset-prefix / --artifact if omitted)
+    #[arg(long = "software", value_name = "SOFTWARE")]
+    pub softwares: Vec<String>,
+
+    /// Pin to a specific release version/tag instead of tracking latest
+    #[arg(long)]
+    pub pinned_version: Option<String>,
+
+    /// Panel environment variable holding Maven username (must match *_USER or *_USERNAME)
+    #[arg(long)]
+    pub username_env: Option<String>,
+
+    /// Inline Maven username (write-only; stored server-side)
+    #[arg(long)]
+    pub username: Option<String>,
+
+    /// Panel environment variable holding auth token (must match *_TOKEN or *_PAT)
+    #[arg(long)]
+    pub token_env: Option<String>,
+
+    /// Inline auth token/PAT (write-only; stored server-side)
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Create source in disabled state
+    #[arg(long)]
+    pub disabled: bool,
+
+    /// Automatically install plugin on matching servers
+    #[arg(long)]
+    pub auto_install: bool,
+}
+
+impl fmt::Debug for CustomPluginAddArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomPluginAddArgs")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("provider", &self.provider)
+            .field("repo", &self.repo)
+            .field("base_url", &self.base_url)
+            .field("maven_repo_url", &self.maven_repo_url)
+            .field("group_id", &self.group_id)
+            .field("artifacts", &self.artifacts)
+            .field("classifier", &self.classifier)
+            .field("asset_prefixes", &self.asset_prefixes)
+            .field("cleanup_prefixes", &self.cleanup_prefixes)
+            .field("softwares", &self.softwares)
+            .field("pinned_version", &self.pinned_version)
+            .field("username_env", &self.username_env)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("disabled", &self.disabled)
+            .field("auto_install", &self.auto_install)
+            .finish()
+    }
+}
+
+#[derive(Clone, Args)]
+pub struct CustomPluginUpdateArgs {
+    /// Custom plugin source ID to update
+    pub source_id: String,
+
+    /// Updated display name
+    #[arg(long)]
+    pub display_name: Option<String>,
+
+    /// Updated provider (github, forgejo, or maven)
+    #[arg(long, value_enum)]
+    pub provider: Option<CustomPluginProvider>,
+
+    /// Updated repository slug (owner/repo) for github or forgejo
+    #[arg(long, alias = "github-repo")]
+    pub repo: Option<String>,
+
+    /// Updated Forgejo/Gitea HTTPS base URL
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// Updated Maven/Reposilite HTTPS repository URL
+    #[arg(long)]
+    pub maven_repo_url: Option<String>,
+
+    /// Updated Maven groupId
+    #[arg(long)]
+    pub group_id: Option<String>,
+
+    /// Replace Maven software-to-artifact mappings (repeatable, SOFTWARE=ARTIFACT)
+    #[arg(long = "artifact", value_name = "SOFTWARE=ARTIFACT")]
+    pub artifacts: Vec<String>,
+
+    /// Updated Maven artifact classifier
+    #[arg(long)]
+    pub classifier: Option<String>,
+
+    /// Replace release asset filename prefixes (repeatable, SOFTWARE=PREFIX)
+    #[arg(long = "asset-prefix", value_name = "SOFTWARE=PREFIX")]
+    pub asset_prefixes: Vec<String>,
+
+    /// Replace stale JAR cleanup prefixes (repeatable, SOFTWARE=PREFIX)
+    #[arg(long = "cleanup-prefix", value_name = "SOFTWARE=PREFIX")]
+    pub cleanup_prefixes: Vec<String>,
+
+    /// Replace target server softwares (repeatable)
+    #[arg(long = "software", value_name = "SOFTWARE")]
+    pub softwares: Vec<String>,
+
+    /// Updated pinned version (pass empty string "" to track latest)
+    #[arg(long)]
+    pub pinned_version: Option<String>,
+
+    /// Updated Maven username environment variable (*_USER / *_USERNAME)
+    #[arg(long)]
+    pub username_env: Option<String>,
+
+    /// Updated inline Maven username (write-only)
+    #[arg(long)]
+    pub username: Option<String>,
+
+    /// Clear stored inline Maven username
+    #[arg(long)]
+    pub clear_username: bool,
+
+    /// Updated auth token environment variable (*_TOKEN / *_PAT)
+    #[arg(long)]
+    pub token_env: Option<String>,
+
+    /// Updated inline auth token/PAT (write-only)
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Clear stored inline auth token
+    #[arg(long)]
+    pub clear_token: bool,
+
+    /// Enable or disable this custom plugin source
+    #[arg(long)]
+    pub enabled: Option<bool>,
+
+    /// Enable or disable auto-install for this custom plugin source
+    #[arg(long)]
+    pub auto_install: Option<bool>,
+}
+
+impl fmt::Debug for CustomPluginUpdateArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomPluginUpdateArgs")
+            .field("source_id", &self.source_id)
+            .field("display_name", &self.display_name)
+            .field("provider", &self.provider)
+            .field("repo", &self.repo)
+            .field("base_url", &self.base_url)
+            .field("maven_repo_url", &self.maven_repo_url)
+            .field("group_id", &self.group_id)
+            .field("artifacts", &self.artifacts)
+            .field("classifier", &self.classifier)
+            .field("asset_prefixes", &self.asset_prefixes)
+            .field("cleanup_prefixes", &self.cleanup_prefixes)
+            .field("softwares", &self.softwares)
+            .field("pinned_version", &self.pinned_version)
+            .field("username_env", &self.username_env)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_username", &self.clear_username)
+            .field("token_env", &self.token_env)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_token", &self.clear_token)
+            .field("enabled", &self.enabled)
+            .field("auto_install", &self.auto_install)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum CustomPluginsCommands {
     /// List operator-configured custom plugin sources (tokens redacted)
     #[command(alias = "ls")]
     List,
 
-    /// Prefetch a custom plugin source from its GitHub Release
+    /// Add a custom plugin source (github, forgejo, or maven)
+    Add(Box<CustomPluginAddArgs>),
+
+    /// Update an existing custom plugin source
+    Update(Box<CustomPluginUpdateArgs>),
+
+    /// Delete a custom plugin source
+    #[command(alias = "rm")]
+    Delete {
+        /// Custom plugin source ID
+        source_id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Prefetch a custom plugin source from its configured provider (GitHub, Forgejo, or Maven)
     Prefetch {
         /// Custom plugin source ID
         source_id: String,
@@ -1549,7 +1839,7 @@ pub enum AeroCommands {
 #[derive(Debug, Subcommand)]
 pub enum MaintenanceCommands {
     /// Show queued or recent background jobs
-    Jobs,
+    Jobs(PaginationArgs),
 
     /// Run maintenance cleanup tasks
     Cleanup {

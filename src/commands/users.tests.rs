@@ -381,3 +381,41 @@ async fn users_get_blocks_path_traversal_encodes_id_and_handles_errors() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn users_list_paginated_forwards_query_params() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/users"))
+        .and(wiremock::matchers::query_param("limit", "2"))
+        .and(wiremock::matchers::query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [cli_user_fixture()],
+            "pagination": { "total": 5, "limit": 2, "offset": 2, "hasMore": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = table_context(server.uri(), config_path.clone());
+    super::list_paginated(
+        &ctx,
+        &crate::cli::PaginationArgs {
+            limit: Some(2),
+            offset: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    cleanup_config(config_path.as_path());
+}

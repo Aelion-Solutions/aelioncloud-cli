@@ -18,6 +18,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PaginationMeta {
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaginatedResponse<T> {
+    pub data: T,
+    pub pagination: Option<PaginationMeta>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoleDetails {
     pub id: String,
@@ -977,6 +992,164 @@ pub struct PluginPrefetchResponse {
     pub job_id: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsoleOpenRequest {
+    #[serde(rename = "serverId")]
+    pub server_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ConsoleLine {
+    #[serde(rename = "serverId", default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(rename = "type", default)]
+    pub line_type: Option<Value>,
+    #[serde(default)]
+    pub content: String,
+}
+
+impl ConsoleLine {
+    pub fn normalized_type(&self) -> &'static str {
+        match &self.line_type {
+            Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
+                "CONSOLE_LINE_STDERR" | "STDERR" => "stderr",
+                "CONSOLE_LINE_SYSTEM" | "SYSTEM" => "system",
+                "CONSOLE_LINE_COMMAND" | "COMMAND" => "command",
+                _ => "stdout",
+            },
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(2) => "stderr",
+                Some(3) => "system",
+                Some(4) => "command",
+                _ => "stdout",
+            },
+            _ => "stdout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ConsoleHistory {
+    #[serde(default)]
+    pub lines: Vec<ConsoleLine>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RpcErrorDetail {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ConsoleEvent {
+    pub line: Option<ConsoleLine>,
+    pub history: Option<ConsoleHistory>,
+    pub error: Option<RpcErrorDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SubscribeLogsFilter {
+    #[serde(rename = "serverId", skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SubscribeLogsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SubscribeLogsFilter>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct StreamLogEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub source: Option<Value>,
+    #[serde(default)]
+    pub level: Option<Value>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub context: Option<Value>,
+    #[serde(rename = "stackTrace", default)]
+    pub stack_trace: Option<String>,
+    #[serde(rename = "nodeId", default)]
+    pub node_id: Option<String>,
+    #[serde(rename = "serverId", default)]
+    pub server_id: Option<String>,
+    #[serde(rename = "userId", default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub timestamp: String,
+}
+
+impl StreamLogEntry {
+    pub fn normalized_level(&self) -> String {
+        match &self.level {
+            Some(Value::String(s)) => s
+                .trim()
+                .strip_prefix("LOG_LEVEL_")
+                .unwrap_or(s.trim())
+                .to_ascii_lowercase(),
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(1) => "debug".to_string(),
+                Some(2) => "info".to_string(),
+                Some(3) => "warn".to_string(),
+                Some(4) => "error".to_string(),
+                Some(5) => "fatal".to_string(),
+                _ => "info".to_string(),
+            },
+            _ => "info".to_string(),
+        }
+    }
+
+    pub fn normalized_source(&self) -> String {
+        match &self.source {
+            Some(Value::String(s)) => s
+                .trim()
+                .strip_prefix("LOG_SOURCE_")
+                .unwrap_or(s.trim())
+                .to_ascii_lowercase(),
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(1) => "backend".to_string(),
+                Some(2) => "daemon".to_string(),
+                Some(3) => "database".to_string(),
+                Some(4) => "api".to_string(),
+                Some(5) => "rpc".to_string(),
+                Some(6) => "client".to_string(),
+                Some(7) => "node".to_string(),
+                Some(8) => "server".to_string(),
+                Some(9) => "jobs".to_string(),
+                Some(10) => "system".to_string(),
+                _ => "system".to_string(),
+            },
+            _ => "system".to_string(),
+        }
+    }
+
+    pub fn into_system_log_entry(self) -> SystemLogEntry {
+        let level = self.normalized_level();
+        let source = self.normalized_source();
+        SystemLogEntry {
+            id: self.id,
+            source,
+            level,
+            message: self.message,
+            context: self.context,
+            stack_trace: self.stack_trace,
+            node_id: self.node_id,
+            server_id: self.server_id,
+            user_id: self.user_id,
+            session_id: None,
+            timestamp: self.timestamp,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CustomPluginSourcesResponse {
     #[serde(default)]
@@ -984,24 +1157,195 @@ pub struct CustomPluginSourcesResponse {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct CustomPluginSourceResponse {
+    pub source: CustomPluginSource,
+}
+
+fn default_custom_plugin_provider() -> String {
+    "github".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CustomPluginSource {
     pub id: String,
     #[serde(rename = "displayName", default)]
     pub display_name: String,
+    #[serde(default = "default_custom_plugin_provider")]
+    pub provider: String,
     #[serde(rename = "githubRepo", default)]
     pub github_repo: String,
+    #[serde(rename = "baseUrl", default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(rename = "mavenRepoUrl", default)]
+    pub maven_repo_url: Option<String>,
+    #[serde(rename = "groupId", default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub artifacts: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub classifier: Option<String>,
     #[serde(rename = "pinnedVersion", default)]
     pub pinned_version: Option<String>,
+    #[serde(rename = "usernameEnv", default)]
+    pub username_env: Option<String>,
+    #[serde(rename = "usernameConfigured", default)]
+    pub username_configured: bool,
     #[serde(rename = "tokenEnv", default)]
     pub token_env: Option<String>,
     #[serde(rename = "tokenConfigured", default)]
     pub token_configured: bool,
     #[serde(default)]
     pub softwares: Vec<String>,
+    #[serde(rename = "assetPrefixes", default)]
+    pub asset_prefixes: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "cleanupPrefix", default)]
+    pub cleanup_prefix: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(rename = "autoInstall", default)]
     pub auto_install: bool,
+}
+
+impl CustomPluginSource {
+    pub fn effective_provider(&self) -> &str {
+        let trimmed = self.provider.trim();
+        if trimmed.is_empty() {
+            "github"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn display_target(&self) -> String {
+        match self.effective_provider() {
+            "forgejo" => {
+                let repo = self
+                    .repo
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or(&self.github_repo);
+                match self.base_url.as_deref().filter(|v| !v.trim().is_empty()) {
+                    Some(base) if !repo.is_empty() => {
+                        format!("{}/{}", base.trim_end_matches('/'), repo)
+                    }
+                    Some(base) => base.to_string(),
+                    None => repo.to_string(),
+                }
+            }
+            "maven" => {
+                let group = self.group_id.as_deref().unwrap_or_default();
+                match self
+                    .maven_repo_url
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(url) if !group.is_empty() => format!("{} ({})", group, url),
+                    Some(url) => url.to_string(),
+                    None => group.to_string(),
+                }
+            }
+            _ => self.github_repo.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct CustomPluginSourceUpsertRequest {
+    pub id: String,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    pub provider: String,
+    #[serde(rename = "githubRepo", skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
+    #[serde(rename = "baseUrl", skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(rename = "mavenRepoUrl", skip_serializing_if = "Option::is_none")]
+    pub maven_repo_url: Option<String>,
+    #[serde(rename = "groupId", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub artifacts: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<String>,
+    #[serde(rename = "pinnedVersion", skip_serializing_if = "Option::is_none")]
+    pub pinned_version: Option<String>,
+    #[serde(rename = "usernameEnv", skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(rename = "tokenEnv", skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(rename = "clearToken", skip_serializing_if = "Option::is_none")]
+    pub clear_token: Option<bool>,
+    #[serde(rename = "clearUsername", skip_serializing_if = "Option::is_none")]
+    pub clear_username: Option<bool>,
+    pub softwares: Vec<String>,
+    #[serde(
+        rename = "assetPrefixes",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub asset_prefixes: std::collections::BTreeMap<String, String>,
+    #[serde(
+        rename = "cleanupPrefix",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub cleanup_prefix: std::collections::BTreeMap<String, String>,
+    pub enabled: bool,
+    #[serde(rename = "autoInstall")]
+    pub auto_install: bool,
+}
+
+impl fmt::Debug for CustomPluginSourceUpsertRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomPluginSourceUpsertRequest")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("provider", &self.provider)
+            .field("github_repo", &self.github_repo)
+            .field("base_url", &self.base_url)
+            .field("repo", &self.repo)
+            .field("maven_repo_url", &self.maven_repo_url)
+            .field("group_id", &self.group_id)
+            .field("artifacts", &self.artifacts)
+            .field("classifier", &self.classifier)
+            .field("pinned_version", &self.pinned_version)
+            .field("username_env", &self.username_env)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_token", &self.clear_token)
+            .field("clear_username", &self.clear_username)
+            .field("softwares", &self.softwares)
+            .field("asset_prefixes", &self.asset_prefixes)
+            .field("cleanup_prefix", &self.cleanup_prefix)
+            .field("enabled", &self.enabled)
+            .field("auto_install", &self.auto_install)
+            .finish()
+    }
+}
+
+impl CustomPluginSourceUpsertRequest {
+    pub fn redacted_for_display(&self) -> Value {
+        let mut val = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(obj) = val.as_object_mut() {
+            if obj.get("token").is_some_and(|v| !v.is_null()) {
+                obj.insert("token".to_string(), Value::String("[REDACTED]".to_string()));
+            }
+            if obj.get("username").is_some_and(|v| !v.is_null()) {
+                obj.insert(
+                    "username".to_string(),
+                    Value::String("[REDACTED]".to_string()),
+                );
+            }
+        }
+        val
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

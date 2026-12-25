@@ -256,7 +256,7 @@ fn parse_all_command_groups_and_aliases() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "console", "attach", "srv_1"]).command,
-        Commands::Console(ConsoleCommands::Attach { .. })
+        Commands::Console(ConsoleCommands::Attach(_))
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "logs", "server", "srv_1", "--lines", "50"]).command,
@@ -475,15 +475,15 @@ fn parse_context_flag_alias_singular_command_aliases_and_after_help() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "node", "ls"]).command,
-        Commands::Nodes(NodesCommands::List)
+        Commands::Nodes(NodesCommands::List(_))
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "group", "ls"]).command,
-        Commands::Groups(GroupsCommands::List)
+        Commands::Groups(GroupsCommands::List(_))
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "template", "ls"]).command,
-        Commands::Templates(TemplatesCommands::List)
+        Commands::Templates(TemplatesCommands::List(_))
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "backup", "ls", "--server", "srv_1"]).command,
@@ -495,7 +495,7 @@ fn parse_context_flag_alias_singular_command_aliases_and_after_help() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "user", "ls"]).command,
-        Commands::Users(UsersCommands::List)
+        Commands::Users(UsersCommands::List(_))
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "session", "ls"]).command,
@@ -801,7 +801,7 @@ fn parse_defaults_aliases_hyphen_values_and_subcommands() {
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "users", "ls"]).command,
-        Commands::Users(UsersCommands::List)
+        Commands::Users(UsersCommands::List(_))
     ));
 
     // Servers lifecycle, proxy-children, hyphenated console commands, disk/cores/proxy-mode
@@ -1062,12 +1062,13 @@ fn parse_defaults_aliases_hyphen_values_and_subcommands() {
         Cli::parse_from(["aecli", "logs", "system", "--follow"]).command,
         Commands::Logs(LogsCommands::System {
             lines: 100,
+            offset: None,
             follow: true
         })
     ));
     assert!(matches!(
         Cli::parse_from(["aecli", "maintenance", "jobs"]).command,
-        Commands::Maintenance(MaintenanceCommands::Jobs)
+        Commands::Maintenance(MaintenanceCommands::Jobs(_))
     ));
 
     // MCP default serve, explicit serve, flags, and config/print-config
@@ -1198,4 +1199,169 @@ fn invalid_cli_invocations_return_clap_errors() {
             bad_argv
         );
     }
+}
+
+#[test]
+fn parse_streaming_pagination_and_multi_provider_custom_plugin_flags() {
+    match Cli::parse_from([
+        "aecli",
+        "console",
+        "attach",
+        "srv_42",
+        "--read-only",
+        "--lines",
+        "25",
+    ])
+    .command
+    {
+        Commands::Console(ConsoleCommands::Attach(args)) => {
+            assert_eq!(args.id, "srv_42");
+            assert!(args.read_only);
+            assert_eq!(args.lines, Some(25));
+        }
+        _ => panic!("expected console attach"),
+    }
+
+    match Cli::parse_from([
+        "aecli", "logs", "server", "srv_1", "--limit", "40", "--offset", "20", "--follow",
+    ])
+    .command
+    {
+        Commands::Logs(LogsCommands::Server {
+            id,
+            lines,
+            offset,
+            follow,
+        }) => {
+            assert_eq!(id, "srv_1");
+            assert_eq!(lines, 40);
+            assert_eq!(offset, Some(20));
+            assert!(follow);
+        }
+        _ => panic!("expected logs server"),
+    }
+
+    match Cli::parse_from([
+        "aecli", "servers", "list", "--limit", "50", "--offset", "100",
+    ])
+    .command
+    {
+        Commands::Servers(ServersCommands::List(args)) => {
+            assert_eq!(args.pagination.limit, Some(50));
+            assert_eq!(args.pagination.offset, Some(100));
+        }
+        _ => panic!("expected servers list"),
+    }
+
+    match Cli::parse_from(["aecli", "nodes", "list", "--limit", "10", "--offset", "5"]).command {
+        Commands::Nodes(NodesCommands::List(page)) => {
+            assert_eq!(page.limit, Some(10));
+            assert_eq!(page.offset, Some(5));
+        }
+        _ => panic!("expected nodes list"),
+    }
+
+    match Cli::parse_from(["aecli", "groups", "list", "--limit", "25"]).command {
+        Commands::Groups(GroupsCommands::List(page)) => assert_eq!(page.limit, Some(25)),
+        _ => panic!("expected groups list"),
+    }
+
+    match Cli::parse_from(["aecli", "templates", "list", "--offset", "15"]).command {
+        Commands::Templates(TemplatesCommands::List(page)) => assert_eq!(page.offset, Some(15)),
+        _ => panic!("expected templates list"),
+    }
+
+    match Cli::parse_from(["aecli", "users", "list", "--limit", "20"]).command {
+        Commands::Users(UsersCommands::List(page)) => assert_eq!(page.limit, Some(20)),
+        _ => panic!("expected users list"),
+    }
+
+    match Cli::parse_from([
+        "aecli",
+        "maintenance",
+        "jobs",
+        "--limit",
+        "30",
+        "--offset",
+        "60",
+    ])
+    .command
+    {
+        Commands::Maintenance(MaintenanceCommands::Jobs(page)) => {
+            assert_eq!(page.limit, Some(30));
+            assert_eq!(page.offset, Some(60));
+        }
+        _ => panic!("expected maintenance jobs"),
+    }
+
+    match Cli::parse_from([
+        "aecli",
+        "plugins",
+        "custom",
+        "add",
+        "--id",
+        "my-mvn",
+        "--provider",
+        "maven",
+        "--maven-repo-url",
+        "https://maven.example.com/private",
+        "--group-id",
+        "com.example",
+        "--artifact",
+        "PAPER=my-plugin",
+        "--classifier",
+        "shaded",
+        "--username",
+        "secret-user",
+        "--token",
+        "secret-token",
+    ])
+    .command
+    {
+        Commands::Plugins(PluginsCommands::Custom(CustomPluginsCommands::Add(args))) => {
+            let dbg = format!("{:?}", args);
+            assert!(!dbg.contains("secret-user"));
+            assert!(!dbg.contains("secret-token"));
+            assert!(dbg.contains("[REDACTED]"));
+            assert_eq!(args.id, "my-mvn");
+            assert_eq!(args.provider.as_str(), "maven");
+        }
+        _ => panic!("expected plugins custom add"),
+    }
+
+    match Cli::parse_from([
+        "aecli",
+        "plugins",
+        "custom",
+        "update",
+        "my-fj",
+        "--provider",
+        "forgejo",
+        "--base-url",
+        "https://git.example.com",
+        "--repo",
+        "team/plug",
+        "--token",
+        "secret-fj-token",
+        "--clear-username",
+    ])
+    .command
+    {
+        Commands::Plugins(PluginsCommands::Custom(CustomPluginsCommands::Update(args))) => {
+            let dbg = format!("{:?}", args);
+            assert!(!dbg.contains("secret-fj-token"));
+            assert!(dbg.contains("[REDACTED]"));
+            assert_eq!(args.source_id, "my-fj");
+            assert!(args.clear_username);
+        }
+        _ => panic!("expected plugins custom update"),
+    }
+
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "custom", "rm", "my-fj", "--force"]).command,
+        Commands::Plugins(PluginsCommands::Custom(CustomPluginsCommands::Delete {
+            force: true,
+            ..
+        }))
+    ));
 }

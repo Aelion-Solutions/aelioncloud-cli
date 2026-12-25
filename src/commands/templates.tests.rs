@@ -599,3 +599,41 @@ async fn templates_streaming_zip_upload_preserves_multi_chunk_payload() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn templates_list_paginated_forwards_query_params() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/templates"))
+        .and(wiremock::matchers::query_param("limit", "15"))
+        .and(wiremock::matchers::query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [],
+            "pagination": { "total": 20, "limit": 15, "offset": 0, "hasMore": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = human_context(server.uri(), config_path.clone());
+    super::list_paginated(
+        &ctx,
+        &crate::cli::PaginationArgs {
+            limit: Some(15),
+            offset: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    cleanup_config(config_path.as_path());
+}

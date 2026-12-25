@@ -1,14 +1,19 @@
 use super::{
-    checked_download_size, compute_retry_delay, is_retryable_method, is_retryable_status,
-    parse_retry_after, validate_redirect_target, ApiClient, RetryPolicy,
-    DEFAULT_MAX_DOWNLOAD_BYTES, MAX_ERROR_SNIPPET_LEN, MAX_REDIRECTS,
+    checked_download_size, compute_retry_delay, encode_connect_frame, is_retryable_method,
+    is_retryable_status, parse_retry_after, validate_redirect_target, ApiClient, ConnectFrame,
+    ConnectFrameDecoder, RetryPolicy, CONNECT_FLAG_COMPRESSED, CONNECT_FLAG_END_STREAM,
+    DEFAULT_MAX_DOWNLOAD_BYTES, MAX_CONNECT_FRAME_BYTES, MAX_ERROR_SNIPPET_LEN, MAX_REDIRECTS,
 };
 use crate::config::{AuthKind, Config};
 use crate::error::CliError;
+use crate::types::PaginationMeta;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use reqwest::multipart::Form;
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::json;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1283,4 +1288,276 @@ async fn api_client_retries_transient_get_timeout_and_streams_download_with_size
         .unwrap_err();
     assert!(matches!(err_403, CliError::Forbidden(_)));
     assert!(!capped_file.exists());
+}
+
+#[test]
+fn connect_frame_encoder_and_decoder_handle_split_chunks_gzip_and_errors() {
+    let f1 = encode_connect_frame(&json!({"value": "first"})).unwrap();
+    let f2 = encode_connect_frame(&json!({"value": "second"})).unwrap();
+
+    // EndStream clean empty object
+    let end_payload = b"{}";
+    let mut end_frame = vec![CONNECT_FLAG_END_STREAM];
+    end_frame.extend_from_slice(&(end_payload.len() as u32).to_be_bytes());
+    end_frame.extend_from_slice(end_payload);
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&f1);
+    wire.extend_from_slice(&f2);
+    wire.extend_from_slice(&end_frame);
+
+    // Feed 1 byte at a time across frame header and payload boundaries
+    let mut decoder = ConnectFrameDecoder::new(MAX_CONNECT_FRAME_BYTES, true);
+    let mut frames = Vec::new();
+    for byte in &wire {
+        decoder.push(&[*byte]);
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            frames.push(frame);
+        }
+    }
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[0],
+        ConnectFrame::Message(br#"{"value":"first"}"#.to_vec())
+    );
+    assert_eq!(
+        frames[1],
+        ConnectFrame::Message(br#"{"value":"second"}"#.to_vec())
+    );
+    assert_eq!(frames[2], ConnectFrame::EndStream);
+    assert!(decoder.is_ended());
+    assert!(!decoder.has_pending_bytes());
+
+    // Gzip compressed frame
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(br#"{"value":"compressed"}"#).unwrap();
+    let compressed = gz.finish().unwrap();
+    let mut gz_frame = vec![CONNECT_FLAG_COMPRESSED];
+    gz_frame.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    gz_frame.extend_from_slice(&compressed);
+
+    let mut gz_decoder = ConnectFrameDecoder::new(1024, true);
+    gz_decoder.push(&gz_frame);
+    assert_eq!(
+        gz_decoder.next_frame().unwrap(),
+        Some(ConnectFrame::Message(br#"{"value":"compressed"}"#.to_vec()))
+    );
+
+    // Gzip rejected when disabled
+    let mut no_gz = ConnectFrameDecoder::new(1024, false);
+    no_gz.push(&gz_frame);
+    assert!(matches!(no_gz.next_frame(), Err(CliError::Api(_))));
+
+    // Gzip bomb exceeding max_frame_bytes rejected
+    let mut tiny_gz_decoder = ConnectFrameDecoder::new(8, true);
+    tiny_gz_decoder.push(&gz_frame);
+    assert!(matches!(
+        tiny_gz_decoder.next_frame(),
+        Err(CliError::Api(_))
+    ));
+
+    // Corrupt gzip frame rejected
+    let mut bad_gz = vec![CONNECT_FLAG_COMPRESSED];
+    bad_gz.extend_from_slice(&4u32.to_be_bytes());
+    bad_gz.extend_from_slice(b"nope");
+    let mut bad_gz_dec = ConnectFrameDecoder::new(1024, true);
+    bad_gz_dec.push(&bad_gz);
+    assert!(matches!(bad_gz_dec.next_frame(), Err(CliError::Api(_))));
+
+    // Oversized frame header rejected
+    let mut huge = vec![0x00];
+    huge.extend_from_slice(&2048u32.to_be_bytes());
+    let mut small_dec = ConnectFrameDecoder::new(64, true);
+    small_dec.push(&huge);
+    assert!(matches!(small_dec.next_frame(), Err(CliError::Api(_))));
+
+    // EndStream typed error envelopes
+    let error_cases = [
+        ("unauthenticated", "Token expired", "auth"),
+        ("permission_denied", "No console access", "forbidden"),
+        ("not_found", "Missing server", "not_found"),
+        ("invalid_argument", "Bad serverId", "config"),
+        ("unavailable", "Node disconnected", "network"),
+        ("internal", "Boom", "api"),
+        ("", "Unnamed", "api"),
+        ("unknown", "", "api"),
+    ];
+    for (code, message, expected_kind) in error_cases {
+        let payload = serde_json::to_vec(&json!({
+            "error": {"code": code, "message": message}
+        }))
+        .unwrap();
+        let mut frame = vec![CONNECT_FLAG_END_STREAM];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        let mut dec = ConnectFrameDecoder::new(1024, true);
+        dec.push(&frame);
+        let err = dec.next_frame().unwrap_err();
+        assert_eq!(err.kind(), expected_kind, "for code={code}");
+    }
+
+    // Empty EndStream payload succeeds cleanly
+    let mut empty_end = vec![CONNECT_FLAG_END_STREAM];
+    empty_end.extend_from_slice(&0u32.to_be_bytes());
+    let mut empty_dec = ConnectFrameDecoder::new(1024, true);
+    empty_dec.push(&empty_end);
+    assert_eq!(
+        empty_dec.next_frame().unwrap(),
+        Some(ConnectFrame::EndStream)
+    );
+
+    // Malformed JSON in EndStream fails cleanly
+    let mut malformed_end = vec![CONNECT_FLAG_END_STREAM];
+    malformed_end.extend_from_slice(&3u32.to_be_bytes());
+    malformed_end.extend_from_slice(b"{x}");
+    let mut mal_dec = ConnectFrameDecoder::new(1024, true);
+    mal_dec.push(&malformed_end);
+    assert!(matches!(mal_dec.next_frame(), Err(CliError::Api(_))));
+
+    // Oversized request rejected by encode_connect_frame
+    let huge_req = "a".repeat(MAX_CONNECT_FRAME_BYTES + 16);
+    assert!(matches!(
+        encode_connect_frame(&huge_req),
+        Err(CliError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn open_connect_stream_and_get_paginated_cover_success_and_error_paths() {
+    let server = MockServer::start().await;
+
+    // 1. Paginated envelope with sibling pagination
+    Mock::given(method("GET"))
+        .and(path("/api/paginated"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [{ "value": "a" }, { "value": "b" }],
+            "pagination": { "total": 10, "limit": 2, "offset": 4, "hasMore": true }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Legacy response without pagination
+    Mock::given(method("GET"))
+        .and(path("/api/legacy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [{ "value": "only" }]
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Connect stream success
+    let mut ok_stream = encode_connect_frame(&json!({"value": "live-1"})).unwrap();
+    let end_payload = b"{}";
+    ok_stream.push(CONNECT_FLAG_END_STREAM);
+    ok_stream.extend_from_slice(&(end_payload.len() as u32).to_be_bytes());
+    ok_stream.extend_from_slice(end_payload);
+
+    Mock::given(method("POST"))
+        .and(path("/rpc/test.Service/Stream"))
+        .and(header("content-type", "application/connect+json"))
+        .and(header("connect-protocol-version", "1"))
+        .and(header("x-api-key", "ael_stream_key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/connect+json")
+                .set_body_bytes(ok_stream),
+        )
+        .mount(&server)
+        .await;
+
+    // 4. Connect stream truncated frame on EOF
+    Mock::given(method("POST"))
+        .and(path("/rpc/test.Service/Truncated"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(vec![0x00, 0x00, 0x00, 0x00, 0x20, b'{']),
+        )
+        .mount(&server)
+        .await;
+
+    // 5. Connect stream unsupported encoding
+    Mock::given(method("POST"))
+        .and(path("/rpc/test.Service/BadEncoding"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("connect-content-encoding", "br")
+                .set_body_bytes(Vec::new()),
+        )
+        .mount(&server)
+        .await;
+
+    // 6. Connect stream HTTP 403 error
+    Mock::given(method("POST"))
+        .and(path("/rpc/test.Service/Denied"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "code": "permission_denied",
+            "message": "Missing logs.read"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(config_for(
+        &server.uri(),
+        AuthKind::ApiKey,
+        Some("ael_stream_key"),
+    ));
+
+    let paged = client
+        .get_paginated::<Vec<Example>>("/api/paginated")
+        .await
+        .unwrap();
+    assert_eq!(paged.data.len(), 2);
+    assert_eq!(
+        paged.pagination,
+        Some(PaginationMeta {
+            total: 10,
+            limit: 2,
+            offset: 4,
+            has_more: true,
+        })
+    );
+
+    let legacy = client
+        .get_paginated::<Vec<Example>>("/api/legacy")
+        .await
+        .unwrap();
+    assert_eq!(legacy.data.len(), 1);
+    assert_eq!(legacy.pagination, None);
+
+    let mut stream = client
+        .open_connect_stream("/rpc/test.Service/Stream", &json!({"id": "1"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.next_message::<Example>().await.unwrap(),
+        Some(Example {
+            value: "live-1".to_string()
+        })
+    );
+    assert_eq!(stream.next_message::<Example>().await.unwrap(), None);
+    assert_eq!(stream.next_message::<Example>().await.unwrap(), None);
+
+    let mut truncated = client
+        .open_connect_stream("/rpc/test.Service/Truncated", &json!({}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        truncated.next_message::<Example>().await,
+        Err(CliError::Network(_))
+    ));
+
+    assert!(matches!(
+        client
+            .open_connect_stream("/rpc/test.Service/BadEncoding", &json!({}))
+            .await,
+        Err(CliError::Api(_))
+    ));
+
+    assert!(matches!(
+        client
+            .open_connect_stream("/rpc/test.Service/Denied", &json!({}))
+            .await,
+        Err(CliError::Forbidden(_))
+    ));
 }

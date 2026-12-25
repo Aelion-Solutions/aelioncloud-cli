@@ -47,6 +47,7 @@ pub enum CliError {
     #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
     Json(String),
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[error("{} {}", "warn".yellow().bold(), redact_secrets(.0))]
     NotImplemented(String),
 

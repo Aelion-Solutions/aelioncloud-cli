@@ -1,13 +1,14 @@
 use super::{
-    confirm_action_with, create_spinner, create_spinner_with, create_table,
-    dry_run_or_not_implemented, format_bytes, format_date, format_status, init_output,
-    not_implemented, output_options, print_dry_run, print_dry_run_with, print_error, print_info,
-    print_info_with, print_json, print_section, print_section_with, print_success,
-    print_success_with, print_warn, print_warn_with, scaffold_payload, should_enable_color,
-    truncate, OutputOptions,
+    append_pagination_params, confirm_action_with, create_spinner, create_spinner_with,
+    create_table, dry_run_or_not_implemented, format_bytes, format_date, format_pagination_footer,
+    format_status, init_output, not_implemented, output_options, print_dry_run, print_dry_run_with,
+    print_error, print_info, print_info_with, print_json, print_pagination_footer, print_section,
+    print_section_with, print_success, print_success_with, print_warn, print_warn_with,
+    scaffold_payload, should_enable_color, truncate, OutputOptions,
 };
-use crate::cli::{CommandContext, GlobalArgs};
+use crate::cli::{CommandContext, GlobalArgs, PaginationArgs};
 use crate::error::CliError;
+use crate::types::PaginationMeta;
 use serde::Serialize;
 
 #[test]
@@ -316,4 +317,105 @@ fn dry_run_table_and_warn_helpers_cover_human_json_and_quiet_modes() {
     let rendered = table.to_string();
     assert!(rendered.contains("srv_full_untruncated_id"));
     assert!(!rendered.contains('|'));
+}
+
+#[test]
+fn pagination_params_and_footer_cover_all_cases() {
+    let mut params = Vec::new();
+    append_pagination_params(
+        &mut params,
+        &PaginationArgs {
+            limit: Some(50),
+            offset: Some(100),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        params,
+        vec![("limit", "50".to_string()), ("offset", "100".to_string())]
+    );
+
+    assert!(matches!(
+        append_pagination_params(
+            &mut Vec::new(),
+            &PaginationArgs {
+                limit: Some(0),
+                offset: None
+            }
+        ),
+        Err(CliError::Config(_))
+    ));
+    assert!(matches!(
+        append_pagination_params(
+            &mut Vec::new(),
+            &PaginationArgs {
+                limit: Some(501),
+                offset: None
+            }
+        ),
+        Err(CliError::Config(_))
+    ));
+
+    // Unpaginated full list -> None
+    assert_eq!(
+        format_pagination_footer(
+            10,
+            &PaginationMeta {
+                total: 10,
+                limit: 10,
+                offset: 0,
+                has_more: false,
+            }
+        ),
+        None
+    );
+    // Empty total -> None
+    assert_eq!(
+        format_pagination_footer(
+            0,
+            &PaginationMeta {
+                total: 0,
+                limit: 50,
+                offset: 0,
+                has_more: false,
+            }
+        ),
+        None
+    );
+    // First page with more
+    let page1 = PaginationMeta {
+        total: 234,
+        limit: 50,
+        offset: 0,
+        has_more: true,
+    };
+    assert_eq!(
+        format_pagination_footer(50, &page1).as_deref(),
+        Some("Showing 1-50 of 234 (pass --offset 50 for next page)")
+    );
+    // Final page
+    let last_page = PaginationMeta {
+        total: 234,
+        limit: 50,
+        offset: 200,
+        has_more: false,
+    };
+    assert_eq!(
+        format_pagination_footer(34, &last_page).as_deref(),
+        Some("Showing 201-234 of 234")
+    );
+    // Offset past end
+    let past_end = PaginationMeta {
+        total: 234,
+        limit: 50,
+        offset: 300,
+        has_more: false,
+    };
+    assert_eq!(
+        format_pagination_footer(0, &past_end).as_deref(),
+        Some("Showing 0 of 234 (offset 300)")
+    );
+
+    print_pagination_footer(50, Some(&page1));
+    print_pagination_footer(10, None);
 }
