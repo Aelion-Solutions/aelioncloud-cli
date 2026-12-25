@@ -342,8 +342,9 @@ pub async fn upload_zip(
     }
 
     let config = context.require_auth()?;
-    let bytes = std::fs::read(zip_path)?;
-    if bytes.is_empty() {
+    let file = tokio::fs::File::open(zip_path).await?;
+    let file_size = file.metadata().await?.len();
+    if file_size == 0 {
         return Err(CliError::Config("ZIP file is empty".to_string()));
     }
 
@@ -352,19 +353,10 @@ pub async fn upload_zip(
         format!("Uploading and extracting {}...", file_name),
     );
 
-    let part = match Part::bytes(bytes)
+    let part = Part::stream_with_length(file, file_size)
         .file_name(file_name)
         .mime_str("application/zip")
-    {
-        Ok(part) => part,
-        Err(err) => {
-            spinner.finish_and_clear();
-            return Err(CliError::Config(format!(
-                "Failed to build multipart upload: {}",
-                err
-            )));
-        }
-    };
+        .map_err(|err| CliError::Config(format!("Failed to build multipart upload: {}", err)))?;
     let mut form = Form::new().part("zipFile", part);
     if clear {
         form = form.text("clearExisting", "true");

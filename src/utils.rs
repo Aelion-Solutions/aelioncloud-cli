@@ -181,7 +181,25 @@ pub fn output_options() -> &'static OutputOptions {
     })
 }
 
-pub fn create_spinner(enabled: bool, message: impl Into<String>) -> ProgressBar {
+pub struct Spinner(ProgressBar);
+
+impl std::ops::Deref for Spinner {
+    type Target = ProgressBar;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        if !self.0.is_finished() {
+            self.0.finish_and_clear();
+        }
+    }
+}
+
+pub fn create_spinner(enabled: bool, message: impl Into<String>) -> Spinner {
     create_spinner_with(output_options(), enabled, message)
 }
 
@@ -189,9 +207,9 @@ pub(crate) fn create_spinner_with(
     options: &OutputOptions,
     enabled: bool,
     message: impl Into<String>,
-) -> ProgressBar {
+) -> Spinner {
     if !enabled {
-        return ProgressBar::hidden();
+        return Spinner(ProgressBar::hidden());
     }
 
     let spinner = ProgressBar::new_spinner();
@@ -208,7 +226,7 @@ pub(crate) fn create_spinner_with(
     spinner.set_prefix(label_wait().to_string());
     spinner.set_message(message.into());
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
-    spinner
+    Spinner(spinner)
 }
 
 pub fn print_json<T: Serialize>(value: &T) {

@@ -1,4 +1,7 @@
-use super::{create, delete, list, panel_export, restore};
+use super::{
+    create, delete, list, panel_export, panel_export_with_limit, restore,
+    validate_export_destination,
+};
 use crate::cli::{BackupCreateArgs, BackupRestoreArgs, CommandContext, GlobalArgs};
 use crate::commands::test_support::{
     cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
@@ -502,6 +505,155 @@ async fn backups_reject_path_traversal_and_handle_http_errors() {
         panel_export(&err_ctx, None).await,
         Err(CliError::Auth(_))
     ));
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn panel_export_streaming_handles_raw_json_all_types_errors_limits_and_unsafe_paths() {
+    init_test_output();
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+
+    // Validate destination path guards (empty, directory, symlink)
+    assert!(matches!(
+        validate_export_destination(std::path::Path::new("")),
+        Err(CliError::Config(_))
+    ));
+    assert!(matches!(
+        validate_export_destination(temp_dir.path()),
+        Err(CliError::Config(_))
+    ));
+    let real_file = temp_dir.path().join("real.json");
+    fs::write(&real_file, b"{}").unwrap();
+    let link_file = temp_dir.path().join("link.json");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+        assert!(matches!(
+            validate_export_destination(&link_file),
+            Err(CliError::Config(_))
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&real_file, &link_file).is_ok() {
+            assert!(matches!(
+                validate_export_destination(&link_file),
+                Err(CliError::Config(_))
+            ));
+        }
+    }
+
+    // 1. Raw non-envelope JSON exercising every JSON type (null, bool, i64, u64, f64, str, seq, map)
+    let raw_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/backup/full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": "3.0",
+            "active": true,
+            "offset": -42,
+            "count": 100,
+            "ratio": 1.5,
+            "empty": null,
+            "tags": ["alpha", "beta"],
+            "nested": { "k": "v" }
+        })))
+        .mount(&raw_server)
+        .await;
+    save_authenticated_config(
+        config_path.as_path(),
+        &raw_server.uri(),
+        AuthKind::Jwt,
+        "tok",
+    );
+    let raw_ctx = test_context(raw_server.uri(), config_path.clone());
+    let raw_out = temp_dir.path().join("raw-export.json");
+    panel_export(&raw_ctx, Some(raw_out.as_path()))
+        .await
+        .unwrap();
+    let parsed_raw: Value = serde_json::from_str(&fs::read_to_string(&raw_out).unwrap()).unwrap();
+    assert_eq!(parsed_raw["version"], "3.0");
+    assert_eq!(parsed_raw["active"], true);
+    assert_eq!(parsed_raw["offset"], -42);
+    assert_eq!(parsed_raw["count"], 100);
+    assert_eq!(parsed_raw["ratio"], 1.5);
+    assert!(parsed_raw["empty"].is_null());
+    assert_eq!(parsed_raw["tags"], json!(["alpha", "beta"]));
+
+    // 2. Envelope with success=true and omitted data writes "null" cleanly
+    let null_data_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/backup/full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+        .mount(&null_data_server)
+        .await;
+    save_authenticated_config(
+        config_path.as_path(),
+        &null_data_server.uri(),
+        AuthKind::Jwt,
+        "tok",
+    );
+    let null_ctx = test_context(null_data_server.uri(), config_path.clone());
+    let null_out = temp_dir.path().join("null-data.json");
+    panel_export(&null_ctx, Some(null_out.as_path()))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&null_out).unwrap(), "null");
+
+    // 3. Envelope with success=false fails cleanly and leaves NO destination file
+    let err_env_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/backup/full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": false,
+            "error": { "code": "EXPORT_FAILED", "message": "Panel export failed" },
+            "message": "Panel export failed"
+        })))
+        .mount(&err_env_server)
+        .await;
+    save_authenticated_config(
+        config_path.as_path(),
+        &err_env_server.uri(),
+        AuthKind::Jwt,
+        "tok",
+    );
+    let err_env_ctx = test_context(err_env_server.uri(), config_path.clone());
+    let err_out = temp_dir.path().join("should-not-exist.json");
+    let err = panel_export(&err_env_ctx, Some(err_out.as_path()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Panel export failed"));
+    assert!(!err_out.exists());
+
+    // 4. Malformed JSON fails cleanly without writing destination file
+    let bad_json_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/backup/full"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{bad-json"))
+        .mount(&bad_json_server)
+        .await;
+    save_authenticated_config(
+        config_path.as_path(),
+        &bad_json_server.uri(),
+        AuthKind::Jwt,
+        "tok",
+    );
+    let bad_ctx = test_context(bad_json_server.uri(), config_path.clone());
+    let bad_out = temp_dir.path().join("bad-export.json");
+    assert!(panel_export(&bad_ctx, Some(bad_out.as_path()))
+        .await
+        .is_err());
+    assert!(!bad_out.exists());
+
+    // 5. Size cap rejects oversized export cleanly without creating destination file
+    let capped_out = temp_dir.path().join("capped-export.json");
+    let cap_err = panel_export_with_limit(&raw_ctx, Some(capped_out.as_path()), 16)
+        .await
+        .unwrap_err();
+    assert!(cap_err.to_string().contains("safety limit"));
+    assert!(!capped_out.exists());
 
     cleanup_config(config_path.as_path());
 }

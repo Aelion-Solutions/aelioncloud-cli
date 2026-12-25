@@ -9,19 +9,46 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::AsyncWriteExt;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_RETRIES: usize = 2;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(150);
+const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 const MAX_REDIRECTS: usize = 5;
 const MAX_ERROR_SNIPPET_LEN: usize = 240;
+
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_PANEL_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryPolicy {
+    pub max_retries: usize,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_delay: DEFAULT_RETRY_MAX_DELAY,
+        }
+    }
+}
 
 pub struct ApiClient {
     client: std::result::Result<Client, String>,
     config: Config,
+    retry_policy: RetryPolicy,
 }
 
 impl fmt::Debug for ApiClient {
@@ -48,6 +75,7 @@ impl ApiClient {
         Ok(Self {
             client: Ok(client),
             config,
+            retry_policy: RetryPolicy::default(),
         })
     }
 
@@ -57,7 +85,17 @@ impl ApiClient {
         request_timeout: Duration,
     ) -> Self {
         let client = Self::build_client(connect_timeout, request_timeout);
-        Self { client, config }
+        Self {
+            client,
+            config,
+            retry_policy: RetryPolicy::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
     }
 
     fn build_client(
@@ -419,8 +457,72 @@ impl ApiClient {
         }
     }
 
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        timeout_override: Option<Duration>,
+    ) -> Result<Response> {
+        let max_retries = if is_retryable_method(&method) {
+            self.retry_policy.max_retries
+        } else {
+            0
+        };
+
+        let mut attempt = 0usize;
+        loop {
+            let mut req = self.request(method.clone(), path)?;
+            if let Some(timeout) = timeout_override {
+                req = req.timeout(timeout);
+            }
+
+            match req.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if attempt < max_retries && is_retryable_status(status) {
+                        let retry_after = extract_retry_after(&response);
+                        let delay =
+                            compute_retry_delay(self.retry_policy, attempt, retry_after.as_deref());
+                        tracing::warn!(
+                            method = %method,
+                            path = sanitize_path_for_log(path),
+                            status = %status,
+                            attempt = attempt + 1,
+                            max_retries = max_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            "transient upstream status; retrying idempotent request"
+                        );
+                        drop(response);
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok(response);
+                }
+                Err(err) => {
+                    if attempt < max_retries && is_retryable_transport_error(&err) {
+                        let delay = compute_retry_delay(self.retry_policy, attempt, None);
+                        tracing::warn!(
+                            method = %method,
+                            path = sanitize_path_for_log(path),
+                            attempt = attempt + 1,
+                            max_retries = max_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %redact_secrets(&err.to_string()),
+                            "transient transport error; retrying idempotent request"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(CliError::from(err));
+                }
+            }
+        }
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let response = self.request(Method::GET, path)?.send().await?;
+        let response = self.send_request(Method::GET, path, None).await?;
         tracing::debug!(
             path = sanitize_path_for_log(path),
             status = %response.status(),
@@ -429,32 +531,87 @@ impl ApiClient {
         Self::decode_json_response(response).await
     }
 
-    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let response = self
-            .request(Method::GET, path)?
-            .timeout(DEFAULT_TRANSFER_TIMEOUT)
-            .send()
+    #[cfg(test)]
+    pub(crate) async fn head(&self, path: &str) -> Result<StatusCode> {
+        let response = self.send_request(Method::HEAD, path, None).await?;
+        let status = response.status();
+        let retry_after = extract_retry_after(&response);
+        if status.is_success() {
+            return Ok(status);
+        }
+        Err(Self::classify_status_error(
+            status,
+            "",
+            retry_after.as_deref(),
+        ))
+    }
+
+    pub async fn download_to_temp_file(
+        &self,
+        path: &str,
+        dir: &Path,
+        max_bytes: u64,
+    ) -> Result<(TempPath, u64)> {
+        let mut response = self
+            .send_request(Method::GET, path, Some(DEFAULT_TRANSFER_TIMEOUT))
             .await?;
         let status = response.status();
         let retry_after = extract_retry_after(&response);
+        let safe_path = sanitize_path_for_log(path);
         tracing::debug!(
-            path = sanitize_path_for_log(path),
+            path = safe_path,
             status = %status,
-            "received binary api response"
+            "received streaming api response"
         );
-        if status.is_success() {
-            return Ok(response.bytes().await?.to_vec());
+
+        if !status.is_success() {
+            let text = response.text().await?;
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                return Err(Self::parse_error_value(status, &value, &text));
+            }
+            return Err(Self::parse_non_json_error(
+                status,
+                &text,
+                retry_after.as_deref(),
+            ));
         }
 
-        let text = response.text().await?;
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            return Err(Self::parse_error_value(status, &value, &text));
+        if let Some(content_length) = response.content_length() {
+            checked_download_size(0, content_length, max_bytes, safe_path)?;
         }
-        Err(Self::parse_non_json_error(
-            status,
-            &text,
-            retry_after.as_deref(),
-        ))
+
+        std::fs::create_dir_all(dir)?;
+        let (std_file, temp_path) = NamedTempFile::new_in(dir)?.into_parts();
+
+        let written = {
+            let mut file = tokio::fs::File::from_std(std_file);
+            let mut total: u64 = 0;
+            while let Some(chunk) = response.chunk().await? {
+                total = checked_download_size(total, chunk.len() as u64, max_bytes, safe_path)?;
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+            total
+        };
+
+        Ok((temp_path, written))
+    }
+
+    pub async fn download_to_path(&self, path: &str, dest: &Path, max_bytes: u64) -> Result<u64> {
+        let parent = match dest.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let (temp_path, written) = self.download_to_temp_file(path, parent, max_bytes).await?;
+        temp_path.persist(dest).map_err(|err| {
+            CliError::Config(format!(
+                "Failed to finalize download to '{}': {}",
+                dest.display(),
+                err.error
+            ))
+        })?;
+        Ok(written)
     }
 
     pub async fn post<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
@@ -684,6 +841,83 @@ impl ApiClient {
             Err(CliError::Api(format!("RPC Error {}: {}", status, snippet)))
         }
     }
+}
+
+pub(crate) fn is_retryable_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+}
+
+pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+pub(crate) fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_redirect() || err.is_builder() || err.is_decode() || err.is_status() {
+        return false;
+    }
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
+pub(crate) fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
+    let now = chrono::Utc::now();
+    let delta = dt.signed_duration_since(now);
+    Some(delta.to_std().unwrap_or(Duration::ZERO))
+}
+
+pub(crate) fn compute_retry_delay(
+    policy: RetryPolicy,
+    attempt: usize,
+    retry_after_header: Option<&str>,
+) -> Duration {
+    if let Some(retry_after) = retry_after_header.and_then(parse_retry_after) {
+        return retry_after.min(policy.max_delay);
+    }
+
+    let factor = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
+    let capped_exp = policy
+        .base_delay
+        .saturating_mul(factor)
+        .min(policy.max_delay);
+    let jitter_span_ms = (capped_exp.as_millis() as u64) / 2;
+    let jitter_ms = if jitter_span_ms == 0 {
+        0
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u64;
+        nanos.wrapping_add((attempt as u64).wrapping_mul(31)) % (jitter_span_ms + 1)
+    };
+    capped_exp
+        .saturating_add(Duration::from_millis(jitter_ms))
+        .min(policy.max_delay)
+}
+
+pub(crate) fn checked_download_size(
+    total: u64,
+    added: u64,
+    max_bytes: u64,
+    label: &str,
+) -> Result<u64> {
+    let next = total.saturating_add(added);
+    if next > max_bytes {
+        return Err(CliError::Api(format!(
+            "Download rejected: '{}' exceeds safety limit of {} bytes",
+            label, max_bytes
+        )));
+    }
+    Ok(next)
 }
 
 pub(crate) fn validate_redirect_target(

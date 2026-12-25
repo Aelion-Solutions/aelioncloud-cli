@@ -1,13 +1,20 @@
-use super::{validate_redirect_target, ApiClient, MAX_ERROR_SNIPPET_LEN, MAX_REDIRECTS};
+use super::{
+    checked_download_size, compute_retry_delay, is_retryable_method, is_retryable_status,
+    parse_retry_after, validate_redirect_target, ApiClient, RetryPolicy,
+    DEFAULT_MAX_DOWNLOAD_BYTES, MAX_ERROR_SNIPPET_LEN, MAX_REDIRECTS,
+};
 use crate::config::{AuthKind, Config};
 use crate::error::CliError;
 use reqwest::multipart::Form;
-use reqwest::{StatusCode, Url};
+use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+use tempfile::tempdir;
 use wiremock::matchers::{header, method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[derive(Debug, Deserialize, PartialEq)]
 struct Example {
@@ -691,9 +698,24 @@ async fn api_client_covers_crud_binary_multipart_raw_and_connect_rpc_methods() {
 
     let client = ApiClient::new(config_for(&server.uri(), AuthKind::Jwt, Some("tok")));
 
-    let bytes = client.get_bytes("/api/file?name=a.bin").await.unwrap();
-    assert_eq!(bytes, vec![1, 2, 3, 4]);
-    assert!(client.get_bytes("/api/file-missing").await.is_err());
+    let dir = tempdir().unwrap();
+    let dl_path = dir.path().join("a.bin");
+    let written = client
+        .download_to_path("/api/file?name=a.bin", &dl_path, DEFAULT_MAX_DOWNLOAD_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(written, 4);
+    assert_eq!(std::fs::read(&dl_path).unwrap(), vec![1, 2, 3, 4]);
+    let missing_path = dir.path().join("missing.bin");
+    assert!(client
+        .download_to_path(
+            "/api/file-missing",
+            &missing_path,
+            DEFAULT_MAX_DOWNLOAD_BYTES
+        )
+        .await
+        .is_err());
+    assert!(!missing_path.exists());
 
     let created: Example = client
         .post("/api/create", &json!({ "x": 1 }))
@@ -908,4 +930,357 @@ async fn api_client_covers_remaining_empty_raw_and_connect_error_paths() {
         .await
         .unwrap_err();
     assert!(rpc_500.to_string().contains("500"));
+}
+
+#[test]
+fn retry_helpers_classify_methods_statuses_retry_after_and_size_caps() {
+    assert!(is_retryable_method(&Method::GET));
+    assert!(is_retryable_method(&Method::HEAD));
+    assert!(!is_retryable_method(&Method::POST));
+    assert!(!is_retryable_method(&Method::PUT));
+    assert!(!is_retryable_method(&Method::PATCH));
+    assert!(!is_retryable_method(&Method::DELETE));
+
+    assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+    assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+    assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+    for status in [
+        StatusCode::OK,
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        assert!(!is_retryable_status(status), "should not retry {status}");
+    }
+
+    assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(0)));
+    assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+    assert_eq!(parse_retry_after(""), None);
+    assert_eq!(parse_retry_after("invalid-date"), None);
+
+    let past_http_date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    assert_eq!(parse_retry_after(past_http_date), Some(Duration::ZERO));
+
+    let future_http_date = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+    let parsed_future = parse_retry_after(&future_http_date).unwrap();
+    assert!(parsed_future >= Duration::from_secs(30));
+
+    let policy = RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+    };
+    // Retry-After is honored and capped cleanly to policy.max_delay
+    assert_eq!(
+        compute_retry_delay(policy, 0, Some("3600")),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        compute_retry_delay(policy, 0, Some("0")),
+        Duration::from_millis(0)
+    );
+
+    let d0 = compute_retry_delay(policy, 0, None);
+    assert!(d0 >= Duration::from_millis(50) && d0 <= Duration::from_millis(75));
+    let d1 = compute_retry_delay(policy, 1, None);
+    assert!(d1 >= Duration::from_millis(100) && d1 <= Duration::from_millis(150));
+    let d_capped = compute_retry_delay(policy, 5, None);
+    assert_eq!(d_capped, Duration::from_millis(200));
+
+    let zero_policy = RetryPolicy {
+        max_retries: 1,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::from_millis(100),
+    };
+    assert_eq!(compute_retry_delay(zero_policy, 0, None), Duration::ZERO);
+
+    assert_eq!(checked_download_size(10, 5, 15, "/api/dl").unwrap(), 15);
+    assert!(matches!(
+        checked_download_size(10, 6, 15, "/api/dl"),
+        Err(CliError::Api(_))
+    ));
+}
+
+struct SequenceResponder {
+    counter: Arc<AtomicUsize>,
+    responses: Vec<ResponseTemplate>,
+}
+
+impl Respond for SequenceResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        let idx = self.counter.fetch_add(1, Ordering::SeqCst);
+        let clamped = idx.min(self.responses.len().saturating_sub(1));
+        self.responses[clamped].clone()
+    }
+}
+
+#[tokio::test]
+async fn api_client_retries_transient_get_and_head_and_never_retries_mutations_or_4xx() {
+    let server = MockServer::start().await;
+
+    // 1. GET recovers after transient 502 then 503 (with huge Retry-After capped cleanly).
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/flaky-get"))
+        .respond_with(SequenceResponder {
+            counter: Arc::clone(&get_calls),
+            responses: vec![
+                ResponseTemplate::new(502).set_body_string("bad gateway"),
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "3600")
+                    .set_body_string("unavailable"),
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "success": true, "data": { "value": "recovered" } })),
+            ],
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    // 2. GET recovers after transient 504 on first attempt.
+    let get_504_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/flaky-504"))
+        .respond_with(SequenceResponder {
+            counter: Arc::clone(&get_504_calls),
+            responses: vec![
+                ResponseTemplate::new(504),
+                ResponseTemplate::new(200).set_body_json(json!({ "value": "after-504" })),
+            ],
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    // 3. GET stops after max_retries (3 total attempts) on persistent 503.
+    Mock::given(method("GET"))
+        .and(path("/api/always-503"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("still down"))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    // 4. HEAD retries on transient 503 and recovers.
+    let head_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("HEAD"))
+        .and(path("/api/flaky-head"))
+        .respond_with(SequenceResponder {
+            counter: Arc::clone(&head_calls),
+            responses: vec![ResponseTemplate::new(503), ResponseTemplate::new(200)],
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("HEAD"))
+        .and(path("/api/head-404"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 5. GET 4xx (400, 401, 403, 404, 429) must NEVER be retried.
+    for (p, code) in [
+        ("/api/no-retry-400", 400u16),
+        ("/api/no-retry-401", 401),
+        ("/api/no-retry-403", 403),
+        ("/api/no-retry-404", 404),
+        ("/api/no-retry-429", 429),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(code).insert_header("Retry-After", "1"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    // 6. POST / PUT / DELETE / multipart / connect-rpc MUST NEVER be retried on 502/503/504!
+    Mock::given(method("POST"))
+        .and(path("/api/no-retry-post"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/no-retry-put"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/no-retry-delete"))
+        .respond_with(ResponseTemplate::new(504).set_body_string("gateway timeout"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/no-retry-multipart"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/no-retry-rpc"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let fast_policy = RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(20),
+    };
+    let client = ApiClient::new(config_for(&server.uri(), AuthKind::Jwt, Some("tok")))
+        .with_retry_policy(fast_policy);
+
+    let ok: Example = client.get("/api/flaky-get").await.unwrap();
+    assert_eq!(ok.value, "recovered");
+    assert_eq!(get_calls.load(Ordering::SeqCst), 3);
+
+    let ok_504: Example = client.get("/api/flaky-504").await.unwrap();
+    assert_eq!(ok_504.value, "after-504");
+    assert_eq!(get_504_calls.load(Ordering::SeqCst), 2);
+
+    let err_503 = client.get::<Example>("/api/always-503").await.unwrap_err();
+    assert!(err_503.to_string().contains("503"));
+
+    assert_eq!(
+        client.head("/api/flaky-head").await.unwrap(),
+        StatusCode::OK
+    );
+    assert!(matches!(
+        client.head("/api/head-404").await,
+        Err(CliError::NotFound(_))
+    ));
+
+    for p in [
+        "/api/no-retry-400",
+        "/api/no-retry-401",
+        "/api/no-retry-403",
+        "/api/no-retry-404",
+        "/api/no-retry-429",
+    ] {
+        assert!(client.get::<Example>(p).await.is_err());
+    }
+
+    assert!(client
+        .post::<Example, _>("/api/no-retry-post", &json!({ "create": true }))
+        .await
+        .is_err());
+    assert!(client
+        .put::<Example, _>("/api/no-retry-put", &json!({ "update": true }))
+        .await
+        .is_err());
+    assert!(client.delete("/api/no-retry-delete").await.is_err());
+    assert!(client
+        .post_multipart::<Example>("/api/no-retry-multipart", Form::new().text("a", "b"))
+        .await
+        .is_err());
+    assert!(client
+        .post_connect_json::<Example, _>("/api/no-retry-rpc", &json!({}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn api_client_retries_transient_get_timeout_and_streams_download_with_size_cap() {
+    let server = MockServer::start().await;
+
+    // 1. Transient timeout on first GET recovers on retry.
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/transient-timeout"))
+        .respond_with(SequenceResponder {
+            counter: Arc::clone(&timeout_calls),
+            responses: vec![
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(200))
+                    .set_body_json(json!({ "value": "too-slow" })),
+                ResponseTemplate::new(200).set_body_json(json!({ "value": "fast-retry" })),
+            ],
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let fast_policy = RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(20),
+    };
+    let timeout_client = ApiClient::with_timeouts(
+        config_for(&server.uri(), AuthKind::Jwt, Some("tok")),
+        Duration::from_secs(2),
+        Duration::from_millis(60),
+    )
+    .with_retry_policy(fast_policy);
+
+    let recovered: Example = timeout_client.get("/api/transient-timeout").await.unwrap();
+    assert_eq!(recovered.value, "fast-retry");
+
+    // 2. Streamed download retries transient 503, writes atomically, and enforces size cap cleanly.
+    let payload: Vec<u8> = (0..131_072usize).map(|i| ((i * 17) % 251) as u8).collect();
+    let dl_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/stream-blob"))
+        .respond_with(SequenceResponder {
+            counter: Arc::clone(&dl_calls),
+            responses: vec![
+                ResponseTemplate::new(503),
+                ResponseTemplate::new(200).set_body_bytes(payload.clone()),
+            ],
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/too-big"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xAB; 4096]))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/json-err"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "error": { "code": "FORBIDDEN", "message": "Access denied" }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(config_for(&server.uri(), AuthKind::Jwt, Some("tok")))
+        .with_retry_policy(fast_policy);
+
+    let dir = tempdir().unwrap();
+    let out_file = dir.path().join("nested").join("blob.bin");
+    let written = client
+        .download_to_path("/api/stream-blob", &out_file, 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(written, payload.len() as u64);
+    assert_eq!(std::fs::read(&out_file).unwrap(), payload);
+
+    // Oversized download rejected cleanly without creating target or leaking temp files.
+    let capped_dir = dir.path().join("capped");
+    let capped_file = capped_dir.join("oversized.bin");
+    let err = client
+        .download_to_path("/api/too-big", &capped_file, 1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("safety limit"));
+    assert!(!capped_file.exists());
+    assert!(!capped_dir.exists());
+
+    // JSON error response on download endpoint propagates cleanly.
+    let err_403 = client
+        .download_to_path("/api/json-err", &capped_file, 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_403, CliError::Forbidden(_)));
+    assert!(!capped_file.exists());
 }

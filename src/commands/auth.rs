@@ -26,6 +26,7 @@ fn redact_secret(err: CliError, secrets: &[&str]) -> CliError {
         CliError::Network(msg) => CliError::Network(sanitize(msg)),
         CliError::Json(msg) => CliError::Json(sanitize(msg)),
         CliError::NotImplemented(msg) => CliError::NotImplemented(sanitize(msg)),
+        CliError::Interrupted(msg) => CliError::Interrupted(sanitize(msg)),
     }
 }
 

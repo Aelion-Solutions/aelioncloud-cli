@@ -1,7 +1,7 @@
 use super::{
-    delete, download, encode_remote_path_segments, list, mkdir, normalize_remote_path,
-    parse_server_file_list, read, resolve_download_destination, upload, validate_remote_path,
-    write,
+    delete, download, download_with_limit, encode_remote_path_segments, list, mkdir,
+    normalize_remote_path, parse_server_file_list, read, resolve_download_destination, upload,
+    validate_remote_path, write,
 };
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, FileTargetArgs, GlobalArgs};
@@ -1111,6 +1111,69 @@ async fn files_human_list_formatting_and_http_error_statuses() {
         .unwrap_err(),
         CliError::Api(_)
     ));
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_streaming_download_enforces_size_cap_and_streaming_upload_preserves_bytes() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    let payload: Vec<u8> = (0..98_304usize).map(|i| ((i * 13) % 251) as u8).collect();
+    let expected_marker = b"STREAMED-FILE-PAYLOAD-SENTINEL";
+    let mut upload_bytes = vec![0x42u8; 65_536];
+    upload_bytes.extend_from_slice(expected_marker);
+
+    Mock::given(method("GET"))
+        .and(path("/api/servers/srv_1/files/download"))
+        .and(query_param("path", "huge.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/files"))
+        .and(body_string_contains("STREAMED-FILE-PAYLOAD-SENTINEL"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(json!({ "uploadedCount": 1 }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let ctx = human_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: Some("srv_1".to_string()),
+        template: None,
+    };
+
+    // Oversized download rejected before finalizing destination or leaking temp files.
+    let out_dir = temp_dir.path().join("downloads");
+    let out_file = out_dir.join("huge.bin");
+    let err = download_with_limit(&ctx, &target, "huge.bin", Some(out_file.clone()), 4096)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("safety limit"));
+    assert!(!out_file.exists());
+    assert!(!out_dir.exists());
+
+    // Streamed upload sends full disk file contents cleanly.
+    let local_upload = temp_dir.path().join("streamed.bin");
+    fs::write(&local_upload, &upload_bytes).unwrap();
+    upload(&ctx, &target, local_upload.as_path(), None)
+        .await
+        .unwrap();
 
     cleanup_config(config_path.as_path());
 }

@@ -555,3 +555,47 @@ async fn templates_validation_url_encoding_and_http_errors() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn templates_streaming_zip_upload_preserves_multi_chunk_payload() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+    let mut big_zip = MINIMAL_ZIP_BYTES.to_vec();
+    big_zip.resize(131_072, b'Z');
+    big_zip.extend_from_slice(b"TEMPLATE-ZIP-STREAM-TAIL");
+
+    Mock::given(method("POST"))
+        .and(path("/api/templates/tpl_stream/files/extract-zip"))
+        .and(body_string_contains("name=\"zipFile\""))
+        .and(body_string_contains("TEMPLATE-ZIP-STREAM-TAIL"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "uploadedCount": 1,
+                "files": [],
+                "totalSize": 131096,
+                "fileCount": 1
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    let zip_path = temp_dir.path().join("large-template.zip");
+    fs::write(&zip_path, &big_zip).unwrap();
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let ctx = test_context(server.uri(), config_path.clone());
+    upload_zip(&ctx, "tpl_stream", zip_path.as_path(), false)
+        .await
+        .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
