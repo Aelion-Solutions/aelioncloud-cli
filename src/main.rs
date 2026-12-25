@@ -29,7 +29,13 @@ const VERSION: &str = env!("AELION_BUILD_VERSION");
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_output(cli.global.clone());
+    let is_mcp_serve = cli.command.is_mcp_serve();
+    let mut output_args = cli.global.clone();
+    if is_mcp_serve {
+        output_args.quiet = true;
+        output_args.no_color = true;
+    }
+    init_output(output_args);
     let _log_guard = init_logging(&cli.global).ok();
     tracing::info!(
         version = crate::VERSION,
@@ -38,7 +44,11 @@ async fn main() -> ExitCode {
     );
     let context = CommandContext::new(cli.global.clone());
 
-    let result = signal::run_with_ctrl_c(dispatch(cli.command, &context)).await;
+    let result = if is_mcp_serve {
+        dispatch(cli.command, &context).await
+    } else {
+        signal::run_with_ctrl_c(dispatch(cli.command, &context)).await
+    };
     finish_execution(result, context.json_output())
 }
 
@@ -255,6 +265,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
         Commands::Status => system::status(context).await,
         Commands::Health => system::health(context).await,
         Commands::Doctor => system::doctor(context).await,
+        Commands::Mcp(args) => mcp::run(context, &args).await,
         Commands::Update(args) => update::run(context, &args).await,
         Commands::Completions(args) => completions::run(args.shell),
         Commands::Version => system::version(context).await,
@@ -389,6 +400,8 @@ mod tests {
             vec!["aecli", "context", "show"],
             vec!["aecli", "context", "use", "dev"],
             vec!["aecli", "context", "remove", "dev", "--force"],
+            vec!["aecli", "mcp", "config"],
+            vec!["aecli", "mcp", "print-config", "--client", "cursor"],
             vec!["aecli", "logout"],
         ] {
             let parsed = Cli::parse_from(argv);

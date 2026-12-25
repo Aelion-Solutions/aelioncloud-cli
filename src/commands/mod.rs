@@ -10,6 +10,7 @@ pub mod files;
 pub mod groups;
 pub mod logs;
 pub mod maintenance;
+pub mod mcp;
 pub mod nodes;
 pub mod plugins;
 pub mod servers;
