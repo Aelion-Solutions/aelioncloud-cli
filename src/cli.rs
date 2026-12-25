@@ -165,6 +165,9 @@ pub enum Commands {
     /// Diagnose config, auth, and connectivity issues
     Doctor,
 
+    /// Run built-in stdio MCP (Model Context Protocol) server or generate client config
+    Mcp(McpArgs),
+
     /// Update aecli to the latest (or specified) signed GitHub release
     Update(UpdateArgs),
 
@@ -195,6 +198,75 @@ pub struct UpdateArgs {
     /// Allow updating when SHA256SUMS.txt.sig is missing or pubkey is unconfigured (invalid signatures always fail; SHA256 is still enforced)
     #[arg(long)]
     pub allow_unsigned: bool,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct McpServeArgs {
+    /// Enable mutating MCP tools (server power, console commands, group scaling, backups)
+    #[arg(long, conflicts_with = "read_only")]
+    pub allow_mutations: bool,
+
+    /// Explicitly run in read-only mode (default)
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Maximum log lines returned by get_server_logs (default: 200, max: 1000)
+    #[arg(long, value_name = "N")]
+    pub max_log_lines: Option<usize>,
+
+    /// Maximum file size in bytes returned by read_server_file (default: 262144, max: 1048576)
+    #[arg(long, value_name = "N")]
+    pub max_file_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum McpConfigClient {
+    #[default]
+    Generic,
+    Claude,
+    Cursor,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct McpConfigArgs {
+    /// Target MCP client format
+    #[arg(long, value_enum, default_value_t = McpConfigClient::Generic)]
+    pub client: McpConfigClient,
+
+    /// Include --allow-mutations in generated MCP server arguments
+    #[arg(long)]
+    pub allow_mutations: bool,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct McpArgs {
+    #[command(flatten)]
+    pub serve: McpServeArgs,
+
+    #[command(subcommand)]
+    pub command: Option<McpCommands>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum McpCommands {
+    /// Run the MCP stdio JSON-RPC 2.0 server (default action)
+    Serve(McpServeArgs),
+
+    /// Print a copy-pasteable mcpServers JSON configuration snippet
+    #[command(alias = "print-config")]
+    Config(McpConfigArgs),
+}
+
+impl Commands {
+    pub fn is_mcp_serve(&self) -> bool {
+        matches!(
+            self,
+            Commands::Mcp(McpArgs {
+                command: None | Some(McpCommands::Serve(_)),
+                ..
+            })
+        )
+    }
 }
 
 #[derive(Debug, Subcommand)]

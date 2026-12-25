@@ -233,6 +233,52 @@ aecli maintenance jobs
 aecli maintenance cleanup
 ```
 
+## Built-in MCP Server (`aecli mcp`)
+
+`aecli` includes a built-in, zero-extra-dependency [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) stdio JSON-RPC 2.0 server (`2025-03-26` & `2024-11-05`) so AI coding agents and desktop assistants (Antigravity, Claude Desktop, Cursor, etc.) can inspect and—when explicitly enabled—operate your Aelion Cloud fleet safely.
+
+### Safety Model (Read-Only by Default)
+
+- **Read-only by default:** `aecli mcp` / `aecli mcp serve` exposes only read-only inspection tools (`health_check`, `list_nodes`, `get_node`, `list_servers`, `get_server`, `get_server_logs`, `list_groups`, `get_group`, `list_templates`, `get_template`, `list_server_files`, `read_server_file`, `list_plugins`, `list_aero_proxies`, `list_server_backups`, `list_audit_logs`, `list_jobs`), read-only `aelion://*` resources, and diagnostic prompts (`triage-fleet`, `inspect-server`, `capacity-review`, `proxy-sync-check`).
+- **Opt-in guarded mutations (`--allow-mutations`):** Pass `--allow-mutations` to additionally expose non-destructive operational tools (`server_power` limited to `start`/`stop`/`restart`, `server_command`, `group_scale`, `create_server_backup`). Destructive delete/wipe/revoke tools are intentionally omitted.
+- **File & secret guardrails:** `read_server_file` blocks path traversal (`..`), protected Aero bridge credential files (`.aelion-*.ae`, `plugins/*/aero.ae`), and enforces `--max-file-bytes` (default `262144`, cap `1048576`). `get_server_logs` enforces `--max-log-lines` (default `200`, cap `1000`). All errors are secret-redacted before returning to the MCP client, and `stdout` is strictly reserved for newline-delimited JSON-RPC frames.
+- **Least-privilege credentials:** Authenticate with a dedicated least-privilege API key (`aecli login --api-key <key>` or `AELION_API_KEY` + `AELION_HOST`) scoped only to the read (or operational) permissions your agent needs, or target an existing named profile via `--profile <NAME>`.
+
+### Running & Generating Client Config
+
+```bash
+# Run the stdio MCP server in read-only mode (default)
+aecli mcp
+aecli mcp serve --read-only
+
+# Run against a named profile with guarded operational tools and custom caps
+aecli --profile prod mcp serve --allow-mutations --max-log-lines 500 --max-file-bytes 524288
+
+# Generate a copy-pasteable mcpServers JSON snippet (generic, claude, or cursor)
+aecli mcp config
+aecli mcp config --client claude --profile prod
+aecli mcp config --client cursor --allow-mutations
+aecli mcp print-config --client generic
+```
+
+Example `mcpServers` configuration (Claude Desktop `claude_desktop_config.json`, Cursor `.cursor/mcp.json`, or Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "aelion-cloud": {
+      "command": "aecli",
+      "args": [
+        "--profile",
+        "prod",
+        "mcp",
+        "serve"
+      ]
+    }
+  }
+}
+```
+
 ## Release Signing (Maintainers)
 
 `.github/workflows/release.yml` automatically signs `dist/SHA256SUMS.txt` -> `dist/SHA256SUMS.txt.sig` (base64-encoded 64-byte raw Ed25519 signature) using `scripts/sign-release.mjs` when `RELEASE_SIGNING_KEY` is configured, and embeds `AELION_RELEASE_PUBKEY` into release binaries at compile time.

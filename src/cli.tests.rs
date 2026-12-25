@@ -2,9 +2,10 @@ use super::{
     non_empty_env, spinner_enabled_for, AeroCommands, ApiKeyCommands, AuditCommands,
     BackupsCommands, Cli, CommandContext, Commands, CompletionsArgs, ConsoleCommands,
     ContextCommands, CustomPluginsCommands, FilesCommands, GlobalArgs, GroupsCommands, LoginArgs,
-    LogsCommands, MaintenanceCommands, NodesCommands, PluginCacheCommands, PluginsCommands,
-    ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands, SetupCommands,
-    SetupCompleteArgs, TemplatesCommands, UpdateArgs, UsersCommands,
+    LogsCommands, MaintenanceCommands, McpArgs, McpCommands, McpConfigClient, NodesCommands,
+    PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands, SessionsCommands,
+    SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands, UpdateArgs,
+    UsersCommands,
 };
 use crate::config::{AuthKind, Config};
 use clap::Parser;
@@ -1068,6 +1069,80 @@ fn parse_defaults_aliases_hyphen_values_and_subcommands() {
         Cli::parse_from(["aecli", "maintenance", "jobs"]).command,
         Commands::Maintenance(MaintenanceCommands::Jobs)
     ));
+
+    // MCP default serve, explicit serve, flags, and config/print-config
+    let mcp_default = Cli::parse_from(["aecli", "mcp"]);
+    assert!(mcp_default.command.is_mcp_serve());
+    assert!(matches!(
+        mcp_default.command,
+        Commands::Mcp(McpArgs {
+            command: None,
+            ref serve
+        }) if !serve.allow_mutations && !serve.read_only
+    ));
+
+    let mcp_serve = Cli::parse_from([
+        "aecli",
+        "mcp",
+        "serve",
+        "--allow-mutations",
+        "--max-log-lines",
+        "500",
+        "--max-file-bytes",
+        "524288",
+    ]);
+    assert!(mcp_serve.command.is_mcp_serve());
+    match mcp_serve.command {
+        Commands::Mcp(McpArgs {
+            command: Some(McpCommands::Serve(sub)),
+            ..
+        }) => {
+            assert!(sub.allow_mutations);
+            assert_eq!(sub.max_log_lines, Some(500));
+            assert_eq!(sub.max_file_bytes, Some(524_288));
+        }
+        _ => panic!("expected mcp serve"),
+    }
+
+    let mcp_read_only = Cli::parse_from(["aecli", "mcp", "--read-only"]);
+    assert!(mcp_read_only.command.is_mcp_serve());
+    assert!(matches!(
+        mcp_read_only.command,
+        Commands::Mcp(McpArgs {
+            command: None,
+            ref serve
+        }) if serve.read_only && !serve.allow_mutations
+    ));
+
+    let mcp_cfg = Cli::parse_from([
+        "aecli",
+        "mcp",
+        "config",
+        "--client",
+        "claude",
+        "--allow-mutations",
+        "--profile",
+        "prod",
+    ]);
+    assert!(!mcp_cfg.command.is_mcp_serve());
+    assert_eq!(mcp_cfg.global.profile.as_deref(), Some("prod"));
+    assert!(matches!(
+        mcp_cfg.command,
+        Commands::Mcp(McpArgs {
+            command: Some(McpCommands::Config(ref cfg)),
+            ..
+        }) if cfg.client == McpConfigClient::Claude && cfg.allow_mutations
+    ));
+
+    let mcp_print_cfg = Cli::parse_from(["aecli", "mcp", "print-config", "--client", "cursor"]);
+    assert!(!mcp_print_cfg.command.is_mcp_serve());
+    assert!(matches!(
+        mcp_print_cfg.command,
+        Commands::Mcp(McpArgs {
+            command: Some(McpCommands::Config(ref cfg)),
+            ..
+        }) if cfg.client == McpConfigClient::Cursor && !cfg.allow_mutations
+    ));
 }
 
 #[test]
@@ -1114,6 +1189,8 @@ fn invalid_cli_invocations_return_clap_errors() {
             "in.txt",
         ],
         vec!["aecli", "backups", "list"],
+        vec!["aecli", "mcp", "serve", "--allow-mutations", "--read-only"],
+        vec!["aecli", "mcp", "config", "--client", "unknown"],
     ] {
         assert!(
             Cli::try_parse_from(&bad_argv).is_err(),
