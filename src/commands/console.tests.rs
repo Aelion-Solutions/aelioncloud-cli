@@ -1,17 +1,26 @@
-use super::{attach_with_io, OPEN_CONSOLE_PROCEDURE};
-use crate::api::{encode_connect_frame, CONNECT_FLAG_END_STREAM};
+use super::{attach_with_io, run_attach_loop, ConsoleEventStream, OPEN_CONSOLE_PROCEDURE};
+use crate::api::{encode_connect_frame, ApiClient, CONNECT_FLAG_END_STREAM};
 use crate::cli::{CommandContext, ConsoleAttachArgs, GlobalArgs};
 use crate::commands::test_support::{
     cleanup_config, init_test_output, save_authenticated_config, success_envelope, test_context,
 };
 use crate::config::AuthKind;
-use crate::error::CliError;
+use crate::error::{CliError, Result};
+use crate::types::ConsoleEvent;
 use serde_json::{json, Value};
 use std::io::Cursor;
 use std::path::PathBuf;
 use tempfile::tempdir;
 use wiremock::matchers::{body_bytes, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct PendingConsoleStream;
+
+impl ConsoleEventStream for PendingConsoleStream {
+    async fn next_event(&mut self) -> Result<Option<ConsoleEvent>> {
+        std::future::pending::<Result<Option<ConsoleEvent>>>().await
+    }
+}
 
 fn human_context(host: String, config_path: PathBuf) -> CommandContext {
     CommandContext::new(GlobalArgs {
@@ -157,24 +166,6 @@ async fn attach_sends_stdin_commands_handles_command_errors_and_detaches_cleanly
     init_test_output();
 
     let mock_server = MockServer::start().await;
-    // Delay stream slightly so stdin lines are processed first.
-    let mut stream_body = Vec::new();
-    stream_body.extend_from_slice(&frame_msg(&json!({
-        "line": {"serverId": "srv_1", "timestamp": "2026-05-01T12:00:00Z", "type": "CONSOLE_LINE_STDOUT", "content": "ready"}
-    })));
-    stream_body.extend_from_slice(&frame_end(&json!({})));
-
-    Mock::given(method("POST"))
-        .and(path(OPEN_CONSOLE_PROCEDURE))
-        .and(header("authorization", "Bearer jwt-console-token"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "application/connect+json")
-                .set_body_bytes(stream_body)
-                .set_delay(std::time::Duration::from_millis(250)),
-        )
-        .mount(&mock_server)
-        .await;
 
     Mock::given(method("POST"))
         .and(path("/api/servers/srv_1/command"))
@@ -185,7 +176,7 @@ async fn attach_sends_stdin_commands_handles_command_errors_and_detaches_cleanly
                 "command": "list"
             }))),
         )
-        .expect(1)
+        .expect(2)
         .mount(&mock_server)
         .await;
 
@@ -198,7 +189,7 @@ async fn attach_sends_stdin_commands_handles_command_errors_and_detaches_cleanly
                 "error": "Node not connected"
             }))),
         )
-        .expect(1)
+        .expect(2)
         .mount(&mock_server)
         .await;
 
@@ -223,15 +214,20 @@ async fn attach_sends_stdin_commands_handles_command_errors_and_detaches_cleanly
     );
 
     let json_ctx = test_context(mock_server.uri(), config_path.clone());
+    let client = ApiClient::new(json_ctx.require_auth().unwrap());
     let input = b"\n   \nlist\nbad\nboom\n:detach\nignored\n".to_vec();
     let mut out = Vec::new();
-    attach_with_io(
+    run_attach_loop(
         &json_ctx,
+        &client,
+        "srv_1",
+        "srv_1",
         &ConsoleAttachArgs {
             id: "srv_1".to_string(),
             read_only: false,
             lines: None,
         },
+        PendingConsoleStream,
         Some(tokio::io::BufReader::new(Cursor::new(input))),
         &mut out,
     )
@@ -242,6 +238,27 @@ async fn attach_sends_stdin_commands_handles_command_errors_and_detaches_cleanly
     assert!(rendered.contains("Node not connected"));
     assert!(rendered.contains("Daemon offline"));
     assert!(rendered.contains("commandError"));
+
+    // Human mode interactive command + error warning + :detach
+    let human_ctx = human_context(mock_server.uri(), config_path.clone());
+    let human_input = b"list\nbad\n:detach\n".to_vec();
+    let mut human_out = Vec::new();
+    run_attach_loop(
+        &human_ctx,
+        &client,
+        "srv_1",
+        "srv_1",
+        &ConsoleAttachArgs {
+            id: "srv_1".to_string(),
+            read_only: false,
+            lines: None,
+        },
+        PendingConsoleStream,
+        Some(tokio::io::BufReader::new(Cursor::new(human_input))),
+        &mut human_out,
+    )
+    .await
+    .unwrap();
 
     cleanup_config(config_path.as_path());
 }

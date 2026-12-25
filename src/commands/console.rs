@@ -1,4 +1,4 @@
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ConnectStream};
 use crate::cli::{CommandContext, ConsoleAttachArgs};
 use crate::error::{redact_secrets, CliError, Result};
 use crate::types::{
@@ -8,11 +8,22 @@ use crate::types::{
 use crate::utils::{print_info, print_warn};
 use colored::Colorize;
 use serde_json::json;
+use std::future::Future;
 use std::io::Write;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
 const OPEN_CONSOLE_PROCEDURE: &str = "/rpc/aelion.cloud.v2.PanelService/OpenConsole";
 const DETACH_COMMAND: &str = ":detach";
+
+pub(crate) trait ConsoleEventStream {
+    fn next_event(&mut self) -> impl Future<Output = Result<Option<ConsoleEvent>>>;
+}
+
+impl ConsoleEventStream for ConnectStream {
+    fn next_event(&mut self) -> impl Future<Output = Result<Option<ConsoleEvent>>> {
+        self.next_message::<ConsoleEvent>()
+    }
+}
 
 pub async fn attach(context: &CommandContext, args: &ConsoleAttachArgs) -> Result<()> {
     let mut stdout = std::io::stdout();
@@ -27,7 +38,7 @@ pub async fn attach(context: &CommandContext, args: &ConsoleAttachArgs) -> Resul
 pub(crate) async fn attach_with_io<R, W>(
     context: &CommandContext,
     args: &ConsoleAttachArgs,
-    mut stdin: Option<R>,
+    stdin: Option<R>,
     writer: &mut W,
 ) -> Result<()>
 where
@@ -39,7 +50,7 @@ where
     let config = context.require_auth()?;
     let client = ApiClient::new(config);
 
-    let mut stream = client
+    let stream = client
         .open_connect_stream(
             OPEN_CONSOLE_PROCEDURE,
             &ConsoleOpenRequest {
@@ -48,6 +59,35 @@ where
         )
         .await?;
 
+    run_attach_loop(
+        context,
+        &client,
+        trimmed,
+        &encoded_id,
+        args,
+        stream,
+        stdin,
+        writer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_attach_loop<S, R, W>(
+    context: &CommandContext,
+    client: &ApiClient,
+    server_id: &str,
+    encoded_id: &str,
+    args: &ConsoleAttachArgs,
+    mut stream: S,
+    mut stdin: Option<R>,
+    writer: &mut W,
+) -> Result<()>
+where
+    S: ConsoleEventStream,
+    R: AsyncBufRead + Unpin,
+    W: Write,
+{
     if !context.json_output() && !context.quiet() {
         let mode = if args.read_only {
             "read-only"
@@ -56,7 +96,7 @@ where
         };
         print_info(&format!(
             "Attached to console for {} ({}). Type '{}' or press Ctrl+C to detach.",
-            trimmed, mode, DETACH_COMMAND
+            server_id, mode, DETACH_COMMAND
         ));
     }
 
@@ -69,8 +109,7 @@ where
             if let Some(reader) = stdin.as_mut() {
                 input_buf.clear();
                 tokio::select! {
-                    biased;
-                    msg = stream.next_message::<ConsoleEvent>() => {
+                    msg = stream.next_event() => {
                         match msg? {
                             Some(event) => handle_console_event(context, event, args.lines, writer)?,
                             None => break,
@@ -82,7 +121,7 @@ where
                             stdin_open = false;
                             continue;
                         }
-                        if handle_console_input(context, &client, &command_path, &input_buf, writer).await? {
+                        if handle_console_input(context, client, &command_path, &input_buf, writer).await? {
                             break;
                         }
                     }
@@ -91,7 +130,7 @@ where
             }
         }
 
-        match stream.next_message::<ConsoleEvent>().await? {
+        match stream.next_event().await? {
             Some(event) => handle_console_event(context, event, args.lines, writer)?,
             None => break,
         }
