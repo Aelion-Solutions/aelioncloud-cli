@@ -1,6 +1,10 @@
 # Rust
 /target/
 
+# Coverage & SonarQube
+/lcov.info
+/.scannerwork/
+
 # IDE
 .vscode/
 .idea/

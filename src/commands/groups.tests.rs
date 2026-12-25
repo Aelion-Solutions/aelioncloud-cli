@@ -600,8 +600,8 @@ async fn groups_human_rendering_full_update_merge_and_empty_list() {
 async fn groups_validation_url_encoding_and_http_errors() {
     init_test_output();
 
-    let tricky_id = "../grp 1?a=1#b";
-    let encoded_id = "..%2Fgrp%201%3Fa%3D1%23b";
+    let tricky_id = "grp 1?a=1#b";
+    let encoded_id = "grp%201%3Fa%3D1%23b";
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -757,11 +757,13 @@ async fn groups_validation_url_encoding_and_http_errors() {
         CliError::Config(_)
     ));
 
-    // Encoded IDs + HTTP error propagation
-    assert!(matches!(
-        get(&ctx, "..").await.unwrap_err(),
-        CliError::Config(_)
-    ));
+    // Encoded IDs + traversal rejection + HTTP error propagation
+    for bad_id in ["..", "../grp", "grp/1", "grp\\1"] {
+        assert!(matches!(
+            get(&ctx, bad_id).await.unwrap_err(),
+            CliError::Config(_)
+        ));
+    }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
         CliError::Api(_)

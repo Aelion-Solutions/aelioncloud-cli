@@ -277,7 +277,7 @@ async fn users_get_blocks_path_traversal_encodes_id_and_handles_errors() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/api/users/user%3Fadmin=1"))
+        .and(path("/api/users/user%3Fadmin%3D1"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(success_envelope(cli_user_fixture())),
         )

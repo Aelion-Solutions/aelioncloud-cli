@@ -1465,12 +1465,12 @@ impl CommandContext {
     }
 
     pub fn load_config(&self) -> Result<Config> {
-        self.load_config_with_env(non_empty_env)
+        self.load_config_with_env(&non_empty_env)
     }
 
     pub(crate) fn load_config_with_env(
         &self,
-        env_lookup: impl Fn(&str) -> Option<String>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
         let mut config = Config::load_with_profile(
@@ -1495,12 +1495,12 @@ impl CommandContext {
     }
 
     pub fn load_config_for_login(&self) -> Result<Config> {
-        self.load_config_for_login_with_env(non_empty_env)
+        self.load_config_for_login_with_env(&non_empty_env)
     }
 
     pub(crate) fn load_config_for_login_with_env(
         &self,
-        env_lookup: impl Fn(&str) -> Option<String>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
         let env_host = env_lookup("AELION_HOST");

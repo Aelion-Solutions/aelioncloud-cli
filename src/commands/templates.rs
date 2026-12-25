@@ -1,6 +1,5 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, TemplateCreateArgs};
-use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{Template, TemplateFilesResult, TemplateSyncResult};
 use crate::utils::{
@@ -69,7 +68,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Template ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -256,7 +255,7 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Template ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -304,7 +303,7 @@ pub async fn upload_zip(
     zip_path: &Path,
     clear: bool,
 ) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Template ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if !zip_path.is_file() {
         return Err(CliError::Config(format!(
             "ZIP file not found: {}",
@@ -388,7 +387,7 @@ pub async fn entrypoint(
     jar: Option<String>,
     clear: bool,
 ) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Template ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let entry_point = if clear {
         None
     } else {
@@ -452,7 +451,7 @@ pub async fn entrypoint(
 }
 
 pub async fn sync(context: &CommandContext, id: &str, all: bool, nodes: &[String]) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Template ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if !all && nodes.is_empty() {
         return Err(CliError::Config(
             "Specify --all or at least one --node <node-id>".to_string(),

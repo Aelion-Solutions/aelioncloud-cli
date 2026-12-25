@@ -1,6 +1,5 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs};
-use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
@@ -179,7 +178,7 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Server ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
@@ -278,7 +277,7 @@ async fn lifecycle_action(
     action: &str,
     verb: &str,
 ) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Server ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -329,7 +328,7 @@ pub async fn kill(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn command(context: &CommandContext, id: &str, command_tokens: &[String]) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Server ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let command_text = command_tokens.join(" ").trim().to_string();
     if command_text.is_empty() {
         return Err(CliError::Config("Command cannot be empty".to_string()));
@@ -407,7 +406,7 @@ pub async fn command(context: &CommandContext, id: &str, command_tokens: &[Strin
 }
 
 pub async fn proxy_children_list(context: &CommandContext, proxy_id: &str) -> Result<()> {
-    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
+    let encoded_proxy_id = ApiClient::encode_path_segment(proxy_id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -469,8 +468,8 @@ pub async fn proxy_children_attach(
     role: Option<String>,
     config_name: Option<String>,
 ) -> Result<()> {
-    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
-    let _ = encode_path_segment(child_id, "Child ID")?;
+    let encoded_proxy_id = ApiClient::encode_path_segment(proxy_id)?;
+    let _ = ApiClient::encode_path_segment(child_id)?;
 
     if let Some(r) = &role {
         if !matches!(r.as_str(), "backend" | "lobby" | "try") {
@@ -529,8 +528,8 @@ pub async fn proxy_children_detach(
     child_id: &str,
     force: bool,
 ) -> Result<()> {
-    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
-    let encoded_child_id = encode_path_segment(child_id, "Child ID")?;
+    let encoded_proxy_id = ApiClient::encode_path_segment(proxy_id)?;
+    let encoded_child_id = ApiClient::encode_path_segment(child_id)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({
@@ -584,7 +583,7 @@ pub async fn proxy_children_detach(
 }
 
 pub async fn proxy_children_resync(context: &CommandContext, proxy_id: &str) -> Result<()> {
-    let encoded_proxy_id = encode_path_segment(proxy_id, "Proxy ID")?;
+    let encoded_proxy_id = ApiClient::encode_path_segment(proxy_id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -647,7 +646,7 @@ async fn delete_with_confirm<F>(
 where
     F: FnOnce() -> Result<bool>,
 {
-    let encoded_id = encode_path_segment(id, "Server ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,

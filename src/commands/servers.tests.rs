@@ -698,10 +698,10 @@ async fn delete_with_confirm_handles_prompt_error_cancel_accept_and_dry_run_with
 async fn servers_url_encode_special_ids_validate_inputs_and_propagate_errors() {
     init_test_output();
 
-    let tricky_id = "../srv 1?x=1#y";
-    let encoded_id = "..%2Fsrv%201%3Fx%3D1%23y";
-    let tricky_child = "child/2#z";
-    let encoded_child = "child%2F2%23z";
+    let tricky_id = "srv 1?x=1#y";
+    let encoded_id = "srv%201%3Fx%3D1%23y";
+    let tricky_child = "child 2#z";
+    let encoded_child = "child%202%23z";
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -784,8 +784,16 @@ async fn servers_url_encode_special_ids_validate_inputs_and_propagate_errors() {
             .unwrap_err(),
         CliError::Config(_)
     ));
+    for bad_id in ["..", "../srv", "srv/1", "srv\\1"] {
+        assert!(matches!(
+            get(&jwt_ctx, bad_id).await.unwrap_err(),
+            CliError::Config(_)
+        ));
+    }
     assert!(matches!(
-        get(&jwt_ctx, "..").await.unwrap_err(),
+        proxy_children_detach(&jwt_ctx, "proxy_1", "child/2", true)
+            .await
+            .unwrap_err(),
         CliError::Config(_)
     ));
     assert!(matches!(

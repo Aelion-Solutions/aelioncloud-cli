@@ -8,38 +8,7 @@ use crate::types::{
 use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
 use colored::Colorize;
 use prettytable::{row, Table};
-use reqwest::Url;
 use serde_json::{json, Value};
-
-fn encode_path_segment(label: &str, value: &str) -> Result<String> {
-    if value.trim().is_empty() {
-        return Err(CliError::Config(format!("{} cannot be empty", label)));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(CliError::Config(format!(
-            "Invalid {}: contains control characters",
-            label
-        )));
-    }
-    if value.contains('/')
-        || value.contains('\\')
-        || value == "."
-        || value == ".."
-        || value.contains("..")
-    {
-        return Err(CliError::Config(format!(
-            "Invalid {}: must not contain path separators or traversal segments",
-            label
-        )));
-    }
-
-    let mut url = Url::parse("http://aelion.local/")
-        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
-    url.path_segments_mut()
-        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
-        .push(value);
-    Ok(url.path().trim_start_matches('/').to_string())
-}
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -101,7 +70,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
-    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
+    let encoded_pkg = ApiClient::encode_path_segment(package)?;
 
     if context.dry_run() {
         print_json(&json!({
@@ -139,8 +108,8 @@ pub async fn prefetch(context: &CommandContext, package: &str) -> Result<()> {
 }
 
 pub async fn cache_delete(context: &CommandContext, package: &str, version: &str) -> Result<()> {
-    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
-    let encoded_ver = encode_path_segment("plugin version", version)?;
+    let encoded_pkg = ApiClient::encode_path_segment(package)?;
+    let encoded_ver = ApiClient::encode_path_segment(version)?;
 
     if context.dry_run() {
         print_json(&json!({
@@ -179,7 +148,7 @@ pub async fn cache_delete(context: &CommandContext, package: &str, version: &str
 }
 
 pub async fn cache_clear(context: &CommandContext, package: &str, mode: &str) -> Result<()> {
-    let encoded_pkg = encode_path_segment("plugin package ID", package)?;
+    let encoded_pkg = ApiClient::encode_path_segment(package)?;
     let normalized = mode.trim().to_ascii_lowercase();
     if normalized != "unused" && normalized != "all" {
         return Err(CliError::Config(
@@ -287,7 +256,7 @@ pub async fn custom_list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn custom_prefetch(context: &CommandContext, source_id: &str) -> Result<()> {
-    let encoded_src = encode_path_segment("custom plugin source ID", source_id)?;
+    let encoded_src = ApiClient::encode_path_segment(source_id)?;
 
     if context.dry_run() {
         print_json(&json!({
@@ -329,8 +298,8 @@ pub async fn custom_install(
     source_id: &str,
     server_id: &str,
 ) -> Result<()> {
-    let encoded_src = encode_path_segment("custom plugin source ID", source_id)?;
-    let encoded_srv = encode_path_segment("server ID", server_id)?;
+    let encoded_src = ApiClient::encode_path_segment(source_id)?;
+    let encoded_srv = ApiClient::encode_path_segment(server_id)?;
 
     if context.dry_run() {
         print_json(&json!({

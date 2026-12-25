@@ -1,10 +1,10 @@
 use super::{
-    AeroCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli, CommandContext, Commands,
-    ConsoleCommands, ContextCommands, CustomPluginsCommands, FilesCommands, GlobalArgs,
-    GroupsCommands, LoginArgs, LogsCommands, MaintenanceCommands, NodesCommands,
-    PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands, SessionsCommands,
-    SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands, UpdateArgs,
-    UsersCommands,
+    non_empty_env, AeroCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli,
+    CommandContext, Commands, ConsoleCommands, ContextCommands, CustomPluginsCommands,
+    FilesCommands, GlobalArgs, GroupsCommands, LoginArgs, LogsCommands, MaintenanceCommands,
+    NodesCommands, PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands,
+    SessionsCommands, SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands,
+    UpdateArgs, UsersCommands,
 };
 use crate::config::{AuthKind, Config};
 use clap::Parser;
@@ -456,7 +456,7 @@ fn command_context_env_precedence_and_profile_login_flows() {
         ..Default::default()
     });
     let loaded = ctx
-        .load_config_with_env(|key| match key {
+        .load_config_with_env(&|key| match key {
             "AELION_HOST" => Some("https://panel.example.com".to_string()),
             "AELION_API_KEY" => Some("env-api-key".to_string()),
             "AELION_TOKEN" => Some("env-jwt".to_string()),
@@ -475,7 +475,7 @@ fn command_context_env_precedence_and_profile_login_flows() {
         ..Default::default()
     });
     let loaded_jwt = ctx_host
-        .load_config_with_env(|key| match key {
+        .load_config_with_env(&|key| match key {
             "AELION_HOST" => Some("https://panel.example.com".to_string()),
             "AELION_TOKEN" => Some("env-jwt-only".to_string()),
             _ => None,
@@ -493,13 +493,13 @@ fn command_context_env_precedence_and_profile_login_flows() {
         ..Default::default()
     });
     let err = missing_profile_ctx
-        .load_config_for_login_with_env(|_| None)
+        .load_config_for_login_with_env(&|_| None)
         .unwrap_err();
     assert!(err.to_string().contains("Profile 'prod' not found"));
 
     // 4. load_config_for_login with unknown profile + AELION_HOST auto-creates profile.
     let created = missing_profile_ctx
-        .load_config_for_login_with_env(|key| match key {
+        .load_config_for_login_with_env(&|key| match key {
             "AELION_HOST" => Some("https://prod.example.com".to_string()),
             _ => None,
         })
@@ -515,7 +515,7 @@ fn command_context_env_precedence_and_profile_login_flows() {
         ..Default::default()
     });
     let preserved = existing_no_override
-        .load_config_for_login_with_env(|_| None)
+        .load_config_for_login_with_env(&|_| None)
         .unwrap();
     assert_eq!(preserved.host, "https://prod.example.com");
 
@@ -526,12 +526,12 @@ fn command_context_env_precedence_and_profile_login_flows() {
         ..Default::default()
     });
     let updated = existing_override_ctx
-        .load_config_for_login_with_env(|_| None)
+        .load_config_for_login_with_env(&|_| None)
         .unwrap();
     assert_eq!(updated.host, "https://prod-eu.example.com");
 
     // 6. Default login config works both with and without --host override, and errors on missing profile in load_config.
-    let default_login = ctx_host.load_config_for_login_with_env(|_| None).unwrap();
+    let default_login = ctx_host.load_config_for_login_with_env(&|_| None).unwrap();
     assert_eq!(default_login.host, "http://127.0.0.1:4001");
 
     let default_no_host = ctx.load_config_for_login().unwrap();
@@ -542,7 +542,7 @@ fn command_context_env_precedence_and_profile_login_flows() {
         profile: Some("does-not-exist".to_string()),
         ..Default::default()
     });
-    assert!(bad_profile_ctx.load_config_with_env(|_| None).is_err());
+    assert!(bad_profile_ctx.load_config_with_env(&|_| None).is_err());
 
     // Clap command definition builds cleanly without conflicting short/long args.
     use clap::CommandFactory;
@@ -579,4 +579,453 @@ fn command_context_requires_auth_and_accepts_authenticated_config() {
     cleaner
         .clear_with_path(Some(config_path.as_path()))
         .unwrap();
+}
+
+#[test]
+fn non_empty_env_and_command_context_error_paths() {
+    // PATH is present on all supported OSes; unknown key returns None.
+    assert!(non_empty_env("PATH").is_some());
+    assert!(non_empty_env("AELION_CLI_DEFINITELY_UNSET_ENV_VAR_9999").is_none());
+
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+
+    // Invalid --host rejected in load_config_with_env, require_auth, and load_config_for_login_with_env.
+    let bad_host_ctx = CommandContext::new(GlobalArgs {
+        config: Some(config_path.clone()),
+        host: Some("ftp://bad.example.com".to_string()),
+        ..Default::default()
+    });
+    assert!(bad_host_ctx.load_config_with_env(&|_| None).is_err());
+    assert!(bad_host_ctx.require_auth().is_err());
+    assert!(bad_host_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+
+    // Invalid AELION_HOST env rejected in load_config_with_env.
+    let env_bad_host_ctx = CommandContext::new(GlobalArgs {
+        config: Some(config_path.clone()),
+        ..Default::default()
+    });
+    assert!(env_bad_host_ctx
+        .load_config_with_env(&|key| match key {
+            "AELION_HOST" => Some("http://203.0.113.5".to_string()),
+            _ => None,
+        })
+        .is_err());
+
+    // Invalid profile name rejected in load_config_for_login_with_env.
+    let bad_profile_name_ctx = CommandContext::new(GlobalArgs {
+        config: Some(config_path.clone()),
+        profile: Some("../bad".to_string()),
+        host: Some("https://panel.example.com".to_string()),
+        ..Default::default()
+    });
+    assert!(bad_profile_name_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+
+    // Invalid host when auto-creating a profile or overriding an existing profile.
+    let bad_new_profile_ctx = CommandContext::new(GlobalArgs {
+        config: Some(config_path.clone()),
+        profile: Some("staging".to_string()),
+        host: Some("http://203.0.113.5".to_string()),
+        ..Default::default()
+    });
+    assert!(bad_new_profile_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+
+    let mut cfg = Config::default();
+    cfg.upsert_profile("staging", "https://staging.example.com", true)
+        .unwrap();
+    cfg.save_with_path(Some(config_path.as_path())).unwrap();
+    assert!(bad_new_profile_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+
+    // Unreadable config path (directory instead of file) surfaces error through load_config_for_login_with_env.
+    let dir_as_config = dir.path().join("not-a-file");
+    std::fs::create_dir(&dir_as_config).unwrap();
+    let bad_profile_io_ctx = CommandContext::new(GlobalArgs {
+        config: Some(dir_as_config.clone()),
+        profile: Some("staging".to_string()),
+        ..Default::default()
+    });
+    assert!(bad_profile_io_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+    let bad_default_io_ctx = CommandContext::new(GlobalArgs {
+        config: Some(dir_as_config),
+        ..Default::default()
+    });
+    assert!(bad_default_io_ctx
+        .load_config_for_login_with_env(&|_| None)
+        .is_err());
+}
+
+#[test]
+fn parse_defaults_aliases_hyphen_values_and_subcommands() {
+    // Context subcommands & aliases
+    assert!(matches!(
+        Cli::parse_from(["aecli", "context", "add", "dev"]).command,
+        Commands::Context(ContextCommands::Add {
+            ref name,
+            host: None,
+            activate: false,
+        }) if name == "dev"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "context", "use", "dev"]).command,
+        Commands::Context(ContextCommands::Use { ref name }) if name == "dev"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "context", "rm", "dev", "-f"]).command,
+        Commands::Context(ContextCommands::Remove { ref name, force: true }) if name == "dev"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "context", "show", "dev"]).command,
+        Commands::Context(ContextCommands::Show { name: Some(ref n) }) if n == "dev"
+    ));
+
+    // Auth/session/user subcommands
+    assert!(matches!(
+        Cli::parse_from(["aecli", "logout"]).command,
+        Commands::Logout
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "whoami"]).command,
+        Commands::Whoami
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "sessions", "revoke", "s_1"]).command,
+        Commands::Sessions(SessionsCommands::Revoke { ref id }) if id == "s_1"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "sessions", "revoke-all"]).command,
+        Commands::Sessions(SessionsCommands::RevokeAll)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "users", "ls"]).command,
+        Commands::Users(UsersCommands::List)
+    ));
+
+    // Servers lifecycle, proxy-children, hyphenated console commands, disk/cores/proxy-mode
+    match Cli::parse_from([
+        "aecli",
+        "servers",
+        "create",
+        "--name",
+        "proxy-1",
+        "--disk",
+        "10240",
+        "--cores",
+        "2.5",
+        "--proxy-mode",
+    ])
+    .command
+    {
+        Commands::Servers(ServersCommands::Create(args)) => {
+            assert_eq!(args.disk, Some(10240));
+            assert_eq!(args.cores, Some(2.5));
+            assert!(args.proxy_mode);
+        }
+        _ => panic!("expected servers create"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "get", "s1"]).command,
+        Commands::Servers(ServersCommands::Get { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "start", "s1"]).command,
+        Commands::Servers(ServersCommands::Start { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "stop", "s1"]).command,
+        Commands::Servers(ServersCommands::Stop { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "restart", "s1"]).command,
+        Commands::Servers(ServersCommands::Restart { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "kill", "s1"]).command,
+        Commands::Servers(ServersCommands::Kill { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "command", "s1", "tp", "-10", "64", "-20"]).command,
+        Commands::Servers(ServersCommands::Command { ref command, .. }) if command == &["tp", "-10", "64", "-20"]
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "proxy-children", "ls", "p1"]).command,
+        Commands::Servers(ServersCommands::ProxyChildren(ProxyChildrenCommands::List { ref proxy_id })) if proxy_id == "p1"
+    ));
+    assert!(matches!(
+        Cli::parse_from([
+            "aecli",
+            "servers",
+            "proxy-children",
+            "detach",
+            "p1",
+            "c1",
+            "-f"
+        ])
+        .command,
+        Commands::Servers(ServersCommands::ProxyChildren(
+            ProxyChildrenCommands::Detach { force: true, .. }
+        ))
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "proxy-children", "resync", "p1"]).command,
+        Commands::Servers(ServersCommands::ProxyChildren(ProxyChildrenCommands::Resync { ref proxy_id })) if proxy_id == "p1"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "servers", "rm", "s1", "-f"]).command,
+        Commands::Servers(ServersCommands::Delete { force: true, .. })
+    ));
+
+    // Templates defaults, --version alias, repeatable flags, upload-zip, entrypoint, sync
+    match Cli::parse_from([
+        "aecli",
+        "templates",
+        "create",
+        "--name",
+        "lobby",
+        "--version",
+        "1.21.4",
+        "--type",
+        "lobby",
+        "--jvm-arg",
+        "-Xmx2G",
+        "--allowed-node",
+        "n1",
+        "--allowed-node",
+        "n2",
+    ])
+    .command
+    {
+        Commands::Templates(TemplatesCommands::Create(args)) => {
+            assert_eq!(args.memory, 2048);
+            assert_eq!(args.mc_version.as_deref(), Some("1.21.4"));
+            assert_eq!(args.template_type.as_deref(), Some("lobby"));
+            assert_eq!(args.jvm_args, vec!["-Xmx2G"]);
+            assert_eq!(args.allowed_nodes, vec!["n1", "n2"]);
+        }
+        _ => panic!("expected templates create"),
+    }
+    assert!(matches!(
+        Cli::parse_from([
+            "aecli",
+            "templates",
+            "upload-zip",
+            "t1",
+            "pack.zip",
+            "--clear"
+        ])
+        .command,
+        Commands::Templates(TemplatesCommands::UploadZip { clear: true, .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "templates", "entrypoint", "t1", "--clear"]).command,
+        Commands::Templates(TemplatesCommands::Entrypoint {
+            jar: None,
+            clear: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "templates", "sync", "t1", "--node", "n1", "--node", "n2"]).command,
+        Commands::Templates(TemplatesCommands::Sync { all: false, ref nodes, .. }) if nodes == &["n1", "n2"]
+    ));
+
+    // Groups defaults & rollout default mode
+    match Cli::parse_from([
+        "aecli",
+        "groups",
+        "create",
+        "--name",
+        "bedwars",
+        "--template",
+        "tpl_1",
+        "--disabled",
+        "--node-tag",
+        "eu",
+        "--preferred-node",
+        "n1",
+    ])
+    .command
+    {
+        Commands::Groups(GroupsCommands::Create(args)) => {
+            assert_eq!(args.group_type, "game");
+            assert_eq!(args.min, 1);
+            assert_eq!(args.max, 3);
+            assert_eq!(args.min_non_empty, 0);
+            assert_eq!(args.scale_up_threshold, 75);
+            assert_eq!(args.scale_down_threshold, 25);
+            assert_eq!(args.cooldown, 60);
+            assert_eq!(args.memory, 2048);
+            assert_eq!(args.max_players, 20);
+            assert_eq!(args.player_distribution, "balance");
+            assert!(args.disabled);
+            assert_eq!(args.node_tags, vec!["eu"]);
+            assert_eq!(args.preferred_nodes, vec!["n1"]);
+        }
+        _ => panic!("expected groups create"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "rollout", "g1"]).command,
+        Commands::Groups(GroupsCommands::Rollout(ref args)) if args.mode == "full"
+    ));
+
+    // Files subcommands & hyphenated inline content
+    assert!(matches!(
+        Cli::parse_from(["aecli", "files", "write", "--template", "t1", "a.yml", "--content", "-flag: true"]).command,
+        Commands::Files(FilesCommands::Write { content: Some(ref c), .. }) if c == "-flag: true"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "files", "download", "--server", "s1", "a.yml", "-o", "out.yml"])
+            .command,
+        Commands::Files(FilesCommands::Download {
+            output: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "files", "rm", "--server", "s1", "a.yml", "-f"]).command,
+        Commands::Files(FilesCommands::Delete { force: true, .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "files", "mkdir", "--server", "s1", "plugins/sub"]).command,
+        Commands::Files(FilesCommands::Mkdir { .. })
+    ));
+
+    // Nodes defaults, tags, deep health; Settings hyphenated value; Audit defaults; Backups flags; Logs defaults
+    match Cli::parse_from([
+        "aecli",
+        "nodes",
+        "create",
+        "--name",
+        "eu-1",
+        "--hostname",
+        "10.0.0.1",
+        "--tag",
+        "ssd",
+    ])
+    .command
+    {
+        Commands::Nodes(NodesCommands::Create(args)) => {
+            assert_eq!(args.memory, 8192);
+            assert_eq!(args.disk, 51200);
+            assert_eq!(args.tags, vec!["ssd"]);
+        }
+        _ => panic!("expected nodes create"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["aecli", "nodes", "health", "n1", "--deep"]).command,
+        Commands::Nodes(NodesCommands::Health { deep: true, .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "settings", "set", "servers.offset", "-5", "--string"]).command,
+        Commands::Settings(SettingsCommands::Set { ref value, string: true, .. }) if value == "-5"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "cache", "clear", "aero"]).command,
+        Commands::Plugins(PluginsCommands::Cache(PluginCacheCommands::Clear { ref mode, .. })) if mode == "unused"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "aero", "kick", "s1", "uuid-1", "--message", "bye"]).command,
+        Commands::Aero(AeroCommands::Kick { message: Some(ref m), .. }) if m == "bye"
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "aero", "transfer", "s1", "uuid-1", "--group", "g1"]).command,
+        Commands::Aero(AeroCommands::Transfer(ref args)) if args.group.as_deref() == Some("g1")
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "aero", "rotate-tokens", "s1"]).command,
+        Commands::Aero(AeroCommands::RotateTokens { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "setup", "complete", "--token", "tok", "--admin-email", "a@b.c", "--allow-registration", "true"]).command,
+        Commands::Setup(SetupCommands::Complete(ref args)) if args.admin_username == "admin" && args.allow_registration == Some(true)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "audit", "ls", "--action", "server.start", "--action", "server.stop"]).command,
+        Commands::Audit(AuditCommands::List(ref args)) if args.limit == 50 && args.offset == 0 && args.actions.len() == 2
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "backups", "create", "-s", "s1", "--no-worlds", "--include-logs", "--include-cache", "--no-compress"]).command,
+        Commands::Backups(BackupsCommands::Create(ref args)) if args.no_worlds && args.include_logs && args.include_cache && args.no_compress
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "backups", "restore", "-s", "s1", "snap_1", "--no-pre-snapshot", "--no-auto-start", "-f"]).command,
+        Commands::Backups(BackupsCommands::Restore(ref args)) if args.no_pre_snapshot && args.no_auto_start && args.force
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "backups", "panel-export", "-o", "panel.json"]).command,
+        Commands::Backups(BackupsCommands::PanelExport { output: Some(_) })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "logs", "system", "--follow"]).command,
+        Commands::Logs(LogsCommands::System {
+            lines: 100,
+            follow: true
+        })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "maintenance", "jobs"]).command,
+        Commands::Maintenance(MaintenanceCommands::Jobs)
+    ));
+}
+
+#[test]
+fn invalid_cli_invocations_return_clap_errors() {
+    for bad_argv in [
+        vec!["aecli"],
+        vec!["aecli", "unknown-subcommand"],
+        vec!["aecli", "servers", "create"],
+        vec![
+            "aecli",
+            "servers",
+            "create",
+            "--name",
+            "s1",
+            "--memory",
+            "not-a-number",
+        ],
+        vec!["aecli", "servers", "command", "s1"],
+        vec!["aecli", "logs", "system", "--lines", "-10"],
+        vec![
+            "aecli",
+            "setup",
+            "complete",
+            "--token",
+            "t",
+            "--admin-email",
+            "a@b.c",
+            "--allow-registration",
+            "maybe",
+        ],
+        vec![
+            "aecli", "files", "write", "--server", "s1", "a.txt", "--file", "in.txt", "--stdin",
+        ],
+        vec![
+            "aecli",
+            "files",
+            "write",
+            "--server",
+            "s1",
+            "a.txt",
+            "--content",
+            "hi",
+            "--file",
+            "in.txt",
+        ],
+        vec!["aecli", "backups", "list"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad_argv).is_err(),
+            "expected clap error for {:?}",
+            bad_argv
+        );
+    }
 }

@@ -69,36 +69,56 @@ impl ApiClient {
             .timeout(request_timeout)
             .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
             .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
-            .redirect(Self::redirect_policy())
+            .redirect(Self::safe_redirect_policy())
             .user_agent(format!("aelion-cli/{}", crate::VERSION))
             .build()
             .map_err(|err| format!("Failed to build HTTP client: {}", err))
     }
 
-    fn redirect_policy() -> Policy {
+    pub fn safe_redirect_policy() -> Policy {
         Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("too many redirects");
-            }
-
             let Some(initial) = attempt.previous().first() else {
                 return attempt.follow();
             };
 
-            let target = attempt.url();
-            if initial.scheme().eq_ignore_ascii_case("https")
-                && !target.scheme().eq_ignore_ascii_case("https")
-            {
-                return attempt.error("refusing insecure redirect downgrade from https to http");
+            match validate_redirect_target(initial, attempt.url(), attempt.previous().len()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
             }
-
-            if !same_origin(initial, target) {
-                return attempt
-                    .error("refusing cross-origin redirect to prevent credential leakage");
-            }
-
-            attempt.follow()
         })
+    }
+
+    /// Validates and strictly RFC 3986 percent-encodes a single URL path segment.
+    ///
+    /// Rejects empty/whitespace-only values, control characters, path separators
+    /// (`/` and `\`), and dot traversal segments (`.` or `..`, including embedded
+    /// `..`), then percent-encodes every byte outside RFC 3986 unreserved
+    /// (`A-Za-z0-9-._~`).
+    pub fn encode_path_segment(segment: &str) -> Result<String> {
+        if segment.chars().any(char::is_control) {
+            return Err(CliError::Config(
+                "Invalid path segment: contains control characters".to_string(),
+            ));
+        }
+
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Config("Path segment cannot be empty".to_string()));
+        }
+
+        if trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains("..")
+        {
+            return Err(CliError::Config(
+                "Invalid path segment: must not contain path separators or traversal segments"
+                    .to_string(),
+            ));
+        }
+
+        Ok(percent_encode_path_segment(trimmed))
     }
 
     pub fn build_query_path(path: &str, params: &[(&str, String)]) -> Result<String> {
@@ -627,6 +647,28 @@ impl ApiClient {
             Err(CliError::Api(format!("RPC Error {}: {}", status, snippet)))
         }
     }
+}
+
+pub(crate) fn validate_redirect_target(
+    initial: &Url,
+    target: &Url,
+    previous_count: usize,
+) -> std::result::Result<(), &'static str> {
+    if previous_count >= MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+
+    if initial.scheme().eq_ignore_ascii_case("https")
+        && !target.scheme().eq_ignore_ascii_case("https")
+    {
+        return Err("refusing insecure redirect downgrade from https to http");
+    }
+
+    if !same_origin(initial, target) {
+        return Err("refusing cross-origin redirect to prevent credential leakage");
+    }
+
+    Ok(())
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {

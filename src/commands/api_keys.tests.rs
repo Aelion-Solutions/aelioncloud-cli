@@ -239,7 +239,7 @@ async fn revoke_deletes_key_encodes_special_chars_and_blocks_path_traversal() {
         .await;
 
     Mock::given(method("DELETE"))
-        .and(path("/api/users/me/api-keys/key%3Fadmin=1%23frag"))
+        .and(path("/api/users/me/api-keys/key%3Fadmin%3D1%23frag"))
         .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(Value::Null)))
         .expect(1)
         .mount(&server)

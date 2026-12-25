@@ -1,6 +1,5 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs};
-use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{
     CreateNodeRequest, CreateNodeResources, DaemonHealthResult, Node, NodeConnectionsStatus,
@@ -86,7 +85,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Node ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
@@ -265,7 +264,7 @@ pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<(
 }
 
 pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<()> {
-    let encoded_id = encode_path_segment(&args.id, "Node ID")?;
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
 
     if let Some(memory) = args.memory {
         if memory < 512 {
@@ -407,7 +406,7 @@ pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<(
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Node ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -448,7 +447,7 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
 }
 
 pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Node ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -501,7 +500,7 @@ pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn health(context: &CommandContext, id: &str, deep: bool) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Node ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let config = context.require_auth()?;
 
     let spinner = create_spinner(
