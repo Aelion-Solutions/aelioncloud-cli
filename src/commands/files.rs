@@ -17,53 +17,15 @@ enum FileTarget {
     Template { raw_id: String, encoded_id: String },
 }
 
-/// Validates and percent-encodes a single URL path segment (e.g. a resource ID).
-/// Rejects empty/whitespace-only IDs, dot traversal segments (`.` and `..`), and
-/// ASCII control characters, then percent-encodes every non-unreserved byte
-/// (RFC 3986: `A-Za-z0-9-._~`) so `/`, `?`, `#`, `%`, and spaces cannot alter the
-/// endpoint path or inject query/fragment components.
-pub(crate) fn encode_path_segment(raw: &str, label: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::Config(format!("{} cannot be empty", label)));
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(CliError::Config(format!("{} cannot be '.' or '..'", label)));
-    }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(CliError::Config(format!(
-            "{} contains invalid control characters",
-            label
-        )));
-    }
-
-    Ok(percent_encode_segment(trimmed))
-}
-
-fn percent_encode_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push('%');
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    encoded
-}
-
 fn resolve_target(target: &FileTargetArgs) -> Result<FileTarget> {
     match (target.server.as_deref(), target.template.as_deref()) {
         (Some(id), None) => Ok(FileTarget::Server {
             raw_id: id.trim().to_string(),
-            encoded_id: encode_path_segment(id, "Server ID")?,
+            encoded_id: ApiClient::encode_path_segment(id)?,
         }),
         (None, Some(id)) => Ok(FileTarget::Template {
             raw_id: id.trim().to_string(),
-            encoded_id: encode_path_segment(id, "Template ID")?,
+            encoded_id: ApiClient::encode_path_segment(id)?,
         }),
         _ => Err(CliError::Config(
             "Specify either --server <id> or --template <id>".to_string(),

@@ -618,3 +618,188 @@ fn system_formatting_and_decode_helpers_cover_all_variants() {
         CliError::Network(_)
     ));
 }
+
+#[tokio::test]
+async fn diagnostic_clients_block_cross_origin_redirects_downgrades_and_loops_without_leaking_credentials(
+) {
+    init_test_output();
+
+    let origin = MockServer::start().await;
+    let third_party = MockServer::start().await;
+
+    // Third-party target must NEVER receive any request or forwarded credential headers.
+    Mock::given(method("GET"))
+        .and(path("/steal-auth"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .expect(0)
+        .mount(&third_party)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/steal-health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .expect(0)
+        .mount(&third_party)
+        .await;
+
+    // 1. Cross-origin redirect on /api/auth/me and /api/health
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/steal-auth", third_party.uri())),
+        )
+        .mount(&origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/steal-health", third_party.uri())),
+        )
+        .mount(&origin)
+        .await;
+
+    let mut api_key_cfg = Config::default();
+    api_key_cfg.set_host(&origin.uri()).unwrap();
+    api_key_cfg.set_auth_kind(AuthKind::ApiKey);
+    api_key_cfg.token = Some("aelion_super_secret_key".to_string());
+
+    let auth_api_report =
+        check_auth_endpoint_with_timeout(&api_key_cfg, Duration::from_secs(2)).await;
+    assert!(auth_api_report.token_present);
+    assert_eq!(auth_api_report.auth_method, "api_key");
+    assert!(
+        auth_api_report.status.contains("redirect")
+            || auth_api_report.status.contains("Auth check failed"),
+        "unexpected auth report status: {}",
+        auth_api_report.status
+    );
+    assert!(!auth_api_report.status.contains("aelion_super_secret_key"));
+
+    let mut jwt_cfg = Config::default();
+    jwt_cfg.set_host(&origin.uri()).unwrap();
+    jwt_cfg.set_auth_kind(AuthKind::Jwt);
+    jwt_cfg.token = Some("jwt-super-secret-token".to_string());
+
+    let auth_jwt_report = check_auth_endpoint_with_timeout(&jwt_cfg, Duration::from_secs(2)).await;
+    assert!(auth_jwt_report.status.contains("Auth check failed"));
+    assert!(!auth_jwt_report.status.contains("jwt-super-secret-token"));
+
+    let health_report =
+        check_health_endpoint_with_timeout(&api_key_cfg, Duration::from_secs(2)).await;
+    assert!(!health_report.reachable);
+    assert!(health_report.status.is_none());
+    assert!(health_report.detail.contains("Request failed"));
+
+    let temp_dir = tempdir().unwrap();
+    let version_cfg_path = temp_dir.path().join("version-redirect.json");
+    let version_ctx = test_context(origin.uri(), version_cfg_path);
+    assert!(collect_backend_version_info(&version_ctx)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2. Scheme-changing redirect (http -> https on same host:port) is rejected as cross-origin
+    let scheme_server = MockServer::start().await;
+    let https_same_target = scheme_server.uri().replacen("http://", "https://", 1);
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/api/auth/me", https_same_target)),
+        )
+        .mount(&scheme_server)
+        .await;
+    let mut scheme_cfg = Config::default();
+    scheme_cfg.set_host(&scheme_server.uri()).unwrap();
+    scheme_cfg.set_auth_kind(AuthKind::ApiKey);
+    scheme_cfg.token = Some("aelion_scheme_secret".to_string());
+    let scheme_report = check_auth_endpoint_with_timeout(&scheme_cfg, Duration::from_secs(2)).await;
+    assert!(scheme_report.status.contains("Auth check failed"));
+    assert!(!scheme_report.status.contains("aelion_scheme_secret"));
+
+    // 3. Redirect loops are rejected across health, auth, and version diagnostics
+    let loop_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/api/health"))
+        .mount(&loop_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/api/auth/me"))
+        .mount(&loop_server)
+        .await;
+
+    let mut loop_cfg = Config::default();
+    loop_cfg.set_host(&loop_server.uri()).unwrap();
+    loop_cfg.set_auth_kind(AuthKind::ApiKey);
+    loop_cfg.token = Some("aelion_loop_secret".to_string());
+
+    let loop_health = check_health_endpoint_with_timeout(&loop_cfg, Duration::from_secs(2)).await;
+    assert!(!loop_health.reachable);
+    assert!(loop_health.detail.contains("Request failed"));
+
+    let loop_auth = check_auth_endpoint_with_timeout(&loop_cfg, Duration::from_secs(2)).await;
+    assert!(loop_auth.status.contains("Auth check failed"));
+
+    let loop_version_ctx = test_context(loop_server.uri(), temp_dir.path().join("loop.json"));
+    assert!(collect_backend_version_info(&loop_version_ctx)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 4. Same-origin redirects continue to work cleanly
+    let same_origin_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/api/v2/health"))
+        .mount(&same_origin_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_health_fixture("ok")))
+        .mount(&same_origin_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/me"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/api/v2/auth/me"))
+        .mount(&same_origin_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/auth/me"))
+        .and(header("x-api-key", "aelion_same_origin_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cli_user_fixture()))
+        .mount(&same_origin_server)
+        .await;
+
+    let mut same_cfg = Config::default();
+    same_cfg.set_host(&same_origin_server.uri()).unwrap();
+    same_cfg.set_auth_kind(AuthKind::ApiKey);
+    same_cfg.token = Some("aelion_same_origin_key".to_string());
+
+    let same_health = check_health_endpoint_with_timeout(&same_cfg, Duration::from_secs(2)).await;
+    assert!(same_health.reachable);
+    assert_eq!(same_health.status, Some(200));
+
+    let same_auth = check_auth_endpoint_with_timeout(&same_cfg, Duration::from_secs(2)).await;
+    assert!(same_auth.suggestion.is_none());
+    assert!(same_auth.status.contains("accepted"));
+
+    let same_ver_ctx = test_context(
+        same_origin_server.uri(),
+        temp_dir.path().join("same-ver.json"),
+    );
+    let same_ver = collect_backend_version_info(&same_ver_ctx)
+        .await
+        .unwrap()
+        .expect("same-origin redirected health should resolve");
+    assert_eq!(same_ver.health.as_deref(), Some("HEALTHY"));
+
+    // 5. Shared policy explicitly refuses https -> http scheme downgrades
+    let https_auth = reqwest::Url::parse("https://panel.example.com/api/auth/me").unwrap();
+    let http_auth = reqwest::Url::parse("http://panel.example.com/api/auth/me").unwrap();
+    let downgrade_err = crate::api::validate_redirect_target(&https_auth, &http_auth, 1)
+        .expect_err("https -> http downgrade must be blocked");
+    assert!(downgrade_err.contains("https to http"));
+}

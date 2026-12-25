@@ -502,8 +502,8 @@ async fn nodes_human_rendering_covers_all_fields_empty_states_and_full_update() 
 async fn nodes_validation_url_encoding_and_http_errors() {
     init_test_output();
 
-    let tricky_id = "../node 1?x=1#y";
-    let encoded_id = "..%2Fnode%201%3Fx%3D1%23y";
+    let tricky_id = "node 1?x=1#y";
+    let encoded_id = "node%201%3Fx%3D1%23y";
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -626,11 +626,13 @@ async fn nodes_validation_url_encoding_and_http_errors() {
         CliError::Config(_)
     ));
 
-    // Invalid IDs & encoded special IDs
-    assert!(matches!(
-        get(&ctx, "..").await.unwrap_err(),
-        CliError::Config(_)
-    ));
+    // Invalid IDs & traversal rejection + encoded special IDs
+    for bad_id in ["..", "../node", "node/1", "node\\1"] {
+        assert!(matches!(
+            get(&ctx, bad_id).await.unwrap_err(),
+            CliError::Config(_)
+        ));
+    }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
         CliError::Api(_)

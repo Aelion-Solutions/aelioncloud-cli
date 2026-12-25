@@ -7,38 +7,7 @@ use crate::types::{
 use crate::utils::{create_spinner, print_info, print_json, print_section, print_success};
 use colored::Colorize;
 use prettytable::{row, Table};
-use reqwest::Url;
 use serde_json::{json, Value};
-
-fn encode_path_segment(label: &str, value: &str) -> Result<String> {
-    if value.trim().is_empty() {
-        return Err(CliError::Config(format!("{} cannot be empty", label)));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(CliError::Config(format!(
-            "Invalid {}: contains control characters",
-            label
-        )));
-    }
-    if value.contains('/')
-        || value.contains('\\')
-        || value == "."
-        || value == ".."
-        || value.contains("..")
-    {
-        return Err(CliError::Config(format!(
-            "Invalid {}: must not contain path separators or traversal segments",
-            label
-        )));
-    }
-
-    let mut url = Url::parse("http://aelion.local/")
-        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
-    url.path_segments_mut()
-        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
-        .push(value);
-    Ok(url.path().trim_start_matches('/').to_string())
-}
 
 fn validate_player_uuid(uuid: &str) -> Result<()> {
     if uuid.trim().is_empty() || uuid.chars().any(char::is_control) {
@@ -50,7 +19,7 @@ fn validate_player_uuid(uuid: &str) -> Result<()> {
 }
 
 pub async fn players(context: &CommandContext, server_id: &str) -> Result<()> {
-    let encoded = encode_path_segment("server ID", server_id)?;
+    let encoded = ApiClient::encode_path_segment(server_id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -93,7 +62,7 @@ pub async fn kick(
     uuid: &str,
     message: Option<String>,
 ) -> Result<()> {
-    let encoded = encode_path_segment("server ID", server_id)?;
+    let encoded = ApiClient::encode_path_segment(server_id)?;
     validate_player_uuid(uuid)?;
 
     let body = json!({
@@ -136,7 +105,7 @@ pub async fn kick(
 }
 
 pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Result<()> {
-    let encoded = encode_path_segment("server ID", &args.server_id)?;
+    let encoded = ApiClient::encode_path_segment(&args.server_id)?;
     validate_player_uuid(&args.uuid)?;
 
     let targets = [
@@ -211,7 +180,7 @@ pub async fn transfer(context: &CommandContext, args: &AeroTransferArgs) -> Resu
 }
 
 pub async fn rotate_tokens(context: &CommandContext, server_id: &str) -> Result<()> {
-    let encoded = encode_path_segment("server ID", server_id)?;
+    let encoded = ApiClient::encode_path_segment(server_id)?;
 
     if context.dry_run() {
         print_json(&json!({

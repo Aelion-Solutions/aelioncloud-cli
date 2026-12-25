@@ -1,8 +1,8 @@
-use super::{ApiClient, MAX_ERROR_SNIPPET_LEN};
+use super::{validate_redirect_target, ApiClient, MAX_ERROR_SNIPPET_LEN, MAX_REDIRECTS};
 use crate::config::{AuthKind, Config};
 use crate::error::CliError;
 use reqwest::multipart::Form;
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
@@ -153,6 +153,92 @@ fn encode_path_segments_preserves_slashes_and_encodes_specials_and_dots() {
         ApiClient::encode_path_segments("/a/../b/./c#1?x=2%20"),
         "a/%2E%2E/b/%2E/c%231%3Fx%3D2%2520"
     );
+}
+
+#[test]
+fn encode_path_segment_enforces_rfc3986_and_blocks_traversal_and_controls() {
+    // Unreserved RFC 3986 characters remain untouched, including single dots in setting keys
+    assert_eq!(ApiClient::encode_path_segment("srv_1").unwrap(), "srv_1");
+    assert_eq!(
+        ApiClient::encode_path_segment("features.maintenanceMode").unwrap(),
+        "features.maintenanceMode"
+    );
+    assert_eq!(
+        ApiClient::encode_path_segment("a-Z_0.9~").unwrap(),
+        "a-Z_0.9~"
+    );
+    assert_eq!(
+        ApiClient::encode_path_segment("  srv_1  ").unwrap(),
+        "srv_1"
+    );
+
+    // Reserved, query, fragment, percent, space, and multi-byte UTF-8 are percent-encoded
+    assert_eq!(
+        ApiClient::encode_path_segment("id 1?a=1&b=2#frag%20+:@").unwrap(),
+        "id%201%3Fa%3D1%26b%3D2%23frag%2520%2B%3A%40"
+    );
+    assert_eq!(ApiClient::encode_path_segment("café").unwrap(), "caf%C3%A9");
+
+    // Empty, whitespace, separators, dot traversal, and control chars (ASCII + Unicode C1) are rejected
+    for bad in [
+        "",
+        "   ",
+        "\t",
+        ".",
+        " . ",
+        "..",
+        " .. ",
+        "../admin",
+        "..\\admin",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "features..mode",
+        "id\0null",
+        "id\nnewline",
+        "id\rcr",
+        "id\n",
+        "id\x1fctrl",
+        "id\x7fdel",
+        "id\u{0085}nel",
+    ] {
+        assert!(
+            matches!(
+                ApiClient::encode_path_segment(bad),
+                Err(CliError::Config(_))
+            ),
+            "expected Config error for segment {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn validate_redirect_target_blocks_downgrades_cross_origin_and_loops() {
+    let https_origin = Url::parse("https://panel.example.com/api/auth/me").unwrap();
+    let https_same = Url::parse("https://PANEL.example.com:443/api/v2/auth/me").unwrap();
+    let http_downgrade = Url::parse("http://panel.example.com/api/auth/me").unwrap();
+    let https_other_host = Url::parse("https://evil.example.com/steal").unwrap();
+    let https_other_port = Url::parse("https://panel.example.com:8443/api/auth/me").unwrap();
+
+    assert!(validate_redirect_target(&https_origin, &https_same, 1).is_ok());
+
+    let downgrade_err = validate_redirect_target(&https_origin, &http_downgrade, 1).unwrap_err();
+    assert!(downgrade_err.contains("https to http"));
+
+    let host_err = validate_redirect_target(&https_origin, &https_other_host, 1).unwrap_err();
+    assert!(host_err.contains("cross-origin"));
+
+    let port_err = validate_redirect_target(&https_origin, &https_other_port, 1).unwrap_err();
+    assert!(port_err.contains("cross-origin"));
+
+    let loop_err = validate_redirect_target(&https_origin, &https_same, MAX_REDIRECTS).unwrap_err();
+    assert!(loop_err.contains("too many redirects"));
+
+    // Scheme upgrade http -> https is also cross-origin
+    let http_origin = Url::parse("http://127.0.0.1:3001/api/health").unwrap();
+    let https_upgrade = Url::parse("https://127.0.0.1:3001/api/health").unwrap();
+    let upgrade_err = validate_redirect_target(&http_origin, &https_upgrade, 1).unwrap_err();
+    assert!(upgrade_err.contains("cross-origin"));
 }
 
 #[test]
@@ -627,4 +713,161 @@ async fn api_client_covers_crud_binary_multipart_raw_and_connect_rpc_methods() {
         .await
         .unwrap_err();
     assert!(rpc_502.to_string().contains("502"));
+}
+
+#[tokio::test]
+async fn api_client_covers_remaining_empty_raw_and_connect_error_paths() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/429-empty"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/400-unknown-json"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({ "detail": "unrecognized shape" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/delete-500-empty"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/delete-200-bad-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/delete-200-raw-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "deleted": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/delete-400-raw-json"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({ "message": "bad delete" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/raw-500-empty"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/raw-200-empty"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/raw-200-bad-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/500-json"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({ "code": "internal", "message": "boom" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/401-empty"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/401-text"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("bad credentials"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/429-text"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "12")
+                .set_body_string("slow down"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/500-empty"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(config_for(&server.uri(), AuthKind::Jwt, Some("tok")));
+
+    let e429 = client.get::<Example>("/api/429-empty").await.unwrap_err();
+    assert!(e429.to_string().contains("retry after 30s"));
+
+    let e400 = client
+        .get::<Example>("/api/400-unknown-json")
+        .await
+        .unwrap_err();
+    assert!(e400.to_string().contains("unrecognized shape"));
+
+    assert!(client.delete("/api/delete-500-empty").await.is_err());
+    assert!(client
+        .delete("/api/delete-200-bad-json")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Failed to parse API response JSON"));
+    client.delete("/api/delete-200-raw-json").await.unwrap();
+    assert!(client
+        .delete("/api/delete-400-raw-json")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("bad delete"));
+
+    assert!(client
+        .post_raw("/api/raw-500-empty", &json!({}))
+        .await
+        .is_err());
+    assert!(client
+        .post_raw("/api/raw-200-empty", &json!({}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("empty response body"));
+    assert!(client
+        .post_raw("/api/raw-200-bad-json", &json!({}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Failed to parse API response JSON"));
+
+    assert!(client
+        .post_connect_json::<Example, _>("/rpc/500-json", &json!({}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("boom"));
+    assert!(matches!(
+        client
+            .post_connect_json::<Example, _>("/rpc/401-empty", &json!({}))
+            .await,
+        Err(CliError::Auth(_))
+    ));
+    assert!(matches!(
+        client
+            .post_connect_json::<Example, _>("/rpc/401-text", &json!({}))
+            .await,
+        Err(CliError::Auth(_))
+    ));
+    let rpc_429 = client
+        .post_connect_json::<Example, _>("/rpc/429-text", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(rpc_429.to_string().contains("12s"));
+    let rpc_500 = client
+        .post_connect_json::<Example, _>("/rpc/500-empty", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(rpc_500.to_string().contains("500"));
 }

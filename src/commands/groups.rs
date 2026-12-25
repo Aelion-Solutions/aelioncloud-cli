@@ -2,7 +2,6 @@ use crate::api::ApiClient;
 use crate::cli::{
     CommandContext, GroupCreateArgs, GroupRolloutArgs, GroupScaleArgs, GroupUpdateArgs,
 };
-use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{GroupNodeSelector, GroupScalingConfig, ServerGroup};
 use crate::utils::{
@@ -72,7 +71,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Group ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -273,7 +272,7 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
 }
 
 pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<()> {
-    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
 
     let has_scaling_change = args.min.is_some()
         || args.max.is_some()
@@ -445,7 +444,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
 }
 
 pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()> {
-    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
 
     if args.min.is_none()
         && args.max.is_none()
@@ -552,7 +551,7 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
 }
 
 pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Result<()> {
-    let encoded_id = encode_path_segment(&args.id, "Group ID")?;
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
     let mode = args.mode.trim().to_ascii_lowercase();
     if mode != "full" && mode != "gradual" {
         return Err(CliError::Config(
@@ -670,7 +669,7 @@ pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Resul
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
-    let encoded_id = encode_path_segment(id, "Group ID")?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,

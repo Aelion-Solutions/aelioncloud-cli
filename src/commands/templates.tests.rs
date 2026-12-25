@@ -384,8 +384,8 @@ async fn templates_human_rendering_covers_node_sync_optional_fields_and_clear_en
 async fn templates_validation_url_encoding_and_http_errors() {
     init_test_output();
 
-    let tricky_id = "../tpl 1?a=1#b";
-    let encoded_id = "..%2Ftpl%201%3Fa%3D1%23b";
+    let tricky_id = "tpl 1?a=1#b";
+    let encoded_id = "tpl%201%3Fa%3D1%23b";
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -521,11 +521,13 @@ async fn templates_validation_url_encoding_and_http_errors() {
         CliError::Config(_)
     ));
 
-    // Invalid IDs & encoded special IDs + HTTP error propagation
-    assert!(matches!(
-        get(&ctx, "..").await.unwrap_err(),
-        CliError::Config(_)
-    ));
+    // Invalid IDs & traversal rejection + encoded special IDs + HTTP error propagation
+    for bad_id in ["..", "../tpl", "tpl/1", "tpl\\1"] {
+        assert!(matches!(
+            get(&ctx, bad_id).await.unwrap_err(),
+            CliError::Config(_)
+        ));
+    }
     assert!(matches!(
         get(&ctx, tricky_id).await.unwrap_err(),
         CliError::Api(_)

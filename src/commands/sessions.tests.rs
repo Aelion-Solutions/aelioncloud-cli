@@ -254,7 +254,7 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
     let server = MockServer::start().await;
 
     Mock::given(method("DELETE"))
-        .and(path("/api/users/me/sessions/sess%3Fall=true%23x"))
+        .and(path("/api/users/me/sessions/sess%3Fall%3Dtrue%23x"))
         .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(Value::Null)))
         .expect(1)
         .mount(&server)
@@ -286,6 +286,18 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
 
     // Special query/fragment characters stay encoded inside the single segment
     revoke(&ctx, "sess?all=true#x").await.unwrap();
+
+    // Without --yes in a non-interactive environment, confirmation cancels before hitting the API
+    let prompt_ctx = CommandContext::new(GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(config_path.clone()),
+        json: true,
+        no_color: true,
+        yes: false,
+        ..Default::default()
+    });
+    revoke(&prompt_ctx, "sess_not_deleted").await.unwrap();
+    revoke_all(&prompt_ctx).await.unwrap();
 
     // Path traversal / malformed IDs are rejected before issuing any HTTP request
     for bad_id in [

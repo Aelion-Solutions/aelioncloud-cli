@@ -1,7 +1,7 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::config::{AuthKind, Config};
-use crate::error::{CliError, Result};
+use crate::error::{redact_secrets, CliError, Result};
 use crate::logging::log_dir;
 use crate::types::{DetailedHealth, PublicHealth};
 use crate::utils::{create_spinner, print_json, print_section, print_success};
@@ -404,6 +404,17 @@ pub async fn version(context: &CommandContext) -> Result<()> {
     Ok(())
 }
 
+fn build_diagnostic_client(
+    timeout: Duration,
+    component: &str,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(ApiClient::safe_redirect_policy())
+        .user_agent(format!("aecli/{}/{}", crate::VERSION, component))
+        .build()
+}
+
 async fn check_health_endpoint(config: &Config) -> DoctorConnectivityReport {
     check_health_endpoint_with_timeout(config, DIAGNOSTIC_TIMEOUT).await
 }
@@ -413,10 +424,7 @@ async fn check_health_endpoint_with_timeout(
     timeout: Duration,
 ) -> DoctorConnectivityReport {
     let health_url = format!("{}/api/health", config.host);
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent(format!("aecli/{}/doctor", crate::VERSION))
-        .build();
+    let client = build_diagnostic_client(timeout, "doctor");
 
     let Ok(client) = client else {
         return DoctorConnectivityReport {
@@ -481,7 +489,7 @@ async fn check_health_endpoint_with_timeout(
             reachable: false,
             status: None,
             latency_ms: Some(started.elapsed().as_millis()),
-            detail: format!("Request failed: {}", error),
+            detail: format!("Request failed: {}", redact_secrets(&error.to_string())),
             suggestion: Some(
                 "Re-run with -v for logs and confirm the configured host is valid.".to_string(),
             ),
@@ -509,10 +517,7 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
     };
 
     let auth_url = format!("{}/api/auth/me", config.host);
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent(format!("aecli/{}/doctor", crate::VERSION))
-        .build();
+    let client = build_diagnostic_client(timeout, "doctor");
 
     let Ok(client) = client else {
         return DoctorAuthReport {
@@ -572,7 +577,7 @@ async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) ->
         Err(error) => DoctorAuthReport {
             token_present: true,
             auth_method: auth_method_label(config.auth_kind()).to_string(),
-            status: format!("Auth check failed: {}", error),
+            status: format!("Auth check failed: {}", redact_secrets(&error.to_string())),
             suggestion: Some(
                 "Re-run with -v for logs and inspect the backend auth route.".to_string(),
             ),
@@ -600,10 +605,7 @@ async fn collect_backend_version_info(
 ) -> Result<Option<VersionBackendInfo>> {
     let config = context.load_config()?;
     let health_url = format!("{}/api/health", config.host);
-    let client = reqwest::Client::builder()
-        .timeout(DIAGNOSTIC_TIMEOUT)
-        .user_agent(format!("aecli/{}/version", crate::VERSION))
-        .build()
+    let client = build_diagnostic_client(DIAGNOSTIC_TIMEOUT, "version")
         .map_err(|error| CliError::Network(format!("Failed to create HTTP client: {}", error)))?;
 
     let health_response = client.get(&health_url).send().await;

@@ -9,42 +9,11 @@ use crate::utils::{
 use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
-use reqwest::Url;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
-
-fn encode_path_segment(label: &str, value: &str) -> Result<String> {
-    if value.trim().is_empty() {
-        return Err(CliError::Config(format!("{} cannot be empty", label)));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(CliError::Config(format!(
-            "Invalid {}: contains control characters",
-            label
-        )));
-    }
-    if value.contains('/')
-        || value.contains('\\')
-        || value == "."
-        || value == ".."
-        || value.contains("..")
-    {
-        return Err(CliError::Config(format!(
-            "Invalid {}: must not contain path separators or traversal segments",
-            label
-        )));
-    }
-
-    let mut url = Url::parse("http://aelion.local/")
-        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
-    url.path_segments_mut()
-        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
-        .push(value);
-    Ok(url.path().trim_start_matches('/').to_string())
-}
 
 fn write_export_atomically(path: &Path, content: &str) -> Result<()> {
     let parent = match path.parent() {
@@ -75,7 +44,7 @@ fn write_export_atomically(path: &Path, content: &str) -> Result<()> {
 }
 
 pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
-    let encoded_server = encode_path_segment("server ID", server_id)?;
+    let encoded_server = ApiClient::encode_path_segment(server_id)?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -134,7 +103,7 @@ pub async fn list(context: &CommandContext, server_id: &str) -> Result<()> {
 }
 
 pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result<()> {
-    let encoded_server = encode_path_segment("server ID", &args.server)?;
+    let encoded_server = ApiClient::encode_path_segment(&args.server)?;
     let body = serde_json::json!({
         "options": {
             "includeWorlds": !args.no_worlds,
@@ -184,8 +153,8 @@ pub async fn create(context: &CommandContext, args: &BackupCreateArgs) -> Result
 }
 
 pub async fn restore(context: &CommandContext, args: &BackupRestoreArgs) -> Result<()> {
-    let encoded_server = encode_path_segment("server ID", &args.server)?;
-    let encoded_snapshot = encode_path_segment("snapshot ID", &args.snapshot_id)?;
+    let encoded_server = ApiClient::encode_path_segment(&args.server)?;
+    let encoded_snapshot = ApiClient::encode_path_segment(&args.snapshot_id)?;
     let body = serde_json::json!({
         "options": {
             "createSnapshot": !args.no_pre_snapshot,
@@ -262,8 +231,8 @@ pub async fn delete(
     snapshot_id: &str,
     force: bool,
 ) -> Result<()> {
-    let encoded_server = encode_path_segment("server ID", server_id)?;
-    let encoded_snapshot = encode_path_segment("snapshot ID", snapshot_id)?;
+    let encoded_server = ApiClient::encode_path_segment(server_id)?;
+    let encoded_snapshot = ApiClient::encode_path_segment(snapshot_id)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({

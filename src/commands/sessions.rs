@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
-use crate::error::{CliError, Result};
+use crate::error::Result;
 use crate::types::SessionInfo;
 use crate::utils::{
     create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
@@ -8,37 +8,6 @@ use crate::utils::{
 use colored::Colorize;
 use dialoguer::Confirm;
 use prettytable::{row, Table};
-use reqwest::Url;
-
-fn encode_path_segment(label: &str, value: &str) -> Result<String> {
-    if value.trim().is_empty() {
-        return Err(CliError::Config(format!("{} cannot be empty", label)));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(CliError::Config(format!(
-            "Invalid {}: contains control characters",
-            label
-        )));
-    }
-    if value.contains('/')
-        || value.contains('\\')
-        || value == "."
-        || value == ".."
-        || value.contains("..")
-    {
-        return Err(CliError::Config(format!(
-            "Invalid {}: must not contain path separators or traversal segments",
-            label
-        )));
-    }
-
-    let mut url = Url::parse("http://aelion.local/")
-        .map_err(|err| CliError::Config(format!("Failed to encode {}: {}", label, err)))?;
-    url.path_segments_mut()
-        .map_err(|_| CliError::Config(format!("Failed to encode {}", label)))?
-        .push(value);
-    Ok(url.path().trim_start_matches('/').to_string())
-}
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -91,7 +60,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
-    let encoded_id = encode_path_segment("session ID", id)?;
+    let encoded_id = ApiClient::encode_path_segment(id)?;
 
     if context.dry_run() {
         print_json(&serde_json::json!({

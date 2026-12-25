@@ -1,8 +1,9 @@
 use super::{
-    delete, download, encode_path_segment, encode_remote_path_segments, list, mkdir,
-    normalize_remote_path, parse_server_file_list, read, resolve_download_destination, upload,
-    validate_remote_path, write,
+    delete, download, encode_remote_path_segments, list, mkdir, normalize_remote_path,
+    parse_server_file_list, read, resolve_download_destination, upload, validate_remote_path,
+    write,
 };
+use crate::api::ApiClient;
 use crate::cli::{CommandContext, FileTargetArgs, GlobalArgs};
 use crate::commands::test_support::{
     cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
@@ -46,24 +47,28 @@ fn normalize_remote_path_strips_leading_and_trailing_slashes() {
 
 #[test]
 fn path_and_segment_encoders_block_traversal_and_encode_special_chars() {
-    assert_eq!(encode_path_segment("srv_1", "Server ID").unwrap(), "srv_1");
+    assert_eq!(ApiClient::encode_path_segment("srv_1").unwrap(), "srv_1");
     assert_eq!(
-        encode_path_segment("../admin", "Server ID").unwrap(),
-        "..%2Fadmin"
-    );
-    assert_eq!(
-        encode_path_segment("srv 1?a=1#b%20", "Server ID").unwrap(),
+        ApiClient::encode_path_segment("srv 1?a=1#b%20").unwrap(),
         "srv%201%3Fa%3D1%23b%2520"
     );
-    assert_eq!(
-        encode_path_segment("café", "Server ID").unwrap(),
-        "caf%C3%A9"
-    );
+    assert_eq!(ApiClient::encode_path_segment("café").unwrap(), "caf%C3%A9");
 
-    for bad_id in ["", "   ", ".", "..", "srv\n1", "srv\0null"] {
+    for bad_id in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../admin",
+        "srv/1",
+        "srv\\1",
+        "a..b",
+        "srv\n1",
+        "srv\0null",
+    ] {
         assert!(
             matches!(
-                encode_path_segment(bad_id, "Server ID").unwrap_err(),
+                ApiClient::encode_path_segment(bad_id).unwrap_err(),
                 CliError::Config(_)
             ),
             "expected Config error for {bad_id:?}"
@@ -644,8 +649,8 @@ async fn files_reject_traversal_and_invalid_args_before_network() {
 async fn files_encode_special_chars_in_ids_and_paths_for_server_and_template() {
     init_test_output();
 
-    let tricky_id = "../id 1?x=1#y";
-    let encoded_id = "..%2Fid%201%3Fx%3D1%23y";
+    let tricky_id = "id 1?x=1#y";
+    let encoded_id = "id%201%3Fx%3D1%23y";
     let tricky_file = "plugins/my config?v=1#top%20.yml";
     let encoded_file = "plugins/my%20config%3Fv%3D1%23top%2520.yml";
 
@@ -720,6 +725,16 @@ async fn files_encode_special_chars_in_ids_and_paths_for_server_and_template() {
     );
 
     let ctx = human_context(server.uri(), config_path.clone());
+    // Traversal IDs are rejected before issuing any HTTP request
+    let traversal_srv = FileTargetArgs {
+        server: Some("../admin".to_string()),
+        template: None,
+    };
+    assert!(matches!(
+        read(&ctx, &traversal_srv, tricky_file).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+
     let srv_target = FileTargetArgs {
         server: Some(tricky_id.to_string()),
         template: None,
