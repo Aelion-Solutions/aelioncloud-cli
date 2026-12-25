@@ -151,7 +151,7 @@ fn encode_path_segments_preserves_slashes_and_encodes_specials_and_dots() {
     );
     assert_eq!(
         ApiClient::encode_path_segments("/a/../b/./c#1?x=2%20"),
-        "a/%2E%2E/b/%2E/c%231%3Fx=2%2520"
+        "a/%2E%2E/b/%2E/c%231%3Fx%3D2%2520"
     );
 }
 

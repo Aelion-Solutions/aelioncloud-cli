@@ -117,12 +117,7 @@ fn validate_remote_path(raw: &str, allow_empty: bool) -> Result<String> {
 }
 
 fn encode_remote_path_segments(normalized_path: &str) -> String {
-    normalized_path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
+    ApiClient::encode_path_segments(normalized_path)
 }
 
 fn resolve_download_destination(remote_path: &str, output: Option<PathBuf>) -> Result<PathBuf> {
