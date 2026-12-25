@@ -1,11 +1,64 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
 use crate::config::AuthKind;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::{LoginRequest, LoginResponse, User};
 use crate::utils::{create_spinner, print_error, print_info, print_json, print_success};
 use colored::Colorize;
 use dialoguer::{Input, Password};
+
+fn redact_secret(err: CliError, secrets: &[&str]) -> CliError {
+    let sanitize = |mut msg: String| {
+        for secret in secrets {
+            if !secret.is_empty() && msg.contains(secret) {
+                msg = msg.replace(secret, "[REDACTED]");
+            }
+        }
+        msg
+    };
+
+    match err {
+        CliError::Api(msg) => CliError::Api(sanitize(msg)),
+        CliError::Auth(msg) => CliError::Auth(sanitize(msg)),
+        CliError::Config(msg) => CliError::Config(sanitize(msg)),
+        CliError::Network(msg) => CliError::Network(sanitize(msg)),
+        CliError::Json(msg) => CliError::Json(sanitize(msg)),
+        CliError::NotImplemented(msg) => CliError::NotImplemented(sanitize(msg)),
+    }
+}
+
+fn map_prompt_error(field: &str, hint: &str, err: impl std::fmt::Display) -> CliError {
+    CliError::Config(format!(
+        "Failed to read {} interactively ({}): {}",
+        field, hint, err
+    ))
+}
+
+fn prompt_username() -> Result<String> {
+    Input::new()
+        .with_prompt("Username")
+        .interact_text()
+        .map_err(|err| {
+            map_prompt_error(
+                "username",
+                "pass --username or --api-key in non-interactive shells",
+                err,
+            )
+        })
+}
+
+fn prompt_password() -> Result<String> {
+    Password::new()
+        .with_prompt("Password")
+        .interact()
+        .map_err(|err| {
+            map_prompt_error(
+                "password",
+                "pass --password or --api-key in non-interactive shells",
+                err,
+            )
+        })
+}
 
 pub async fn login(
     context: &CommandContext,
@@ -13,6 +66,29 @@ pub async fn login(
     password: Option<String>,
     api_key: Option<String>,
 ) -> Result<()> {
+    login_with_prompts(
+        context,
+        username,
+        password,
+        api_key,
+        prompt_username,
+        prompt_password,
+    )
+    .await
+}
+
+async fn login_with_prompts<FU, FP>(
+    context: &CommandContext,
+    username: Option<String>,
+    password: Option<String>,
+    api_key: Option<String>,
+    read_username: FU,
+    read_password: FP,
+) -> Result<()>
+where
+    FU: FnOnce() -> Result<String>,
+    FP: FnOnce() -> Result<String>,
+{
     let mut config = context.load_config_for_login()?;
 
     if let Some(h) = context.global().host.as_ref() {
@@ -20,10 +96,15 @@ pub async fn login(
         print_info(&format!("Host set to: {}", h));
     }
 
-    if let Some(api_key) = api_key {
+    if let Some(raw_api_key) = api_key {
+        let trimmed_key = raw_api_key.trim().to_string();
+        if trimmed_key.is_empty() {
+            return Err(CliError::Auth("API key cannot be empty".to_string()));
+        }
+
         let spinner = create_spinner(context.spinner_enabled(), "Authenticating with API key...");
         config.set_auth_kind(AuthKind::ApiKey);
-        config.token = Some(api_key);
+        config.token = Some(trimmed_key.clone());
         config.refresh_token = None;
 
         let client = ApiClient::new(config.clone());
@@ -57,7 +138,7 @@ pub async fn login(
             Err(error) => {
                 spinner.finish_and_clear();
                 print_error("API key login failed");
-                return Err(error);
+                return Err(redact_secret(error, &[trimmed_key.as_str()]));
             }
         }
     }
@@ -65,29 +146,52 @@ pub async fn login(
     // Get credentials
     let username = match username {
         Some(u) => u,
-        None => Input::new()
-            .with_prompt("Username")
-            .interact_text()
-            .unwrap(),
+        None => read_username()?,
     };
+    let username = username.trim().to_string();
+    if username.is_empty() {
+        return Err(CliError::Auth("Username cannot be empty".to_string()));
+    }
 
     let password = match password {
         Some(p) => p,
-        None => Password::new().with_prompt("Password").interact().unwrap(),
+        None => read_password()?,
     };
+    if password.trim().is_empty() {
+        return Err(CliError::Auth("Password cannot be empty".to_string()));
+    }
 
     // Show spinner
     let spinner = create_spinner(context.spinner_enabled(), "Authenticating...");
 
     // Login
     let client = ApiClient::new(config.clone());
-    let request = LoginRequest { username, password };
+    let request = LoginRequest {
+        username,
+        password: password.clone(),
+    };
 
     match client
         .post::<LoginResponse, _>("/api/auth/cli/login", &request)
         .await
     {
         Ok(response) => {
+            if response.requires_two_factor == Some(true)
+                || response.requires_two_factor_setup == Some(true)
+            {
+                spinner.finish_and_clear();
+                return Err(CliError::Auth(
+                    "Two-factor authentication is required for this account. Authenticate with --api-key or complete 2FA in the panel."
+                        .to_string(),
+                ));
+            }
+            if response.access_token.trim().is_empty() {
+                spinner.finish_and_clear();
+                return Err(CliError::Auth(
+                    "Login response did not include an access token".to_string(),
+                ));
+            }
+
             config.set_auth_kind(AuthKind::Jwt);
             config.token = Some(response.access_token);
             config.refresh_token = response.refresh_token;
@@ -120,7 +224,7 @@ pub async fn login(
         Err(e) => {
             spinner.finish_and_clear();
             print_error("Login failed");
-            Err(e)
+            Err(redact_secret(e, &[password.as_str()]))
         }
     }
 }
@@ -146,8 +250,10 @@ pub async fn logout(context: &CommandContext) -> Result<()> {
             .await;
     }
 
-    config.clear_with_path(context.config_path())?;
+    let clear_result = config.clear_with_path(context.config_path());
     spinner.finish_and_clear();
+    clear_result?;
+
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "message": "Logged out" }));
         return Ok(());
@@ -224,7 +330,8 @@ pub async fn whoami(context: &CommandContext) -> Result<()> {
         Err(e) => {
             spinner.finish_and_clear();
             print_error("Failed to fetch user info");
-            Err(e)
+            let secret = config.token.as_deref().unwrap_or("");
+            Err(redact_secret(e, &[secret]))
         }
     }
 }

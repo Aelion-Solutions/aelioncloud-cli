@@ -1,15 +1,50 @@
-use super::{connections, create, delete, get, health, list, token, update};
-use crate::cli::{NodeCreateArgs, NodeUpdateArgs};
+use super::{connections, create, delete, format_mb_resource, get, health, list, token, update};
+use crate::cli::{CommandContext, GlobalArgs, NodeCreateArgs, NodeUpdateArgs};
 use crate::commands::test_support::{
     cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
     live_backend_jwt_token, live_backend_url, node_fixture, save_authenticated_config,
     success_envelope, test_context,
 };
 use crate::config::AuthKind;
+use crate::error::CliError;
 use serde_json::json;
+use std::path::PathBuf;
 use tempfile::tempdir;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn human_context(host: String, config_path: PathBuf) -> CommandContext {
+    CommandContext::new(GlobalArgs {
+        host: Some(host),
+        config: Some(config_path),
+        json: false,
+        quiet: false,
+        no_color: true,
+        yes: true,
+        ..Default::default()
+    })
+}
+
+fn empty_update_args(id: &str) -> NodeUpdateArgs {
+    NodeUpdateArgs {
+        id: id.to_string(),
+        name: None,
+        hostname: None,
+        location: None,
+        status: None,
+        memory: None,
+        disk: None,
+        port_start: None,
+        port_end: None,
+        max_ram: None,
+        max_disk: None,
+        max_cores: None,
+        reserved_ram: None,
+        reserved_disk: None,
+        reserved_cores: None,
+        tags: Vec::new(),
+    }
+}
 
 #[tokio::test]
 async fn list_fetches_nodes_including_nullable_status_from_go_panel() {
@@ -143,7 +178,7 @@ async fn node_create_update_token_connections_and_delete_work() {
         .and(path("/api/nodes"))
         .and(body_json(json!({
             "name": "eu-west-1",
-            "hostname": "10.0.0.20",
+            "hostname": "203.0.113.20",
             "resources": { "memory": 16384, "disk": 102400 },
             "location": "eu",
             "tags": ["game"]
@@ -213,35 +248,23 @@ async fn node_create_update_token_connections_and_delete_work() {
 
     let create_args = NodeCreateArgs {
         name: "eu-west-1".to_string(),
-        hostname: "10.0.0.20".to_string(),
+        hostname: "203.0.113.20".to_string(),
         memory: 16384,
         disk: 102400,
         location: Some("eu".to_string()),
         tags: vec!["game".to_string()],
     };
-    let update_args = NodeUpdateArgs {
-        id: "node_2".to_string(),
-        name: None,
-        hostname: None,
-        location: None,
-        status: None,
-        memory: Some(32768),
-        disk: Some(204800),
-        port_start: Some(25565),
-        port_end: Some(25999),
-        max_ram: None,
-        max_disk: None,
-        max_cores: None,
-        reserved_ram: None,
-        reserved_disk: None,
-        reserved_cores: None,
-        tags: Vec::new(),
-    };
+    let mut update_args = empty_update_args("node_2");
+    update_args.memory = Some(32768);
+    update_args.disk = Some(204800);
+    update_args.port_start = Some(25565);
+    update_args.port_end = Some(25999);
 
     let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
     create(&dry_ctx, &create_args).await.unwrap();
     update(&dry_ctx, &update_args).await.unwrap();
     token(&dry_ctx, "node_2").await.unwrap();
+    delete(&dry_ctx, "node_2", false).await.unwrap();
 
     let ctx = confirmed_test_context(server.uri(), config_path.clone());
     create(&ctx, &create_args).await.unwrap();
@@ -251,4 +274,388 @@ async fn node_create_update_token_connections_and_delete_work() {
     delete(&ctx, "node_2", true).await.unwrap();
 
     cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn nodes_human_rendering_covers_all_fields_empty_states_and_full_update() {
+    init_test_output();
+
+    let server = MockServer::start().await;
+
+    let mut draining_node = node_fixture("node_drain");
+    draining_node["portRangeStart"] = json!(25565);
+    draining_node["portRangeEnd"] = json!(25665);
+    draining_node["isDraining"] = json!(true);
+    draining_node["isConnected"] = json!(false);
+
+    let mut minimal_node = node_fixture("node_min");
+    minimal_node["hostname"] = json!(null);
+    minimal_node["location"] = json!(null);
+    minimal_node["resources"] = json!(null);
+    minimal_node["isConnected"] = json!(null);
+    minimal_node["lastHeartbeat"] = json!(null);
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!([
+                draining_node.clone(),
+                minimal_node.clone()
+            ]))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/node_drain"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(draining_node))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/node_min"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(minimal_node))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(success_envelope(node_fixture("node_3"))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/nodes/node_3"))
+        .and(body_json(json!({
+            "name": "node-three",
+            "hostname": "node3.example.com",
+            "location": "us-east",
+            "status": "maintenance",
+            "resources": { "memory": 16384, "disk": 102400 },
+            "portRangeStart": 25565,
+            "portRangeEnd": 26000,
+            "maxAllocatableRam": 14336,
+            "maxAllocatableDisk": 90000,
+            "maxAllocatableCores": 8.0,
+            "reservedRam": 1024,
+            "reservedDisk": 4096,
+            "reservedCores": 1.0,
+            "tags": ["lobby", "eu"]
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(node_fixture("node_3"))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_3/registration-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "token": "reg_tok_human",
+                "expiresAt": "2026-05-01T14:00:00Z",
+                "instructions": "Run daemon register"
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_3/daemon-health"))
+        .and(body_json(json!({ "deep": false })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "healthy": false,
+                "checks": { "disk": "full" }
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/connections/status"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "connectedNodeIds": ["node_3"],
+                "connections": [{
+                    "nodeId": "node_3",
+                    "lastHeartbeat": "2026-05-01T12:00:00Z"
+                }],
+                "totalConnected": 1
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/nodes/node_3"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(serde_json::Value::Null)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let human_ctx = human_context(server.uri(), config_path.clone());
+    list(&human_ctx).await.unwrap();
+    get(&human_ctx, "node_drain").await.unwrap();
+    get(&human_ctx, "node_min").await.unwrap();
+
+    create(
+        &human_ctx,
+        &NodeCreateArgs {
+            name: "node-three".to_string(),
+            hostname: "node3.example.com".to_string(),
+            memory: 16384,
+            disk: 102400,
+            location: Some("us-east".to_string()),
+            tags: vec!["lobby".to_string()],
+        },
+    )
+    .await
+    .unwrap();
+
+    update(
+        &human_ctx,
+        &NodeUpdateArgs {
+            id: "node_3".to_string(),
+            name: Some("node-three".to_string()),
+            hostname: Some("node3.example.com".to_string()),
+            location: Some("us-east".to_string()),
+            status: Some("maintenance".to_string()),
+            memory: Some(16384),
+            disk: Some(102400),
+            port_start: Some(25565),
+            port_end: Some(26000),
+            max_ram: Some(14336),
+            max_disk: Some(90000),
+            max_cores: Some(8.0),
+            reserved_ram: Some(1024),
+            reserved_disk: Some(4096),
+            reserved_cores: Some(1.0),
+            tags: vec!["lobby".to_string(), "eu".to_string()],
+        },
+    )
+    .await
+    .unwrap();
+
+    token(&human_ctx, "node_3").await.unwrap();
+    health(&human_ctx, "node_3", false).await.unwrap();
+    connections(&human_ctx).await.unwrap();
+    delete(&human_ctx, "node_3", true).await.unwrap();
+
+    // Empty list & empty connections in human mode
+    let empty_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/nodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(json!([]))))
+        .expect(1)
+        .mount(&empty_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/connections/status"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "connectedNodeIds": [],
+                "connections": [],
+                "totalConnected": 0
+            }))),
+        )
+        .expect(1)
+        .mount(&empty_server)
+        .await;
+    let empty_cfg = temp_dir.path().join("empty.json");
+    save_authenticated_config(
+        empty_cfg.as_path(),
+        &empty_server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let empty_ctx = human_context(empty_server.uri(), empty_cfg.clone());
+    list(&empty_ctx).await.unwrap();
+    connections(&empty_ctx).await.unwrap();
+
+    cleanup_config(config_path.as_path());
+    cleanup_config(empty_cfg.as_path());
+}
+
+#[tokio::test]
+async fn nodes_validation_url_encoding_and_http_errors() {
+    init_test_output();
+
+    let tricky_id = "../node 1?x=1#y";
+    let encoded_id = "..%2Fnode%201%3Fx%3D1%23y";
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/nodes/{encoded_id}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "success": false,
+            "error": { "code": "NOT_FOUND", "message": "Node not found" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/nodes/{encoded_id}/registration-token")))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "error": { "code": "FORBIDDEN", "message": "Permission denied" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/nodes/{encoded_id}/daemon-health")))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "success": false,
+            "error": { "code": "INTERNAL", "message": "Daemon timeout" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/nodes/{encoded_id}")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "success": false,
+            "error": { "code": "CONFLICT", "message": "Node still has servers" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = confirmed_test_context(server.uri(), config_path.clone());
+
+    // Create validations
+    let valid_create = NodeCreateArgs {
+        name: "n1".to_string(),
+        hostname: "203.0.113.10".to_string(),
+        memory: 1024,
+        disk: 2048,
+        location: None,
+        tags: Vec::new(),
+    };
+    let mut bad = valid_create.clone();
+    bad.name = "  ".to_string();
+    assert!(matches!(
+        create(&ctx, &bad).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad = valid_create.clone();
+    bad.hostname = "".to_string();
+    assert!(matches!(
+        create(&ctx, &bad).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad = valid_create.clone();
+    bad.memory = 256;
+    assert!(matches!(
+        create(&ctx, &bad).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad = valid_create;
+    bad.disk = 512;
+    assert!(matches!(
+        create(&ctx, &bad).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // Update validations
+    assert!(matches!(
+        update(&ctx, &empty_update_args("node_1"))
+            .await
+            .unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad_u = empty_update_args("node_1");
+    bad_u.memory = Some(100);
+    assert!(matches!(
+        update(&ctx, &bad_u).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad_u = empty_update_args("node_1");
+    bad_u.disk = Some(100);
+    assert!(matches!(
+        update(&ctx, &bad_u).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad_u = empty_update_args("node_1");
+    bad_u.port_start = Some(80);
+    assert!(matches!(
+        update(&ctx, &bad_u).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad_u = empty_update_args("node_1");
+    bad_u.port_end = Some(70000);
+    assert!(matches!(
+        update(&ctx, &bad_u).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    let mut bad_u = empty_update_args("node_1");
+    bad_u.port_start = Some(26000);
+    bad_u.port_end = Some(25000);
+    assert!(matches!(
+        update(&ctx, &bad_u).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // Invalid IDs & encoded special IDs
+    assert!(matches!(
+        get(&ctx, "..").await.unwrap_err(),
+        CliError::Config(_)
+    ));
+    assert!(matches!(
+        get(&ctx, tricky_id).await.unwrap_err(),
+        CliError::Api(_)
+    ));
+    assert!(matches!(
+        token(&ctx, tricky_id).await.unwrap_err(),
+        CliError::Api(_)
+    ));
+    assert!(matches!(
+        health(&ctx, tricky_id, true).await.unwrap_err(),
+        CliError::Api(_)
+    ));
+    assert!(matches!(
+        delete(&ctx, tricky_id, true).await.unwrap_err(),
+        CliError::Api(_)
+    ));
+
+    cleanup_config(config_path.as_path());
+}
+
+#[test]
+fn format_mb_resource_guards_negative_and_non_finite_values() {
+    init_test_output();
+    assert_eq!(format_mb_resource(1024.0), "1.00 GB");
+    assert_eq!(format_mb_resource(-1.0), "N/A");
+    assert_eq!(format_mb_resource(f64::NAN), "N/A");
+    assert_eq!(format_mb_resource(f64::INFINITY), "N/A");
 }

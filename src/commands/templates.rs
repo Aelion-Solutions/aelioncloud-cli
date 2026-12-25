@@ -1,5 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, TemplateCreateArgs};
+use crate::commands::files::encode_path_segment;
 use crate::error::{CliError, Result};
 use crate::types::{Template, TemplateFilesResult, TemplateSyncResult};
 use crate::utils::{
@@ -17,9 +18,9 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     let spinner = create_spinner(context.spinner_enabled(), "Fetching templates...");
 
     let client = ApiClient::new(config);
-    let templates: Vec<Template> = client.get("/api/templates").await?;
-
+    let result = client.get::<Vec<Template>>("/api/templates").await;
     spinner.finish_and_clear();
+    let templates = result?;
 
     if context.json_output() {
         print_json(&templates);
@@ -68,6 +69,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 }
 
 pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Template ID")?;
     let config = context.require_auth()?;
     let spinner = create_spinner(
         context.spinner_enabled(),
@@ -75,9 +77,11 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
 
     let client = ApiClient::new(config);
-    let tpl: Template = client.get(&format!("/api/templates/{}", id)).await?;
-
+    let result = client
+        .get::<Template>(&format!("/api/templates/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    let tpl = result?;
 
     if context.json_output() {
         print_json(&tpl);
@@ -160,6 +164,11 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
 }
 
 pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Result<()> {
+    if args.name.trim().is_empty() {
+        return Err(CliError::Config(
+            "Template name cannot be empty".to_string(),
+        ));
+    }
     if args.memory < 512 {
         return Err(CliError::Config(
             "Memory must be at least 512 MB".to_string(),
@@ -230,9 +239,9 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
     let spinner = create_spinner(context.spinner_enabled(), "Creating template...");
 
     let client = ApiClient::new(config);
-    let created: Template = client.post("/api/templates", &body).await?;
-
+    let result = client.post::<Template, _>("/api/templates", &body).await;
     spinner.finish_and_clear();
+    let created = result?;
 
     if context.json_output() {
         print_json(&created);
@@ -247,6 +256,7 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
 }
 
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Template ID")?;
     if context.dry_run() {
         print_json(&serde_json::json!({
             "dryRun": true,
@@ -274,9 +284,11 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
     );
 
     let client = ApiClient::new(config);
-    client.delete(&format!("/api/templates/{}", id)).await?;
-
+    let result = client
+        .delete(&format!("/api/templates/{}", encoded_id))
+        .await;
     spinner.finish_and_clear();
+    result?;
 
     if context.json_output() {
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
@@ -292,6 +304,7 @@ pub async fn upload_zip(
     zip_path: &Path,
     clear: bool,
 ) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Template ID")?;
     if !zip_path.is_file() {
         return Err(CliError::Config(format!(
             "ZIP file not found: {}",
@@ -318,36 +331,52 @@ pub async fn upload_zip(
 
     let config = context.require_auth()?;
     let bytes = std::fs::read(zip_path)?;
+    if bytes.is_empty() {
+        return Err(CliError::Config("ZIP file is empty".to_string()));
+    }
+
     let spinner = create_spinner(
         context.spinner_enabled(),
         format!("Uploading and extracting {}...", file_name),
     );
 
-    let part = Part::bytes(bytes)
+    let part = match Part::bytes(bytes)
         .file_name(file_name)
         .mime_str("application/zip")
-        .map_err(|err| CliError::Config(format!("Failed to build multipart upload: {}", err)))?;
+    {
+        Ok(part) => part,
+        Err(err) => {
+            spinner.finish_and_clear();
+            return Err(CliError::Config(format!(
+                "Failed to build multipart upload: {}",
+                err
+            )));
+        }
+    };
     let mut form = Form::new().part("zipFile", part);
     if clear {
         form = form.text("clearExisting", "true");
     }
 
     let client = ApiClient::new(config);
-    let result: TemplateFilesResult = client
-        .post_multipart(&format!("/api/templates/{}/files/extract-zip", id), form)
-        .await?;
-
+    let result = client
+        .post_multipart::<TemplateFilesResult>(
+            &format!("/api/templates/{}/files/extract-zip", encoded_id),
+            form,
+        )
+        .await;
     spinner.finish_and_clear();
+    let files_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&files_result);
         return Ok(());
     }
 
     print_success(&format!(
         "Extracted {} files ({}) into template {}",
-        result.file_count,
-        format_bytes(result.total_size),
+        files_result.file_count,
+        format_bytes(files_result.total_size),
         id
     ));
     Ok(())
@@ -359,13 +388,29 @@ pub async fn entrypoint(
     jar: Option<String>,
     clear: bool,
 ) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Template ID")?;
     let entry_point = if clear {
         None
     } else {
         let value = jar.ok_or_else(|| {
             CliError::Config("Provide a JAR path or pass --clear to unset entrypoint".to_string())
         })?;
-        Some(value)
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Config(
+                "Entrypoint JAR path cannot be empty (pass --clear to unset)".to_string(),
+            ));
+        }
+        if trimmed
+            .replace('\\', "/")
+            .split('/')
+            .any(|segment| segment == "..")
+        {
+            return Err(CliError::Config(
+                "Entrypoint JAR path must not contain '..' traversal segments".to_string(),
+            ));
+        }
+        Some(trimmed.to_string())
     };
 
     let body = serde_json::json!({ "entryPointJar": entry_point });
@@ -387,11 +432,11 @@ pub async fn entrypoint(
     );
 
     let client = ApiClient::new(config);
-    let updated: Template = client
-        .put(&format!("/api/templates/{}/entrypoint", id), &body)
-        .await?;
-
+    let result = client
+        .put::<Template, _>(&format!("/api/templates/{}/entrypoint", encoded_id), &body)
+        .await;
     spinner.finish_and_clear();
+    let updated = result?;
 
     if context.json_output() {
         print_json(&updated);
@@ -407,6 +452,7 @@ pub async fn entrypoint(
 }
 
 pub async fn sync(context: &CommandContext, id: &str, all: bool, nodes: &[String]) -> Result<()> {
+    let encoded_id = encode_path_segment(id, "Template ID")?;
     if !all && nodes.is_empty() {
         return Err(CliError::Config(
             "Specify --all or at least one --node <node-id>".to_string(),
@@ -435,20 +481,20 @@ pub async fn sync(context: &CommandContext, id: &str, all: bool, nodes: &[String
     );
 
     let client = ApiClient::new(config);
-    let result: TemplateSyncResult = client
-        .post(&format!("/api/templates/{}/sync", id), &body)
-        .await?;
-
+    let result = client
+        .post::<TemplateSyncResult, _>(&format!("/api/templates/{}/sync", encoded_id), &body)
+        .await;
     spinner.finish_and_clear();
+    let sync_result = result?;
 
     if context.json_output() {
-        print_json(&result);
+        print_json(&sync_result);
         return Ok(());
     }
 
     print_success(&format!(
         "Template {} sync queued (Job ID: {})",
-        id, result.job_id
+        id, sync_result.job_id
     ));
     Ok(())
 }

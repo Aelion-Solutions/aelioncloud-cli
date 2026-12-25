@@ -7,7 +7,9 @@ use crate::types::{DetailedHealth, PublicHealth};
 use crate::utils::{create_spinner, print_json, print_section, print_success};
 use colored::Colorize;
 use serde::Serialize;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize)]
 struct DoctorConnectivityReport {
@@ -67,9 +69,9 @@ pub async fn status(context: &CommandContext) -> Result<()> {
         None
     };
 
-    spinner.finish_and_clear();
-
     if let Some(health) = detailed_health {
+        spinner.finish_and_clear();
+
         if context.json_output() {
             print_json(&health);
             return Ok(());
@@ -94,12 +96,7 @@ pub async fn status(context: &CommandContext) -> Result<()> {
             "Uptime:".bright_black(),
             health
                 .uptime
-                .map(|u| {
-                    let total_seconds = u.max(0.0);
-                    let hours = (total_seconds / 3600.0).floor() as i64;
-                    let minutes = ((total_seconds % 3600.0) / 60.0).floor() as i64;
-                    format!("{}h {}m", hours, minutes)
-                })
+                .map(format_uptime)
                 .unwrap_or_else(|| "N/A".bright_black().to_string())
         );
         println!(
@@ -132,7 +129,9 @@ pub async fn status(context: &CommandContext) -> Result<()> {
         return Ok(());
     }
 
-    let health: PublicHealth = client.get("/api/health").await?;
+    let result = client.get::<PublicHealth>("/api/health").await;
+    spinner.finish_and_clear();
+    let health = result?;
 
     if context.json_output() {
         print_json(&health);
@@ -160,11 +159,14 @@ pub async fn health(context: &CommandContext) -> Result<()> {
     let config = context.load_config()?;
 
     let spinner = create_spinner(context.spinner_enabled(), "Running health check...");
+    let started = Instant::now();
 
     let client = ApiClient::new(config);
-    let health: PublicHealth = client.get("/api/health").await?;
-
+    let result = client.get::<PublicHealth>("/api/health").await;
+    let elapsed_ms = started.elapsed().as_millis();
     spinner.finish_and_clear();
+    let health = result?;
+
     if context.json_output() {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -175,11 +177,15 @@ pub async fn health(context: &CommandContext) -> Result<()> {
 
     print_success("Health check passed");
     println!();
-    println!("  {:<14} {}", "Status:".bright_black(), "HEALTHY".green());
+    println!(
+        "  {:<14} {}",
+        "Status:".bright_black(),
+        format_status_label(&health.status)
+    );
     println!(
         "  {:<14} {}",
         "Response Time:".bright_black(),
-        "< 100ms".bright_black()
+        format!("{}ms", elapsed_ms).bright_black()
     );
     println!();
     Ok(())
@@ -369,7 +375,11 @@ pub async fn version(context: &CommandContext) -> Result<()> {
         print_section("Backend");
         println!();
         if let Some(health) = backend.health {
-            println!("  {:<12} {}", "Health:".bright_black(), health);
+            println!(
+                "  {:<12} {}",
+                "Health:".bright_black(),
+                format_status_label(&health)
+            );
         }
         if let Some(version) = backend.backend_version {
             println!("  {:<12} {}", "Version:".bright_black(), version);
@@ -381,7 +391,12 @@ pub async fn version(context: &CommandContext) -> Result<()> {
             println!("  {:<12} {}", "Uptime:".bright_black(), uptime);
         }
         if let Some(database) = backend.database {
-            println!("  {:<12} {}", "Database:".bright_black(), database);
+            let styled = if database.eq_ignore_ascii_case("connected") {
+                database.green().to_string()
+            } else {
+                database.red().to_string()
+            };
+            println!("  {:<12} {}", "Database:".bright_black(), styled);
         }
         println!();
     }
@@ -390,9 +405,16 @@ pub async fn version(context: &CommandContext) -> Result<()> {
 }
 
 async fn check_health_endpoint(config: &Config) -> DoctorConnectivityReport {
+    check_health_endpoint_with_timeout(config, DIAGNOSTIC_TIMEOUT).await
+}
+
+async fn check_health_endpoint_with_timeout(
+    config: &Config,
+    timeout: Duration,
+) -> DoctorConnectivityReport {
     let health_url = format!("{}/api/health", config.host);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(timeout)
         .user_agent(format!("aecli/{}/doctor", crate::VERSION))
         .build();
 
@@ -468,18 +490,27 @@ async fn check_health_endpoint(config: &Config) -> DoctorConnectivityReport {
 }
 
 async fn check_auth_endpoint(config: &Config) -> DoctorAuthReport {
-    if !config.is_authenticated() {
+    check_auth_endpoint_with_timeout(config, DIAGNOSTIC_TIMEOUT).await
+}
+
+async fn check_auth_endpoint_with_timeout(config: &Config, timeout: Duration) -> DoctorAuthReport {
+    let Some(token) = config
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return DoctorAuthReport {
             token_present: false,
             auth_method: "none".to_string(),
             status: "No stored access token.".to_string(),
             suggestion: Some("Run aecli login to authenticate.".to_string()),
         };
-    }
+    };
 
     let auth_url = format!("{}/api/auth/me", config.host);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(timeout)
         .user_agent(format!("aecli/{}/doctor", crate::VERSION))
         .build();
 
@@ -497,10 +528,8 @@ async fn check_auth_endpoint(config: &Config) -> DoctorAuthReport {
 
     let mut request = client.get(&auth_url);
     request = match config.auth_kind() {
-        AuthKind::Jwt => request.bearer_auth(config.token.as_deref().unwrap_or_default()),
-        AuthKind::ApiKey => {
-            request.header("X-API-Key", config.token.as_deref().unwrap_or_default())
-        }
+        AuthKind::Jwt => request.bearer_auth(token),
+        AuthKind::ApiKey => request.header("X-API-Key", token),
     };
 
     match request.send().await {
@@ -551,13 +580,28 @@ async fn check_auth_endpoint(config: &Config) -> DoctorAuthReport {
     }
 }
 
+fn decode_public_health(value: serde_json::Value) -> Result<PublicHealth> {
+    let payload = if value
+        .get("success")
+        .and_then(|entry| entry.as_bool())
+        .unwrap_or(false)
+    {
+        value.get("data").cloned().unwrap_or(value)
+    } else {
+        value
+    };
+
+    serde_json::from_value(payload)
+        .map_err(|error| CliError::Network(format!("Failed to decode health response: {}", error)))
+}
+
 async fn collect_backend_version_info(
     context: &CommandContext,
 ) -> Result<Option<VersionBackendInfo>> {
     let config = context.load_config()?;
     let health_url = format!("{}/api/health", config.host);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(DIAGNOSTIC_TIMEOUT)
         .user_agent(format!("aecli/{}/version", crate::VERSION))
         .build()
         .map_err(|error| CliError::Network(format!("Failed to create HTTP client: {}", error)))?;
@@ -568,15 +612,16 @@ async fn collect_backend_version_info(
         Ok(_) | Err(_) => return Ok(None),
     };
 
-    let public_health = health_response
-        .json::<PublicHealth>()
+    let raw_value = health_response
+        .json::<serde_json::Value>()
         .await
         .map_err(|error| {
             CliError::Network(format!("Failed to decode health response: {}", error))
         })?;
+    let public_health = decode_public_health(raw_value)?;
 
     let mut backend = VersionBackendInfo {
-        health: Some(format_status_label(&public_health.status).to_string()),
+        health: Some(normalize_status_label(&public_health.status)),
         backend_version: None,
         node_version: None,
         uptime: None,
@@ -598,16 +643,16 @@ async fn collect_backend_version_info(
         .await
     {
         Ok(health) => {
-            backend.health = Some(format_status_label(&health.status).to_string());
+            backend.health = Some(normalize_status_label(&health.status));
             backend.backend_version = health.version;
             backend.node_version = health.node_version;
             backend.uptime = health.uptime.map(format_uptime);
             backend.database = health.database.and_then(|database| {
                 database.connected.map(|connected| {
                     if connected {
-                        "Connected".green().to_string()
+                        "Connected".to_string()
                     } else {
-                        "Disconnected".red().to_string()
+                        "Disconnected".to_string()
                     }
                 })
             });
@@ -627,6 +672,15 @@ fn auth_method_label(auth_kind: AuthKind) -> &'static str {
     }
 }
 
+fn normalize_status_label(status: &str) -> String {
+    match status.to_ascii_lowercase().as_str() {
+        "ok" | "ready" | "healthy" => "HEALTHY".to_string(),
+        "degraded" => "DEGRADED".to_string(),
+        "not_ready" | "unhealthy" | "error" => "UNHEALTHY".to_string(),
+        _ => status.to_uppercase(),
+    }
+}
+
 fn format_status_label(status: &str) -> colored::ColoredString {
     match status.to_ascii_lowercase().as_str() {
         "ok" | "ready" | "healthy" => "HEALTHY".green(),
@@ -637,8 +691,16 @@ fn format_status_label(status: &str) -> colored::ColoredString {
 }
 
 fn format_uptime(uptime_seconds: f64) -> String {
-    let total_seconds = uptime_seconds.max(0.0);
+    let total_seconds = if uptime_seconds.is_finite() {
+        uptime_seconds.max(0.0)
+    } else {
+        0.0
+    };
     let hours = (total_seconds / 3600.0).floor() as i64;
     let minutes = ((total_seconds % 3600.0) / 60.0).floor() as i64;
     format!("{}h {}m", hours, minutes)
 }
+
+#[cfg(test)]
+#[path = "system.tests.rs"]
+mod tests;

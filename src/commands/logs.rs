@@ -1,23 +1,44 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::types::{SystemLogEntry, SystemLogList};
 use crate::utils::{create_spinner, format_date, print_info, print_json, print_section};
 use colored::Colorize;
 
 pub async fn server(context: &CommandContext, id: &str, lines: usize, follow: bool) -> Result<()> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err(CliError::Config("Server ID cannot be empty".to_string()));
+    }
+    if trimmed_id.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CliError::Config(
+            "Server ID contains invalid control characters".to_string(),
+        ));
+    }
+    if lines == 0 {
+        return Err(CliError::Config(
+            "Line limit must be at least 1".to_string(),
+        ));
+    }
+
     let config = context.require_auth()?;
+    let endpoint = ApiClient::build_query_path(
+        "/api/logs/system",
+        &[
+            ("limit", lines.to_string()),
+            ("serverId", trimmed_id.to_string()),
+        ],
+    )?;
+
     let spinner = create_spinner(
         context.spinner_enabled(),
-        format!("Fetching logs for server {}...", id),
+        format!("Fetching logs for server {}...", trimmed_id),
     );
 
     let client = ApiClient::new(config);
-    let logs: SystemLogList = client
-        .get(&format!("/api/logs/system?limit={}&serverId={}", lines, id))
-        .await?;
-
+    let result = client.get::<SystemLogList>(&endpoint).await;
     spinner.finish_and_clear();
+    let logs = result?;
 
     if context.json_output() {
         print_json(&logs);
@@ -28,20 +49,30 @@ pub async fn server(context: &CommandContext, id: &str, lines: usize, follow: bo
         print_info("Follow mode is not available yet. Showing the latest log snapshot.");
     }
 
-    print_log_snapshot(&format!("Server Logs ({})", id), &logs.logs, logs.has_more);
+    print_log_snapshot(
+        &format!("Server Logs ({})", trimmed_id),
+        &logs.logs,
+        logs.has_more,
+    );
     Ok(())
 }
 
 pub async fn system(context: &CommandContext, lines: usize, follow: bool) -> Result<()> {
+    if lines == 0 {
+        return Err(CliError::Config(
+            "Line limit must be at least 1".to_string(),
+        ));
+    }
+
     let config = context.require_auth()?;
+    let endpoint =
+        ApiClient::build_query_path("/api/logs/system", &[("limit", lines.to_string())])?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching system logs...");
 
     let client = ApiClient::new(config);
-    let logs: SystemLogList = client
-        .get(&format!("/api/logs/system?limit={}", lines))
-        .await?;
-
+    let result = client.get::<SystemLogList>(&endpoint).await;
     spinner.finish_and_clear();
+    let logs = result?;
 
     if context.json_output() {
         print_json(&logs);
@@ -91,3 +122,7 @@ fn format_level(level: &str) -> String {
         _ => level.to_uppercase(),
     }
 }
+
+#[cfg(test)]
+#[path = "logs.tests.rs"]
+mod tests;
