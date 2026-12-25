@@ -33,6 +33,12 @@ pub enum CliError {
     Auth(String),
 
     #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
+    Forbidden(String),
+
+    #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
+    NotFound(String),
+
+    #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
     Config(String),
 
     #[error("{} {}", "error".red().bold(), redact_secrets(.0))]
@@ -45,9 +51,80 @@ pub enum CliError {
     NotImplemented(String),
 }
 
+pub const EXIT_CODE_GENERAL: u8 = 1;
+pub const EXIT_CODE_USAGE: u8 = 2;
+pub const EXIT_CODE_AUTH: u8 = 3;
+pub const EXIT_CODE_NOT_FOUND: u8 = 4;
+pub const EXIT_CODE_NETWORK: u8 = 5;
+
 impl CliError {
+    pub fn exit_code_u8(&self) -> u8 {
+        match self {
+            CliError::Api(_) | CliError::Json(_) | CliError::NotImplemented(_) => EXIT_CODE_GENERAL,
+            CliError::Config(_) => EXIT_CODE_USAGE,
+            CliError::Auth(_) | CliError::Forbidden(_) => EXIT_CODE_AUTH,
+            CliError::NotFound(_) => EXIT_CODE_NOT_FOUND,
+            CliError::Network(_) => EXIT_CODE_NETWORK,
+        }
+    }
+
     pub fn exit_code(&self) -> ExitCode {
-        ExitCode::FAILURE
+        ExitCode::from(self.exit_code_u8())
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CliError::Api(_) => "api",
+            CliError::Auth(_) => "auth",
+            CliError::Forbidden(_) => "forbidden",
+            CliError::NotFound(_) => "not_found",
+            CliError::Config(_) => "config",
+            CliError::Network(_) => "network",
+            CliError::Json(_) => "json",
+            CliError::NotImplemented(_) => "not_implemented",
+        }
+    }
+
+    pub fn raw_message(&self) -> String {
+        let msg = match self {
+            CliError::Api(m)
+            | CliError::Auth(m)
+            | CliError::Forbidden(m)
+            | CliError::NotFound(m)
+            | CliError::Config(m)
+            | CliError::Network(m)
+            | CliError::Json(m)
+            | CliError::NotImplemented(m) => m,
+        };
+        redact_secrets(msg)
+    }
+
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            CliError::Auth(_) => Some("Run 'aecli login' to authenticate or refresh your session."),
+            CliError::Forbidden(_) => {
+                Some("Verify your account role or API key permissions in the Aelion Cloud panel.")
+            }
+            CliError::Network(_) => {
+                Some("Check your host URL with 'aecli context show', override with '--host', or run 'aecli doctor'.")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let mut error_obj = serde_json::json!({
+            "kind": self.kind(),
+            "code": self.exit_code_u8(),
+            "message": self.raw_message(),
+        });
+        if let Some(hint) = self.hint() {
+            error_obj["hint"] = serde_json::json!(hint);
+        }
+        serde_json::json!({
+            "success": false,
+            "error": error_obj,
+        })
     }
 }
 
@@ -279,12 +356,12 @@ impl From<reqwest::Error> for CliError {
     fn from(err: reqwest::Error) -> Self {
         if err.is_timeout() {
             CliError::Network(
-                "Request timed out while waiting for the server. Please check connectivity and try again."
+                "Request timed out while waiting for the server. Check connectivity and host configuration ('aecli doctor'), then try again."
                     .to_string(),
             )
         } else if err.is_connect() {
             CliError::Network(
-                "Unable to connect to the server. Please check your connection and host configuration."
+                "Unable to connect to the server. Check your host URL with 'aecli context show', override with '--host <url>' or 'AELION_HOST', or run 'aecli doctor'."
                     .to_string(),
             )
         } else if err.is_redirect() {
@@ -296,9 +373,13 @@ impl From<reqwest::Error> for CliError {
             if let Some(status) = err.status() {
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     CliError::Auth(
-                        "Authentication failed. Please run 'aecli login' to log in again."
+                        "Authentication failed (HTTP 401). Run 'aecli login' to re-authenticate."
                             .to_string(),
                     )
+                } else if status == reqwest::StatusCode::FORBIDDEN {
+                    CliError::Forbidden("Request forbidden (HTTP 403).".to_string())
+                } else if status == reqwest::StatusCode::NOT_FOUND {
+                    CliError::NotFound("Resource not found (HTTP 404).".to_string())
                 } else {
                     CliError::Api(format!("API Error: {}", status))
                 }

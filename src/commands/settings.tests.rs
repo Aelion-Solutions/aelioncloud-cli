@@ -302,6 +302,10 @@ async fn settings_rejects_path_traversal_and_handles_http_errors() {
         ] {
             if expect_auth {
                 assert!(matches!(err, CliError::Auth(_)));
+            } else if status_code == 403 {
+                assert!(matches!(err, CliError::Forbidden(_)));
+            } else if status_code == 404 {
+                assert!(matches!(err, CliError::NotFound(_)));
             } else {
                 assert!(matches!(err, CliError::Api(_)));
             }

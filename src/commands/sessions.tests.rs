@@ -86,7 +86,7 @@ async fn revoke_calls_delete_endpoint_on_stub_server() {
         );
 
         let context = confirmed_test_context(base_url.clone(), config_path.clone());
-        revoke(&context, "sess_1").await.unwrap();
+        revoke(&context, "sess_1", false).await.unwrap();
 
         cleanup_config(config_path.as_path());
         return;
@@ -112,7 +112,7 @@ async fn revoke_calls_delete_endpoint_on_stub_server() {
     );
 
     let context = confirmed_test_context(server.uri(), config_path.clone());
-    revoke(&context, "sess_1").await.unwrap();
+    revoke(&context, "sess_1", false).await.unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -133,7 +133,7 @@ async fn revoke_all_calls_collection_delete_endpoint_on_stub_server() {
         );
 
         let context = confirmed_test_context(base_url.clone(), config_path.clone());
-        revoke_all(&context).await.unwrap();
+        revoke_all(&context, false).await.unwrap();
 
         cleanup_config(config_path.as_path());
         return;
@@ -159,7 +159,7 @@ async fn revoke_all_calls_collection_delete_endpoint_on_stub_server() {
     );
 
     let context = confirmed_test_context(server.uri(), config_path.clone());
-    revoke_all(&context).await.unwrap();
+    revoke_all(&context, false).await.unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -212,13 +212,13 @@ async fn sessions_table_output_empty_list_and_dry_run_work() {
     );
 
     let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
-    revoke(&dry_ctx, "sess_1").await.unwrap();
-    revoke_all(&dry_ctx).await.unwrap();
+    revoke(&dry_ctx, "sess_1", false).await.unwrap();
+    revoke_all(&dry_ctx, false).await.unwrap();
 
     let tbl_ctx = table_context(server.uri(), config_path.clone(), true);
     list(&tbl_ctx).await.unwrap();
-    revoke(&tbl_ctx, "sess_1").await.unwrap();
-    revoke_all(&tbl_ctx).await.unwrap();
+    revoke(&tbl_ctx, "sess_1", true).await.unwrap();
+    revoke_all(&tbl_ctx, true).await.unwrap();
 
     // Empty session list in table and JSON mode
     let empty_server = MockServer::start().await;
@@ -268,11 +268,11 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
     let unauth_ctx = confirmed_test_context(server.uri(), config_path.clone());
     assert!(matches!(list(&unauth_ctx).await, Err(CliError::Auth(_))));
     assert!(matches!(
-        revoke(&unauth_ctx, "sess_1").await,
+        revoke(&unauth_ctx, "sess_1", true).await,
         Err(CliError::Auth(_))
     ));
     assert!(matches!(
-        revoke_all(&unauth_ctx).await,
+        revoke_all(&unauth_ctx, true).await,
         Err(CliError::Auth(_))
     ));
 
@@ -285,9 +285,9 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
     let ctx = confirmed_test_context(server.uri(), config_path.clone());
 
     // Special query/fragment characters stay encoded inside the single segment
-    revoke(&ctx, "sess?all=true#x").await.unwrap();
+    revoke(&ctx, "sess?all=true#x", false).await.unwrap();
 
-    // Without --yes in a non-interactive environment, confirmation cancels before hitting the API
+    // Without --yes/--force in non-interactive or JSON mode, confirmation MUST fail loudly!
     let prompt_ctx = CommandContext::new(GlobalArgs {
         host: Some(server.uri()),
         config: Some(config_path.clone()),
@@ -296,8 +296,16 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
         yes: false,
         ..Default::default()
     });
-    revoke(&prompt_ctx, "sess_not_deleted").await.unwrap();
-    revoke_all(&prompt_ctx).await.unwrap();
+    assert!(matches!(
+        revoke(&prompt_ctx, "sess_not_deleted", false)
+            .await
+            .unwrap_err(),
+        CliError::Config(_)
+    ));
+    assert!(matches!(
+        revoke_all(&prompt_ctx, false).await.unwrap_err(),
+        CliError::Config(_)
+    ));
 
     // Path traversal / malformed IDs are rejected before issuing any HTTP request
     for bad_id in [
@@ -312,7 +320,7 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
         "sess\0id",
         "sess\nid",
     ] {
-        let err = revoke(&ctx, bad_id).await.unwrap_err();
+        let err = revoke(&ctx, bad_id, true).await.unwrap_err();
         assert!(
             matches!(err, CliError::Config(_)),
             "expected Config error for {:?}, got {:?}",
@@ -363,11 +371,15 @@ async fn sessions_revoke_rejects_traversal_encodes_special_chars_and_handles_htt
         let err_ctx = confirmed_test_context(err_server.uri(), config_path.clone());
         for err in [
             list(&err_ctx).await.unwrap_err(),
-            revoke(&err_ctx, "sess_1").await.unwrap_err(),
-            revoke_all(&err_ctx).await.unwrap_err(),
+            revoke(&err_ctx, "sess_1", true).await.unwrap_err(),
+            revoke_all(&err_ctx, true).await.unwrap_err(),
         ] {
             if expect_auth {
                 assert!(matches!(err, CliError::Auth(_)));
+            } else if status_code == 403 {
+                assert!(matches!(err, CliError::Forbidden(_)));
+            } else if status_code == 404 {
+                assert!(matches!(err, CliError::NotFound(_)));
             } else {
                 assert!(matches!(err, CliError::Api(_)));
             }

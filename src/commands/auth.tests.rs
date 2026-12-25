@@ -385,11 +385,12 @@ async fn logout_handles_unauthenticated_jwt_revoked_and_api_key_sessions() {
     let unauth_human = human_context("http://127.0.0.1:3001".to_string(), unauth_path);
     logout(&unauth_human).await.unwrap();
 
-    // 2. JWT authenticated -> calls POST /api/auth/logout and clears token
+    // 2. JWT authenticated -> calls POST /api/auth/cli/logout with refreshToken and clears token
     let jwt_server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/api/auth/logout"))
+        .and(path("/api/auth/cli/logout"))
         .and(header("authorization", "Bearer stub-access-token"))
+        .and(body_json(json!({ "refreshToken": "stub-refresh-token" })))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(success_envelope(serde_json::Value::Null)),
         )
@@ -410,10 +411,60 @@ async fn logout_handles_unauthenticated_jwt_revoked_and_api_key_sessions() {
     assert!(!after_jwt.is_authenticated());
     cleanup_config(jwt_path.as_path());
 
-    // 3. Expired/revoked JWT session (401 from /api/auth/logout) STILL clears local config cleanly
-    let revoked_server = MockServer::start().await;
+    // 2b. Fallback when /api/auth/cli/logout returns 404 -> fetches CSRF token and sends
+    //     X-CSRF-Token + Cookie (aelion_csrf_token + aelion_refresh_token) to /api/auth/logout
+    let csrf_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/cli/logout"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "success": false,
+            "error": { "code": "NOT_FOUND", "message": "Route not found" }
+        })))
+        .expect(1)
+        .mount(&csrf_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/csrf-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "csrfToken": "nonce123.sig456"
+            }))),
+        )
+        .expect(1)
+        .mount(&csrf_server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/auth/logout"))
+        .and(header("authorization", "Bearer csrf-access-token"))
+        .and(header("x-csrf-token", "nonce123.sig456"))
+        .and(header(
+            "cookie",
+            "aelion_csrf_token=nonce123.sig456; aelion_refresh_token=stub-refresh-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(serde_json::Value::Null)),
+        )
+        .expect(1)
+        .mount(&csrf_server)
+        .await;
+
+    let csrf_path = temp_dir.path().join("csrf.json");
+    save_authenticated_config(
+        csrf_path.as_path(),
+        &csrf_server.uri(),
+        AuthKind::Jwt,
+        "csrf-access-token",
+    );
+    let csrf_ctx = human_context(csrf_server.uri(), csrf_path.clone());
+    logout(&csrf_ctx).await.unwrap();
+    let after_csrf = Config::load_with_path(Some(csrf_path.as_path())).unwrap();
+    assert!(!after_csrf.is_authenticated());
+    cleanup_config(csrf_path.as_path());
+
+    // 3. Expired/revoked JWT session (401 from /api/auth/cli/logout) STILL clears local config cleanly
+    let revoked_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/cli/logout"))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
             "success": false,
             "error": { "code": "UNAUTHORIZED", "message": "Session revoked" }
@@ -435,8 +486,71 @@ async fn logout_handles_unauthenticated_jwt_revoked_and_api_key_sessions() {
     assert!(!after_rev.is_authenticated());
     cleanup_config(rev_path.as_path());
 
-    // 4. API key auth -> does NOT call /api/auth/logout, clears local token
+    // 3b. JSON mode warning when remote revocation returns 403 -> still clears local creds
+    let forbidden_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/cli/logout"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "error": { "code": "FORBIDDEN", "message": "CSRF rejected" }
+        })))
+        .expect(1)
+        .mount(&forbidden_server)
+        .await;
+    let forb_path = temp_dir.path().join("forb.json");
+    save_authenticated_config(
+        forb_path.as_path(),
+        &forbidden_server.uri(),
+        AuthKind::Jwt,
+        "forb-token",
+    );
+    let forb_ctx = test_context(forbidden_server.uri(), forb_path.clone());
+    logout(&forb_ctx).await.unwrap();
+    assert!(!Config::load_with_path(Some(forb_path.as_path()))
+        .unwrap()
+        .is_authenticated());
+    cleanup_config(forb_path.as_path());
+
+    // 3c. 405 on /api/auth/cli/logout falls back to /api/auth/csrf-token; invalid csrfToken warns & clears locally
+    let bad_csrf_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/cli/logout"))
+        .respond_with(ResponseTemplate::new(405).set_body_string("Method Not Allowed"))
+        .expect(1)
+        .mount(&bad_csrf_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/auth/csrf-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "csrfToken": "   "
+            }))),
+        )
+        .expect(1)
+        .mount(&bad_csrf_server)
+        .await;
+    let bad_csrf_path = temp_dir.path().join("bad-csrf.json");
+    save_authenticated_config(
+        bad_csrf_path.as_path(),
+        &bad_csrf_server.uri(),
+        AuthKind::Jwt,
+        "bad-csrf-token",
+    );
+    let bad_csrf_ctx = human_context(bad_csrf_server.uri(), bad_csrf_path.clone());
+    logout(&bad_csrf_ctx).await.unwrap();
+    assert!(!Config::load_with_path(Some(bad_csrf_path.as_path()))
+        .unwrap()
+        .is_authenticated());
+    cleanup_config(bad_csrf_path.as_path());
+
+    // 4. API key auth -> does NOT call /api/auth/cli/logout or /api/auth/logout, clears local token
     let api_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/cli/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&api_server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/auth/logout"))
         .respond_with(ResponseTemplate::new(200))
@@ -512,7 +626,7 @@ async fn whoami_covers_human_output_profile_api_key_and_redacted_errors() {
         .and(path("/api/auth/me"))
         .and(header("x-api-key", "aelion_profile_key"))
         .respond_with(ResponseTemplate::new(200).set_body_json(user_no_details))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -556,6 +670,16 @@ async fn whoami_covers_human_output_profile_api_key_and_redacted_errors() {
         ..Default::default()
     });
     whoami(&profile_ctx).await.unwrap();
+
+    let quiet_profile_ctx = CommandContext::new(GlobalArgs {
+        profile: Some("prod".to_string()),
+        config: Some(profile_path.clone()),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    whoami(&quiet_profile_ctx).await.unwrap();
     cleanup_config(profile_path.as_path());
 
     // Expired JWT echoes token -> redacted in error
@@ -617,8 +741,8 @@ async fn auth_session_wrappers_delegate_to_sessions_endpoints() {
 
     let ctx = confirmed_test_context(server.uri(), config_path.clone());
     list_sessions(&ctx).await.unwrap();
-    revoke_session(&ctx, "sess_1").await.unwrap();
-    revoke_all_sessions(&ctx).await.unwrap();
+    revoke_session(&ctx, "sess_1", true).await.unwrap();
+    revoke_all_sessions(&ctx, true).await.unwrap();
 
     cleanup_config(config_path.as_path());
 }
@@ -629,6 +753,8 @@ fn redact_secret_sanitizes_all_cli_error_variants() {
     let variants = [
         CliError::Api(format!("api {secret}")),
         CliError::Auth(format!("auth {secret}")),
+        CliError::Forbidden(format!("forb {secret}")),
+        CliError::NotFound(format!("nf {secret}")),
         CliError::Config(format!("cfg {secret}")),
         CliError::Network(format!("net {secret}")),
         CliError::Json(format!("json {secret}")),

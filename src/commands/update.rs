@@ -1,12 +1,11 @@
 use crate::cli::{CommandContext, UpdateArgs};
 use crate::error::{CliError, Result};
 use crate::utils::{
-    create_spinner, format_bytes, output_options, print_info, print_json, print_section,
-    print_success,
+    confirm_action, create_spinner, format_bytes, output_options, print_dry_run, print_info,
+    print_json, print_section, print_success,
 };
 use base64::Engine;
 use colored::Colorize;
-use dialoguer::Confirm;
 use ed25519_dalek::{Signature, VerifyingKey};
 use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode, Url};
@@ -392,25 +391,34 @@ pub(crate) async fn run_with_runtime(
             return Ok(());
         }
 
-        print_check_summary(&report);
+        if !context.quiet() {
+            print_check_summary(&report);
+        }
         return Ok(());
     }
 
     if !version_pinned && up_to_date {
         if context.dry_run() {
-            print_json(&serde_json::json!({
-                "dryRun": true,
-                "command": "update",
-                "status": "up_to_date",
-                "currentVersion": current_semver.to_string(),
-                "targetVersion": target_semver.to_string(),
-                "tag": release.tag_name,
-                "platform": runtime.platform.slug,
-                "updateAvailable": false,
-                "upToDate": true,
-                "wouldUpdate": false,
-                "installPath": runtime.target_binary_path.display().to_string(),
-            }));
+            print_dry_run(
+                context,
+                &format!(
+                    "aecli is already up to date (current: v{}, latest: {})",
+                    current_semver, release.tag_name
+                ),
+                &serde_json::json!({
+                    "dryRun": true,
+                    "command": "update",
+                    "status": "up_to_date",
+                    "currentVersion": current_semver.to_string(),
+                    "targetVersion": target_semver.to_string(),
+                    "tag": release.tag_name,
+                    "platform": runtime.platform.slug,
+                    "updateAvailable": false,
+                    "upToDate": true,
+                    "wouldUpdate": false,
+                    "installPath": runtime.target_binary_path.display().to_string(),
+                }),
+            );
             return Ok(());
         }
 
@@ -454,58 +462,53 @@ pub(crate) async fn run_with_runtime(
     }
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "update",
-            "status": "planned",
-            "currentVersion": current_semver.to_string(),
-            "targetVersion": target_semver.to_string(),
-            "tag": release.tag_name,
-            "platform": runtime.platform.slug,
-            "assetName": archive_asset.name,
-            "assetUrl": archive_asset.browser_download_url,
-            "assetSize": archive_asset.size,
-            "checksumsUrl": checksums_asset.browser_download_url,
-            "signaturePresent": signature_asset.is_some(),
-            "signatureUrl": signature_asset.map(|a| a.browser_download_url.as_str()),
-            "pubkeyConfigured": pubkey_configured,
-            "allowUnsigned": args.allow_unsigned,
-            "updateAvailable": update_available,
-            "upToDate": up_to_date,
-            "wouldUpdate": true,
-            "installPath": runtime.target_binary_path.display().to_string(),
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would update aecli from v{} to {} ({})",
+                current_semver, release.tag_name, runtime.platform.slug
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "update",
+                "status": "planned",
+                "currentVersion": current_semver.to_string(),
+                "targetVersion": target_semver.to_string(),
+                "tag": release.tag_name,
+                "platform": runtime.platform.slug,
+                "assetName": archive_asset.name,
+                "assetUrl": archive_asset.browser_download_url,
+                "assetSize": archive_asset.size,
+                "checksumsUrl": checksums_asset.browser_download_url,
+                "signaturePresent": signature_asset.is_some(),
+                "signatureUrl": signature_asset.map(|a| a.browser_download_url.as_str()),
+                "pubkeyConfigured": pubkey_configured,
+                "allowUnsigned": args.allow_unsigned,
+                "updateAvailable": update_available,
+                "upToDate": up_to_date,
+                "wouldUpdate": true,
+                "installPath": runtime.target_binary_path.display().to_string(),
+            }),
+        );
         return Ok(());
     }
 
-    if !context.skip_confirmations() {
-        let unsigned_note = if args.allow_unsigned {
-            " [unsigned allowed; SHA256 verified]"
-        } else {
-            ""
-        };
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Update aecli from v{} to {}{}?",
-                current_semver, release.tag_name, unsigned_note
-            ))
-            .default(true)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            if context.json_output() {
-                print_json(&serde_json::json!({
-                    "status": "cancelled",
-                    "updated": false,
-                    "currentVersion": current_semver.to_string(),
-                    "targetVersion": target_semver.to_string(),
-                    "tag": release.tag_name,
-                }));
-            } else {
-                print_info("Update cancelled");
-            }
-            return Ok(());
-        }
+    let unsigned_note = if args.allow_unsigned {
+        " [missing sig allowed; SHA256 verified]"
+    } else {
+        ""
+    };
+    if !confirm_action(
+        context,
+        false,
+        format!(
+            "Update aecli from v{} to {}{}?",
+            current_semver, release.tag_name, unsigned_note
+        ),
+        true,
+    )? {
+        print_info("Update cancelled");
+        return Ok(());
     }
 
     let spinner = create_spinner(
@@ -688,6 +691,17 @@ fn print_check_summary(report: &UpdateCheckReport) {
     }
 }
 
+pub(crate) fn is_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(trimmed.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
+}
+
 fn resolve_update_base_url() -> Result<(String, bool)> {
     if let Ok(raw) = std::env::var(UPDATE_BASE_URL_ENV) {
         let trimmed = raw.trim().trim_end_matches('/').to_string();
@@ -703,6 +717,12 @@ fn resolve_update_base_url() -> Result<(String, bool)> {
                 return Err(CliError::Config(format!(
                     "Invalid {} scheme '{}': expected http or https",
                     UPDATE_BASE_URL_ENV, scheme
+                )));
+            }
+            if scheme == "http" && !is_loopback_host(&parsed) {
+                return Err(CliError::Config(format!(
+                    "Refusing insecure non-loopback {} URL '{}': use https://",
+                    UPDATE_BASE_URL_ENV, trimmed
                 )));
             }
             return Ok((trimmed, scheme == "http"));
@@ -1025,17 +1045,10 @@ async fn verify_release_signature(
                 MAX_SIGNATURE_BYTES,
             )
             .await?;
-            match verify_ed25519_signature(&key, checksums_bytes, &sig_bytes) {
-                Ok(()) => Ok(true),
-                Err(err) if !allow_unsigned => Err(err),
-                Err(err) => {
-                    warn_unsigned(&format!(
-                        "Ed25519 signature check failed ({}); continuing because --allow-unsigned was set (SHA256 digest is still enforced).",
-                        err
-                    ));
-                    Ok(false)
-                }
-            }
+            // A present signature MUST verify cryptographically; --allow-unsigned
+            // only permits missing signatures, never forged or tampered ones.
+            verify_ed25519_signature(&key, checksums_bytes, &sig_bytes)?;
+            Ok(true)
         }
         (Err(pubkey_err), _) => {
             if !allow_unsigned {

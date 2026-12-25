@@ -15,6 +15,8 @@ fn reqwest_connect_error_maps_to_network() {
     let mapped = CliError::from(error);
     assert!(matches!(mapped, CliError::Network(_)));
     assert!(mapped.to_string().contains("Unable to connect"));
+    assert!(mapped.to_string().contains("aecli doctor"));
+    assert_eq!(mapped.exit_code(), ExitCode::from(5));
 }
 
 #[tokio::test]
@@ -49,6 +51,16 @@ async fn reqwest_status_errors_map_401_to_auth_and_others_to_api() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/forbidden"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/boom"))
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
@@ -65,6 +77,29 @@ async fn reqwest_status_errors_map_401_to_auth_and_others_to_api() {
     let mapped_401 = CliError::from(err_401);
     assert!(matches!(mapped_401, CliError::Auth(_)));
     assert!(mapped_401.to_string().contains("aecli login"));
+    assert_eq!(mapped_401.exit_code(), ExitCode::from(3));
+
+    let err_403 = client
+        .get(format!("{}/forbidden", server.uri()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap_err();
+    let mapped_403 = CliError::from(err_403);
+    assert!(matches!(mapped_403, CliError::Forbidden(_)));
+    assert_eq!(mapped_403.exit_code(), ExitCode::from(3));
+
+    let err_404 = client
+        .get(format!("{}/missing", server.uri()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap_err();
+    let mapped_404 = CliError::from(err_404);
+    assert!(matches!(mapped_404, CliError::NotFound(_)));
+    assert_eq!(mapped_404.exit_code(), ExitCode::from(4));
 
     let err_503 = client
         .get(format!("{}/boom", server.uri()))
@@ -76,6 +111,7 @@ async fn reqwest_status_errors_map_401_to_auth_and_others_to_api() {
     let mapped_503 = CliError::from(err_503);
     assert!(matches!(mapped_503, CliError::Api(_)));
     assert!(mapped_503.to_string().contains("503"));
+    assert_eq!(mapped_503.exit_code(), ExitCode::from(1));
 }
 
 #[tokio::test]
@@ -164,5 +200,69 @@ fn cli_error_display_never_echoes_bearer_or_api_key_headers() {
 
     let warn = CliError::NotImplemented("demo".to_string());
     assert!(warn.to_string().contains("demo"));
-    assert_eq!(warn.exit_code(), ExitCode::FAILURE);
+    assert_eq!(warn.exit_code(), ExitCode::from(1));
+}
+
+#[test]
+fn semantic_exit_codes_and_json_error_envelopes_are_consistent_and_redacted() {
+    let cases = [
+        (
+            CliError::Api("server failed".to_string()),
+            1u8,
+            "api",
+            false,
+        ),
+        (CliError::Json("parse error".to_string()), 1, "json", false),
+        (
+            CliError::NotImplemented("scaffold".to_string()),
+            1,
+            "not_implemented",
+            false,
+        ),
+        (
+            CliError::Config("invalid flag".to_string()),
+            2,
+            "config",
+            false,
+        ),
+        (
+            CliError::Auth("Bearer secret_tok_1 rejected".to_string()),
+            3,
+            "auth",
+            true,
+        ),
+        (
+            CliError::Forbidden("missing perm".to_string()),
+            3,
+            "forbidden",
+            true,
+        ),
+        (
+            CliError::NotFound("server not found".to_string()),
+            4,
+            "not_found",
+            false,
+        ),
+        (
+            CliError::Network("connection refused".to_string()),
+            5,
+            "network",
+            true,
+        ),
+    ];
+
+    for (err, expected_code, expected_kind, expect_hint) in cases {
+        assert_eq!(err.exit_code_u8(), expected_code);
+        assert_eq!(err.exit_code(), ExitCode::from(expected_code));
+        assert_eq!(err.kind(), expected_kind);
+
+        let payload = err.to_json_value();
+        assert_eq!(payload["success"], false);
+        assert_eq!(payload["error"]["kind"], expected_kind);
+        assert_eq!(payload["error"]["code"], expected_code);
+        let msg = payload["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("secret_tok_1"));
+        assert!(!msg.contains('\x1b'));
+        assert_eq!(payload["error"].get("hint").is_some(), expect_hint);
+    }
 }

@@ -70,7 +70,7 @@ impl fmt::Debug for Config {
 
 impl Config {
     fn default_host() -> String {
-        "http://localhost:3001".to_string()
+        "http://localhost:8080".to_string()
     }
 
     fn home_config_path() -> Result<PathBuf> {
@@ -168,7 +168,7 @@ impl Config {
 
         let url = Url::parse(trimmed).map_err(|_| {
             CliError::Config(
-                "Host must be a valid absolute URL, such as http://localhost:3001".to_string(),
+                "Host must be a valid absolute URL, such as http://localhost:8080".to_string(),
             )
         })?;
 

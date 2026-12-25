@@ -6,12 +6,11 @@ use crate::types::{
     NodeRegistrationToken,
 };
 use crate::utils::{
-    create_spinner, format_bytes, format_date, format_status, print_info, print_json,
-    print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_bytes, format_date, format_status,
+    print_dry_run, print_info, print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 
 fn format_mb_resource(value: f64) -> String {
     if value.is_finite() && value >= 0.0 {
@@ -43,8 +42,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Nodes ({})", nodes.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Status".cyan(),
@@ -62,7 +61,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
             _ => "N/A".bright_black().to_string(),
         };
         table.add_row(row![
-            truncate(&node.id, 10).bright_black(),
+            node.id.bright_black(),
             node.name,
             format_status(node.effective_status()),
             node.hostname
@@ -228,11 +227,15 @@ pub async fn create(context: &CommandContext, args: &NodeCreateArgs) -> Result<(
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "nodes.create",
-            "payload": request,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create node '{}' ({})", args.name, args.hostname),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.create",
+                "payload": request,
+            }),
+        );
         return Ok(());
     }
 
@@ -374,12 +377,16 @@ pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<(
     let body = serde_json::Value::Object(payload);
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "nodes.update",
-            "id": args.id,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would update node {}", args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.update",
+                "id": args.id,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -408,23 +415,25 @@ pub async fn update(context: &CommandContext, args: &NodeUpdateArgs) -> Result<(
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "nodes.delete",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete node {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.delete",
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!("Are you sure you want to delete node {}?", id))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Are you sure you want to delete node {}?", id),
+    )? {
+        print_info("Deletion cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -449,11 +458,15 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
 pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "nodes.token",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would generate registration token for node {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.token",
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
@@ -475,6 +488,11 @@ pub async fn token(context: &CommandContext, id: &str) -> Result<()> {
 
     if context.json_output() {
         print_json(&token_response);
+        return Ok(());
+    }
+
+    if context.quiet() {
+        println!("{}", token_response.token);
         return Ok(());
     }
 
@@ -569,8 +587,8 @@ pub async fn connections(context: &CommandContext) -> Result<()> {
         return Ok(());
     }
 
-    let mut table = Table::new();
-    table.add_row(row!["Node ID".cyan(), "Last Heartbeat".cyan()]);
+    let mut table = create_table();
+    table.set_titles(row!["Node ID".cyan(), "Last Heartbeat".cyan()]);
     for entry in status.connections {
         table.add_row(row![entry.node_id, format_date(&entry.last_heartbeat)]);
     }

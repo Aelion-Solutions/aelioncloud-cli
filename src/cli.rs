@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::error::{CliError, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::fmt;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 const HELP_ABOUT: &str = concat!(
@@ -12,9 +13,18 @@ const HELP_ABOUT: &str = concat!(
     env!("AELION_RELEASE_TYPE")
 );
 
+const HELP_EXAMPLES: &str = "\
+Examples:
+  aecli context add prod https://panel.example.com --use
+  aecli login --username admin
+  aecli servers list --status online
+  aecli server start <server-id>
+  aecli doctor
+  aecli completions powershell";
+
 #[derive(Debug, Parser)]
 #[command(name = "aecli")]
-#[command(about = HELP_ABOUT, long_about = HELP_ABOUT)]
+#[command(about = HELP_ABOUT, long_about = HELP_ABOUT, after_help = HELP_EXAMPLES)]
 #[command(version = crate::VERSION)]
 pub struct Cli {
     #[command(flatten)]
@@ -31,7 +41,7 @@ pub struct GlobalArgs {
     pub host: Option<String>,
 
     /// Named remote context profile
-    #[arg(global = true, long, value_name = "NAME")]
+    #[arg(global = true, long, alias = "context", value_name = "NAME")]
     pub profile: Option<String>,
 
     /// Alternate config file path
@@ -66,7 +76,7 @@ pub struct GlobalArgs {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Manage multi-profile remote panel contexts
-    #[command(subcommand)]
+    #[command(subcommand, alias = "ctx")]
     Context(ContextCommands),
 
     /// Login to Aelion Cloud
@@ -79,31 +89,31 @@ pub enum Commands {
     Whoami,
 
     /// Manage current user sessions
-    #[command(subcommand)]
+    #[command(subcommand, alias = "session")]
     Sessions(SessionsCommands),
 
     /// Manage users
-    #[command(subcommand)]
+    #[command(subcommand, alias = "user")]
     Users(UsersCommands),
 
     /// Manage servers
-    #[command(subcommand)]
+    #[command(subcommand, alias = "server")]
     Servers(ServersCommands),
 
     /// Manage server templates
-    #[command(subcommand)]
+    #[command(subcommand, alias = "template")]
     Templates(TemplatesCommands),
 
     /// Manage auto-scaling server groups
-    #[command(subcommand)]
+    #[command(subcommand, alias = "group")]
     Groups(GroupsCommands),
 
     /// Manage remote server or template files
-    #[command(subcommand)]
+    #[command(subcommand, alias = "file")]
     Files(FilesCommands),
 
     /// Manage built-in and custom plugins
-    #[command(subcommand)]
+    #[command(subcommand, alias = "plugin")]
     Plugins(PluginsCommands),
 
     /// Manage Aero players and bridge tokens
@@ -111,15 +121,15 @@ pub enum Commands {
     Aero(AeroCommands),
 
     /// Manage API keys
-    #[command(subcommand)]
+    #[command(subcommand, alias = "api-key")]
     ApiKeys(ApiKeyCommands),
 
     /// Manage nodes
-    #[command(subcommand)]
+    #[command(subcommand, alias = "node")]
     Nodes(NodesCommands),
 
     /// Manage platform settings
-    #[command(subcommand)]
+    #[command(subcommand, alias = "setting")]
     Settings(SettingsCommands),
 
     /// Check or complete initial panel setup
@@ -131,15 +141,15 @@ pub enum Commands {
     Audit(AuditCommands),
 
     /// Manage server snapshots and panel backups
-    #[command(subcommand)]
+    #[command(subcommand, alias = "backup")]
     Backups(BackupsCommands),
 
-    /// Attach to server consoles
+    /// Attach to server consoles [experimental: streaming not yet available]
     #[command(subcommand)]
     Console(ConsoleCommands),
 
     /// Inspect server or system logs
-    #[command(subcommand)]
+    #[command(subcommand, alias = "log")]
     Logs(LogsCommands),
 
     /// Run maintenance workflows
@@ -158,8 +168,18 @@ pub enum Commands {
     /// Update aecli to the latest (or specified) signed GitHub release
     Update(UpdateArgs),
 
+    /// Generate shell completion scripts (bash, zsh, fish, powershell)
+    Completions(CompletionsArgs),
+
     /// Display version information
     Version,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CompletionsArgs {
+    /// Target shell for completion generation
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -168,11 +188,11 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub check: bool,
 
-    /// Install a specific release tag (e.g. v0.1.42 or 0.1.42)
+    /// Install a specific release tag (e.g. v0.1.59 or 0.1.59)
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
 
-    /// Allow updating when Ed25519 signature verification cannot be performed (SHA256 digest is still enforced)
+    /// Allow updating when SHA256SUMS.txt.sig is missing or pubkey is unconfigured (invalid signatures always fail; SHA256 is still enforced)
     #[arg(long)]
     pub allow_unsigned: bool,
 }
@@ -252,10 +272,20 @@ pub enum SessionsCommands {
     List,
 
     /// Revoke a specific session
-    Revoke { id: String },
+    Revoke {
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
 
     /// Revoke all sessions
-    RevokeAll,
+    RevokeAll {
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1275,12 +1305,19 @@ pub enum ApiKeyCommands {
     Create(ApiKeyCreateArgs),
 
     /// Revoke an API key
-    Revoke { id: String },
+    #[command(alias = "rm")]
+    Revoke {
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ConsoleCommands {
-    /// Attach to a server console
+    /// Attach to a server console [not yet implemented; use 'aecli servers command' or 'aecli logs server']
     Attach { id: String },
 }
 
@@ -1294,7 +1331,7 @@ pub enum LogsCommands {
         #[arg(long, default_value_t = 100)]
         lines: usize,
 
-        /// Follow new log output when supported
+        /// Follow live log output [not yet supported; prints latest snapshot with a notice]
         #[arg(long)]
         follow: bool,
     },
@@ -1305,7 +1342,7 @@ pub enum LogsCommands {
         #[arg(long, default_value_t = 100)]
         lines: usize,
 
-        /// Follow new log output when supported
+        /// Follow live log output [not yet supported; prints latest snapshot with a notice]
         #[arg(long)]
         follow: bool,
     },
@@ -1443,7 +1480,11 @@ pub enum MaintenanceCommands {
     Jobs,
 
     /// Run maintenance cleanup tasks
-    Cleanup,
+    Cleanup {
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1556,7 +1597,15 @@ impl CommandContext {
     }
 
     pub fn spinner_enabled(&self) -> bool {
-        !self.global.json
+        spinner_enabled_for(
+            self.global.json,
+            self.global.quiet,
+            std::io::stderr().is_terminal(),
+        )
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.global.quiet
     }
 
     pub fn json_output(&self) -> bool {
@@ -1572,7 +1621,11 @@ impl CommandContext {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn spinner_enabled_for(json: bool, quiet: bool, stderr_is_tty: bool) -> bool {
+    !json && !quiet && stderr_is_tty
+}
+
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())

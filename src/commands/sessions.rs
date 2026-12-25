@@ -3,11 +3,11 @@ use crate::cli::CommandContext;
 use crate::error::Result;
 use crate::types::SessionInfo;
 use crate::utils::{
-    create_spinner, format_date, print_info, print_json, print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_date, print_dry_run, print_info,
+    print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -30,8 +30,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Sessions ({})", sessions.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Device".cyan(),
         "IP".cyan(),
@@ -42,7 +42,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     for session in sessions {
         table.add_row(row![
-            truncate(&session.id, 8).bright_black(),
+            session.id.bright_black(),
             session
                 .device_name
                 .unwrap_or_else(|| "Unknown".bright_black().to_string()),
@@ -59,27 +59,25 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     Ok(())
 }
 
-pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
+pub async fn revoke(context: &CommandContext, id: &str, force: bool) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "sessions.revoke",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would revoke session {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "sessions.revoke",
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
-    if !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!("Revoke session {}?", id))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(context, force, format!("Revoke session {}?", id))? {
+        print_info("Revocation cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -103,24 +101,22 @@ pub async fn revoke(context: &CommandContext, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn revoke_all(context: &CommandContext) -> Result<()> {
+pub async fn revoke_all(context: &CommandContext, force: bool) -> Result<()> {
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "sessions.revoke_all",
-        }));
+        print_dry_run(
+            context,
+            "Would revoke all active sessions",
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "sessions.revoke_all",
+            }),
+        );
         return Ok(());
     }
 
-    if !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt("Revoke all sessions?")
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(context, force, "Revoke all sessions?")? {
+        print_info("Revocation cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;

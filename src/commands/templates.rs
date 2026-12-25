@@ -3,12 +3,11 @@ use crate::cli::{CommandContext, TemplateCreateArgs};
 use crate::error::{CliError, Result};
 use crate::types::{Template, TemplateFilesResult, TemplateSyncResult};
 use crate::utils::{
-    create_spinner, format_bytes, format_date, format_status, print_info, print_json,
-    print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_bytes, format_date, format_status,
+    print_dry_run, print_info, print_json, print_section, print_success, truncate,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 use reqwest::multipart::{Form, Part};
 use std::path::Path;
 
@@ -33,8 +32,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Templates ({})", templates.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Software".cyan(),
@@ -48,7 +47,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     for tpl in templates {
         table.add_row(row![
-            truncate(&tpl.id, 10).bright_black(),
+            tpl.id.bright_black(),
             tpl.name,
             tpl.server_software.unwrap_or_else(|| tpl.type_.clone()),
             tpl.minecraft_version
@@ -138,8 +137,8 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     );
     if !tpl.node_sync.is_empty() {
         println!();
-        let mut table = Table::new();
-        table.add_row(row![
+        let mut table = create_table();
+        table.set_titles(row![
             "Node ID".cyan(),
             "Node Name".cyan(),
             "Sync Status".cyan(),
@@ -147,7 +146,7 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
         ]);
         for sync in &tpl.node_sync {
             table.add_row(row![
-                truncate(&sync.node_id, 10).bright_black(),
+                sync.node_id.bright_black(),
                 sync.node_name,
                 format_status(&sync.status),
                 sync.synced_at
@@ -226,11 +225,15 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
     let body = serde_json::Value::Object(payload);
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "templates.create",
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create template '{}'", args.name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.create",
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -257,23 +260,25 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "templates.delete",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete template {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.delete",
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!("Are you sure you want to delete template {}?", id))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Are you sure you want to delete template {}?", id),
+    )? {
+        print_info("Deletion cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -318,13 +323,21 @@ pub async fn upload_zip(
         .to_string();
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "templates.upload-zip",
-            "id": id,
-            "file": zip_path.display().to_string(),
-            "clearExisting": clear,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would upload and extract '{}' into template {}",
+                zip_path.display(),
+                id
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.upload-zip",
+                "id": id,
+                "file": zip_path.display().to_string(),
+                "clearExisting": clear,
+            }),
+        );
         return Ok(());
     }
 
@@ -415,12 +428,16 @@ pub async fn entrypoint(
     let body = serde_json::json!({ "entryPointJar": entry_point });
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "templates.entrypoint",
-            "id": id,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would update entrypoint for template {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.entrypoint",
+                "id": id,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -464,12 +481,16 @@ pub async fn sync(context: &CommandContext, id: &str, all: bool, nodes: &[String
     });
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "templates.sync",
-            "id": id,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would queue sync for template {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.sync",
+                "id": id,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 

@@ -216,6 +216,22 @@ impl ApiClient {
         Self::parse_non_json_error(status, fallback_body, None)
     }
 
+    fn auth_error_with_hint(message: String) -> CliError {
+        if message.is_empty() {
+            CliError::Auth(
+                "Authentication failed (HTTP 401). Run 'aecli login' to re-authenticate."
+                    .to_string(),
+            )
+        } else if message.contains("aecli login") {
+            CliError::Auth(message)
+        } else {
+            CliError::Auth(format!(
+                "{}. Run 'aecli login' to re-authenticate.",
+                message.trim_end_matches('.')
+            ))
+        }
+    }
+
     fn classify_status_error(
         status: StatusCode,
         raw_message: &str,
@@ -224,27 +240,28 @@ impl ApiClient {
         let message = redact_secrets(raw_message.trim());
 
         if status == StatusCode::UNAUTHORIZED {
-            return if message.is_empty() {
-                CliError::Auth(
-                    "Authentication failed (HTTP 401). Please run 'aecli login' to log in again."
-                        .to_string(),
-                )
-            } else {
-                CliError::Auth(message)
-            };
+            return Self::auth_error_with_hint(message);
         }
 
         if status == StatusCode::FORBIDDEN {
             let lowered = message.to_ascii_lowercase();
             return if lowered.contains("permission") || lowered.contains("access denied") {
-                CliError::Api(format!(
+                CliError::Forbidden(format!(
                     "Permission denied: {}. The current account or API key is missing required permissions.",
                     message
                 ))
             } else if message.is_empty() {
-                CliError::Api("Request forbidden (HTTP 403)".to_string())
+                CliError::Forbidden("Request forbidden (HTTP 403)".to_string())
             } else {
-                CliError::Api(format!("Request forbidden: {}", message))
+                CliError::Forbidden(format!("Request forbidden: {}", message))
+            };
+        }
+
+        if status == StatusCode::NOT_FOUND {
+            return if message.is_empty() {
+                CliError::NotFound("Resource not found (HTTP 404)".to_string())
+            } else {
+                CliError::NotFound(format!("Not found (HTTP 404): {}", message))
             };
         }
 
@@ -291,7 +308,7 @@ impl ApiClient {
     fn parse_non_json_error(status: StatusCode, body: &str, retry_after: Option<&str>) -> CliError {
         let snippet = sanitize_error_body_snippet(body);
         if status == StatusCode::UNAUTHORIZED && !snippet.is_empty() {
-            return CliError::Auth(format!("Authentication failed: {}", snippet));
+            return Self::auth_error_with_hint(format!("Authentication failed: {}", snippet));
         }
         Self::classify_status_error(status, &snippet, retry_after)
     }
@@ -610,11 +627,17 @@ impl ApiClient {
                 .unwrap_or_else(|| text.trim());
 
             if status == StatusCode::UNAUTHORIZED || code == "unauthenticated" {
-                return Err(CliError::Auth(redact_secrets(message)));
+                return Err(Self::auth_error_with_hint(redact_secrets(message)));
             }
             if status == StatusCode::FORBIDDEN || code == "permission_denied" {
-                return Err(CliError::Api(format!(
+                return Err(CliError::Forbidden(format!(
                     "Permission denied: {}",
+                    redact_secrets(message)
+                )));
+            }
+            if status == StatusCode::NOT_FOUND || code == "not_found" {
+                return Err(CliError::NotFound(format!(
+                    "Not found: {}",
                     redact_secrets(message)
                 )));
             }
@@ -627,10 +650,24 @@ impl ApiClient {
 
         let snippet = sanitize_error_body_snippet(&text);
         if status == StatusCode::UNAUTHORIZED {
-            return Err(CliError::Auth(if snippet.is_empty() {
+            return Err(Self::auth_error_with_hint(if snippet.is_empty() {
                 "RPC authentication failed (HTTP 401)".to_string()
             } else {
                 format!("Authentication failed: {}", snippet)
+            }));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(CliError::Forbidden(if snippet.is_empty() {
+                "RPC request forbidden (HTTP 403)".to_string()
+            } else {
+                format!("Permission denied: {}", snippet)
+            }));
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(CliError::NotFound(if snippet.is_empty() {
+                "RPC endpoint or resource not found (HTTP 404)".to_string()
+            } else {
+                format!("Not found: {}", snippet)
             }));
         }
         if status == StatusCode::TOO_MANY_REQUESTS {

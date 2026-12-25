@@ -1,6 +1,6 @@
 use super::{
     build_http_client, build_release_url, download_bytes_bounded, extract_binary_from_archive,
-    extract_binary_from_archive_with_limits, find_expected_sha256, normalize_tag,
+    extract_binary_from_archive_with_limits, find_expected_sha256, is_loopback_host, normalize_tag,
     parse_verifying_key, replace_binary, run, run_with_runtime, validate_archive_entry_path,
     validate_download_url, verify_ed25519_signature, verify_sha256, PreReleaseIdent, SemVer,
     TargetPlatform, UpdateRuntime, EMBEDDED_RELEASE_PUBKEY, UPDATE_BASE_URL_ENV,
@@ -987,7 +987,7 @@ fn human_context(host: String, config_path: std::path::PathBuf, yes: bool) -> Co
         host: Some(host),
         config: Some(config_path),
         json: false,
-        quiet: true,
+        quiet: false,
         no_color: true,
         yes,
         ..Default::default()
@@ -1549,6 +1549,28 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
         .await
         .unwrap();
 
+        // Quiet check suppresses summary output cleanly
+        let quiet_ctx = CommandContext::new(GlobalArgs {
+            host: Some(server.uri()),
+            config: Some(temp.path().join("config.json")),
+            json: false,
+            quiet: true,
+            no_color: true,
+            yes: true,
+            ..Default::default()
+        });
+        run_with_runtime(
+            &quiet_ctx,
+            &UpdateArgs {
+                check: true,
+                version: None,
+                allow_unsigned: false,
+            },
+            &runtime,
+        )
+        .await
+        .unwrap();
+
         // Human signed update
         run_with_runtime(&hctx, &UpdateArgs::default(), &runtime)
             .await
@@ -1582,14 +1604,14 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
         .await
         .unwrap();
 
-        // Wrong pubkey with --allow-unsigned in human mode (key rotation recovery path; SHA256 still verified!)
+        // Forged / wrong-key signature MUST STILL FAIL even when --allow-unsigned is passed!
         let wrong_key = test_signing_key(99);
         let rotated_runtime = UpdateRuntime {
             current_version: "0.1.0".to_string(),
             release_pubkey: pubkey_base64(&wrong_key),
-            ..runtime
+            ..runtime.clone()
         };
-        run_with_runtime(
+        let forged_err = run_with_runtime(
             &hctx,
             &UpdateArgs {
                 check: false,
@@ -1599,7 +1621,21 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
             &rotated_runtime,
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            forged_err
+                .to_string()
+                .contains("Ed25519 signature verification failed"),
+            "forged signature must never be swallowed by --allow-unsigned, got: {}",
+            forged_err
+        );
+
+        // Non-interactive update without --yes fails loudly instead of silently cancelling
+        let unconfirmed_ctx = human_context(server.uri(), temp.path().join("config.json"), false);
+        let confirm_err = run_with_runtime(&unconfirmed_ctx, &UpdateArgs::default(), &runtime)
+            .await
+            .unwrap_err();
+        assert!(matches!(confirm_err, CliError::Config(_)));
     }
 }
 
@@ -1621,6 +1657,9 @@ async fn env_override_rejects_invalid_url_and_disallowed_scheme() {
     std::env::set_var(UPDATE_BASE_URL_ENV, "ftp://releases.example.com");
     let scheme_res = run(&ctx, &UpdateArgs::default()).await;
 
+    std::env::set_var(UPDATE_BASE_URL_ENV, "http://releases.example.com");
+    let non_loopback_http_res = run(&ctx, &UpdateArgs::default()).await;
+
     match previous {
         Some(val) => std::env::set_var(UPDATE_BASE_URL_ENV, val),
         None => std::env::remove_var(UPDATE_BASE_URL_ENV),
@@ -1628,4 +1667,24 @@ async fn env_override_rejects_invalid_url_and_disallowed_scheme() {
 
     assert!(matches!(invalid_res, Err(CliError::Config(_))));
     assert!(matches!(scheme_res, Err(CliError::Config(_))));
+    assert!(matches!(non_loopback_http_res, Err(CliError::Config(_))));
+
+    assert!(is_loopback_host(
+        &reqwest::Url::parse("http://localhost:8080").unwrap()
+    ));
+    assert!(is_loopback_host(
+        &reqwest::Url::parse("http://sub.localhost:8080").unwrap()
+    ));
+    assert!(is_loopback_host(
+        &reqwest::Url::parse("http://127.0.0.1:8080").unwrap()
+    ));
+    assert!(is_loopback_host(
+        &reqwest::Url::parse("http://[::1]:8080").unwrap()
+    ));
+    assert!(!is_loopback_host(
+        &reqwest::Url::parse("http://example.com").unwrap()
+    ));
+    assert!(!is_loopback_host(
+        &reqwest::Url::parse("data:text/plain,hello").unwrap()
+    ));
 }

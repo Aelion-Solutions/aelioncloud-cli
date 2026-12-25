@@ -58,7 +58,8 @@ fn normalize_host_rejects_insecure_remote_spoofed_prefix_and_invalid_urls() {
         .contains("Host must use http or https"));
 
     assert!(Config::normalize_host("   ").is_err());
-    assert!(Config::normalize_host("not-a-url").is_err());
+    let invalid_err = Config::normalize_host("not-a-url").unwrap_err();
+    assert!(invalid_err.to_string().contains("http://localhost:8080"));
 
     let err_creds = Config::normalize_host("https://user:pass@panel.example.com").unwrap_err();
     assert!(err_creds.to_string().contains("embedded credentials"));
@@ -285,10 +286,10 @@ fn corrupted_and_empty_config_files_recover_safely() {
     fs::write(&empty_path, "   \n  ").unwrap();
 
     let empty_raw = Config::load_raw_with_path(Some(empty_path.as_path())).unwrap();
-    assert_eq!(empty_raw.host, "http://localhost:3001");
+    assert_eq!(empty_raw.host, "http://localhost:8080");
 
     let empty_loaded = Config::load_with_profile(Some(empty_path.as_path()), None).unwrap();
-    assert_eq!(empty_loaded.host, "http://localhost:3001");
+    assert_eq!(empty_loaded.host, "http://localhost:8080");
 
     let empty_profile_err =
         Config::load_with_profile(Some(empty_path.as_path()), Some("prod")).unwrap_err();
@@ -307,7 +308,7 @@ fn corrupted_and_empty_config_files_recover_safely() {
 
     // Default load backs up the corrupted config and recovers cleanly to defaults.
     let recovered = Config::load_with_profile(Some(corrupt_path.as_path()), None).unwrap();
-    assert_eq!(recovered.host, "http://localhost:3001");
+    assert_eq!(recovered.host, "http://localhost:8080");
     assert!(!corrupt_path.exists());
     let backups: Vec<_> = fs::read_dir(dir.path())
         .unwrap()

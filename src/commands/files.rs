@@ -3,11 +3,11 @@ use crate::cli::{CommandContext, FileTargetArgs};
 use crate::error::{CliError, Result};
 use crate::types::{FileContentResponse, ServerFileEntry, TemplateFilesResult};
 use crate::utils::{
-    create_spinner, format_bytes, format_date, print_info, print_json, print_section, print_success,
+    confirm_destructive, create_spinner, create_table, format_bytes, format_date, print_dry_run,
+    print_info, print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 use reqwest::multipart::{Form, Part};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -222,8 +222,8 @@ pub async fn list(
             };
             print_section(&title);
 
-            let mut table = Table::new();
-            table.add_row(row![
+            let mut table = create_table();
+            table.set_titles(row![
                 "Type".cyan(),
                 "Name".cyan(),
                 "Size".cyan(),
@@ -295,8 +295,8 @@ pub async fn list(
 
             print_section(&format!("Template Files: {} ({})", raw_id, filtered.len()));
 
-            let mut table = Table::new();
-            table.add_row(row![
+            let mut table = create_table();
+            table.set_titles(row![
                 "Type".cyan(),
                 "Path".cyan(),
                 "Size".cyan(),
@@ -401,12 +401,16 @@ pub async fn write(
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "files.write",
-            "path": path,
-            "bytes": text.len(),
-        }));
+        print_dry_run(
+            context,
+            &format!("Would write {} bytes to '{}'", text.len(), path),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.write",
+                "path": path,
+                "bytes": text.len(),
+            }),
+        );
         return Ok(());
     }
 
@@ -475,12 +479,24 @@ pub async fn upload(
     let target_dir = validate_remote_path(remote_dir.as_deref().unwrap_or(""), true)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "files.upload",
-            "localPath": local_path.display().to_string(),
-            "targetPath": target_dir,
-        }));
+        print_dry_run(
+            context,
+            &format!(
+                "Would upload '{}' to '{}'",
+                local_path.display(),
+                if target_dir.is_empty() {
+                    "/"
+                } else {
+                    &target_dir
+                }
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.upload",
+                "localPath": local_path.display().to_string(),
+                "targetPath": target_dir,
+            }),
+        );
         return Ok(());
     }
 
@@ -535,12 +551,16 @@ pub async fn download(
     let dest = resolve_download_destination(&path, output)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "files.download",
-            "path": path,
-            "output": dest.display().to_string(),
-        }));
+        print_dry_run(
+            context,
+            &format!("Would download '{}' to '{}'", path, dest.display()),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.download",
+                "path": path,
+                "output": dest.display().to_string(),
+            }),
+        );
         return Ok(());
     }
 
@@ -600,23 +620,21 @@ pub async fn delete(
     let path = validate_remote_path(remote_path, false)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "files.delete",
-            "path": path,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete remote path '{}'", path),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.delete",
+                "path": path,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!("Delete remote path '{}'?", path))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(context, force, format!("Delete remote path '{}'?", path))? {
+        print_info("Deletion cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;
@@ -663,11 +681,15 @@ pub async fn mkdir(
     let path = validate_remote_path(remote_path, false)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "files.mkdir",
-            "path": path,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create remote directory '{}'", path),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.mkdir",
+                "path": path,
+            }),
+        );
         return Ok(());
     }
 

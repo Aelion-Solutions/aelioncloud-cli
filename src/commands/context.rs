@@ -2,10 +2,12 @@ use crate::cli::CommandContext;
 use crate::config::{AuthKind, Config};
 use crate::error::{CliError, Result};
 use crate::secure_storage::SecureStorage;
-use crate::utils::{print_info, print_json, print_section, print_success};
+use crate::utils::{
+    confirm_destructive, create_table, print_dry_run, print_info, print_json, print_section,
+    print_success,
+};
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -74,8 +76,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Contexts ({})", entries.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "Active".cyan(),
         "Name".cyan(),
         "Host".cyan(),
@@ -126,13 +128,17 @@ pub async fn add(
     let normalized_host = Config::normalize_host_url(&raw_host)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "context.add",
-            "name": name,
-            "host": normalized_host,
-            "activate": activate,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would save context '{}' ({})", name, normalized_host),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "context.add",
+                "name": name,
+                "host": normalized_host,
+                "activate": activate,
+            }),
+        );
         return Ok(());
     }
 
@@ -177,11 +183,15 @@ pub async fn use_profile(context: &CommandContext, name: &str) -> Result<()> {
     validate_strict_profile_name(name)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "context.use",
-            "name": name,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would switch active context to '{}'", name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "context.use",
+                "name": name,
+            }),
+        );
         return Ok(());
     }
 
@@ -211,26 +221,28 @@ pub async fn remove(context: &CommandContext, name: &str, force: bool) -> Result
     validate_strict_profile_name(name)?;
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "context.remove",
-            "name": name,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would remove context '{}'", name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "context.remove",
+                "name": name,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Remove context '{}' and clear its stored credentials?",
-                name
-            ))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!(
+            "Remove context '{}' and clear its stored credentials?",
+            name
+        ),
+    )? {
+        print_info("Removal cancelled");
+        return Ok(());
     }
 
     let config_path = Config::resolved_path(context.config_path())?;

@@ -5,12 +5,11 @@ use crate::cli::{
 use crate::error::{CliError, Result};
 use crate::types::{GroupNodeSelector, GroupScalingConfig, ServerGroup};
 use crate::utils::{
-    create_spinner, format_date, format_status, print_info, print_json, print_section,
-    print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_date, format_status, print_dry_run,
+    print_info, print_json, print_section, print_success,
 };
 use colored::Colorize;
-use dialoguer::Confirm;
-use prettytable::{row, Table};
+use prettytable::row;
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config = context.require_auth()?;
@@ -33,8 +32,8 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     print_section(&format!("Server Groups ({})", groups.len()));
 
-    let mut table = Table::new();
-    table.add_row(row![
+    let mut table = create_table();
+    table.set_titles(row![
         "ID".cyan(),
         "Name".cyan(),
         "Type".cyan(),
@@ -50,9 +49,9 @@ pub async fn list(context: &CommandContext) -> Result<()> {
             .template
             .as_ref()
             .map(|tpl| tpl.name.clone())
-            .unwrap_or_else(|| truncate(&group.template_id, 10));
+            .unwrap_or_else(|| group.template_id.clone());
         table.add_row(row![
-            truncate(&group.id, 10).bright_black(),
+            group.id.bright_black(),
             group.name,
             group.type_,
             format_status(&group.status),
@@ -243,11 +242,15 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
     let body = serde_json::Value::Object(payload);
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "groups.create",
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would create server group '{}'", args.name),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.create",
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -318,27 +321,31 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
     };
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "groups.update",
-            "id": args.id,
-            "updates": {
-                "name": args.name,
-                "description": args.description,
-                "type": args.group_type,
-                "templateId": args.template,
-                "status": args.status,
-                "playerDistribution": args.player_distribution,
-                "min": args.min,
-                "max": args.max,
-                "minNonEmpty": args.min_non_empty,
-                "enabled": args.enabled,
-                "memory": args.memory,
-                "maxPlayers": args.max_players,
-                "proxyServerId": args.proxy_server,
-                "proxyRole": validated_proxy_role,
-            },
-        }));
+        print_dry_run(
+            context,
+            &format!("Would update server group {}", args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.update",
+                "id": args.id,
+                "updates": {
+                    "name": args.name,
+                    "description": args.description,
+                    "type": args.group_type,
+                    "templateId": args.template,
+                    "status": args.status,
+                    "playerDistribution": args.player_distribution,
+                    "min": args.min,
+                    "max": args.max,
+                    "minNonEmpty": args.min_non_empty,
+                    "enabled": args.enabled,
+                    "memory": args.memory,
+                    "maxPlayers": args.max_players,
+                    "proxyServerId": args.proxy_server,
+                    "proxyRole": validated_proxy_role,
+                },
+            }),
+        );
         return Ok(());
     }
 
@@ -474,15 +481,19 @@ pub async fn scale(context: &CommandContext, args: &GroupScaleArgs) -> Result<()
     }
 
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "groups.scale",
-            "id": args.id,
-            "minInstances": args.min,
-            "maxInstances": args.max,
-            "minNonEmpty": args.min_non_empty,
-            "enabled": args.enabled,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would scale server group {}", args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.scale",
+                "id": args.id,
+                "minInstances": args.min,
+                "maxInstances": args.max,
+                "minNonEmpty": args.min_non_empty,
+                "enabled": args.enabled,
+            }),
+        );
         return Ok(());
     }
 
@@ -561,13 +572,17 @@ pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Resul
 
     let body = serde_json::json!({ "mode": mode });
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "groups.rollout",
-            "id": args.id,
-            "mode": mode,
-            "payload": body,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would start {} rollout for server group {}", mode, args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.rollout",
+                "id": args.id,
+                "mode": mode,
+                "payload": body,
+            }),
+        );
         return Ok(());
     }
 
@@ -671,26 +686,25 @@ pub async fn rollout(context: &CommandContext, args: &GroupRolloutArgs) -> Resul
 pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
-        print_json(&serde_json::json!({
-            "dryRun": true,
-            "command": "groups.delete",
-            "id": id,
-        }));
+        print_dry_run(
+            context,
+            &format!("Would delete server group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.delete",
+                "id": id,
+            }),
+        );
         return Ok(());
     }
 
-    if !force && !context.skip_confirmations() {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Are you sure you want to delete server group {}?",
-                id
-            ))
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        if !confirmed {
-            return Ok(());
-        }
+    if !confirm_destructive(
+        context,
+        force,
+        format!("Are you sure you want to delete server group {}?", id),
+    )? {
+        print_info("Deletion cancelled");
+        return Ok(());
     }
 
     let config = context.require_auth()?;

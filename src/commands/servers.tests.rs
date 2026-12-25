@@ -818,7 +818,7 @@ async fn servers_url_encode_special_ids_validate_inputs_and_propagate_errors() {
     // URL-encoded special IDs + HTTP error propagation
     assert!(matches!(
         get(&jwt_ctx, tricky_id).await.unwrap_err(),
-        CliError::Api(_)
+        CliError::NotFound(_)
     ));
     assert!(matches!(
         start(&jwt_ctx, tricky_id).await.unwrap_err(),
@@ -834,7 +834,7 @@ async fn servers_url_encode_special_ids_validate_inputs_and_propagate_errors() {
         proxy_children_detach(&jwt_ctx, tricky_id, tricky_child, true)
             .await
             .unwrap_err(),
-        CliError::Api(_)
+        CliError::Forbidden(_)
     ));
     assert!(matches!(
         proxy_children_resync(&jwt_ctx, tricky_id)

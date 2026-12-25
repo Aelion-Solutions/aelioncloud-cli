@@ -88,6 +88,7 @@ fn parse_error_value_marks_forbidden_permission_errors() {
         "",
     );
 
+    assert!(matches!(error, CliError::Forbidden(_)));
     assert!(error.to_string().contains("Permission denied"));
 }
 
@@ -105,7 +106,40 @@ fn parse_error_value_distinguishes_non_permission_forbidden() {
         "",
     );
 
+    assert!(matches!(error, CliError::Forbidden(_)));
     assert!(error.to_string().contains("Request forbidden"));
+}
+
+#[test]
+fn parse_error_value_appends_login_hint_on_401_and_classifies_404() {
+    let unauth = ApiClient::parse_error_value(
+        StatusCode::UNAUTHORIZED,
+        &json!({
+            "success": false,
+            "error": {
+                "code": "UNAUTHORIZED",
+                "message": "Token expired"
+            }
+        }),
+        "",
+    );
+    assert!(matches!(unauth, CliError::Auth(_)));
+    assert!(unauth.to_string().contains("Token expired"));
+    assert!(unauth.to_string().contains("aecli login"));
+
+    let not_found = ApiClient::parse_error_value(
+        StatusCode::NOT_FOUND,
+        &json!({
+            "success": false,
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "Server not found"
+            }
+        }),
+        "",
+    );
+    assert!(matches!(not_found, CliError::NotFound(_)));
+    assert_eq!(not_found.exit_code_u8(), 4);
 }
 
 #[test]
@@ -512,15 +546,19 @@ async fn api_client_handles_non_json_and_empty_error_responses_robustly() {
 
     let e401 = client.get::<Example>("/api/401-empty").await.unwrap_err();
     assert!(matches!(e401, CliError::Auth(_)));
+    assert!(e401.to_string().contains("aecli login"));
 
     let e401_txt = client.get::<Example>("/api/401-text").await.unwrap_err();
     assert!(matches!(e401_txt, CliError::Auth(_)));
     assert!(!e401_txt.to_string().contains("secret_tok_99"));
+    assert!(e401_txt.to_string().contains("aecli login"));
 
     let e403 = client.get::<Example>("/api/403-empty").await.unwrap_err();
+    assert!(matches!(e403, CliError::Forbidden(_)));
     assert!(e403.to_string().contains("403"));
 
     let e404 = client.get::<Example>("/api/404-json").await.unwrap_err();
+    assert!(matches!(e404, CliError::NotFound(_)));
     assert!(e404.to_string().contains("Server not found"));
 
     let e429 = client.get::<Example>("/api/429-text").await.unwrap_err();

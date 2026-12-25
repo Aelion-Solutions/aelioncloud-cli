@@ -3,7 +3,7 @@ use crate::cli::CommandContext;
 use crate::config::AuthKind;
 use crate::error::{CliError, Result};
 use crate::types::{LoginRequest, LoginResponse, User};
-use crate::utils::{create_spinner, print_error, print_info, print_json, print_success};
+use crate::utils::{create_spinner, print_info, print_json, print_success, print_warn};
 use colored::Colorize;
 use dialoguer::{Input, Password};
 
@@ -20,6 +20,8 @@ fn redact_secret(err: CliError, secrets: &[&str]) -> CliError {
     match err {
         CliError::Api(msg) => CliError::Api(sanitize(msg)),
         CliError::Auth(msg) => CliError::Auth(sanitize(msg)),
+        CliError::Forbidden(msg) => CliError::Forbidden(sanitize(msg)),
+        CliError::NotFound(msg) => CliError::NotFound(sanitize(msg)),
         CliError::Config(msg) => CliError::Config(sanitize(msg)),
         CliError::Network(msg) => CliError::Network(sanitize(msg)),
         CliError::Json(msg) => CliError::Json(sanitize(msg)),
@@ -137,7 +139,6 @@ where
             }
             Err(error) => {
                 spinner.finish_and_clear();
-                print_error("API key login failed");
                 return Err(redact_secret(error, &[trimmed_key.as_str()]));
             }
         }
@@ -223,10 +224,64 @@ where
         }
         Err(e) => {
             spinner.finish_and_clear();
-            print_error("Login failed");
             Err(redact_secret(e, &[password.as_str()]))
         }
     }
+}
+
+async fn revoke_remote_session(client: &ApiClient, refresh_token: Option<&str>) -> Result<()> {
+    let cli_body = match refresh_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(rt) => serde_json::json!({ "refreshToken": rt }),
+        None => serde_json::json!({}),
+    };
+
+    match client
+        .post::<serde_json::Value, _>("/api/auth/cli/logout", &cli_body)
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(CliError::NotFound(_)) => {}
+        Err(CliError::Api(msg)) if msg.contains("405") => {}
+        Err(err) => return Err(err),
+    }
+
+    // Fallback for panels without POST /api/auth/cli/logout:
+    // Fetch a double-submit CSRF token and send X-CSRF-Token + Cookie headers
+    // (including aelion_refresh_token so the server revokes the refresh session).
+    let csrf_response = client
+        .get::<serde_json::Value>("/api/auth/csrf-token")
+        .await?;
+    let csrf_token = csrf_response
+        .get("csrfToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.contains('\r') && !v.contains('\n') && !v.contains(';'))
+        .ok_or_else(|| {
+            CliError::Api(
+                "Panel /api/auth/csrf-token response did not contain a valid csrfToken".to_string(),
+            )
+        })?;
+
+    let mut cookie_parts = vec![format!("aelion_csrf_token={}", csrf_token)];
+    if let Some(rt) = refresh_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.contains('\r') && !t.contains('\n') && !t.contains(';'))
+    {
+        cookie_parts.push(format!("aelion_refresh_token={}", rt));
+    }
+    let cookie_header = cookie_parts.join("; ");
+
+    let _ = client
+        .post_with_headers::<serde_json::Value, _>(
+            "/api/auth/logout",
+            &serde_json::json!({}),
+            &[
+                ("X-CSRF-Token", csrf_token),
+                ("Cookie", cookie_header.as_str()),
+            ],
+        )
+        .await?;
+    Ok(())
 }
 
 pub async fn logout(context: &CommandContext) -> Result<()> {
@@ -243,11 +298,23 @@ pub async fn logout(context: &CommandContext) -> Result<()> {
 
     let spinner = create_spinner(context.spinner_enabled(), "Logging out...");
 
+    let mut revoked_remotely = false;
+    let mut remote_warning: Option<String> = None;
+
     if !config.is_api_key_auth() {
         let client = ApiClient::new(config.clone());
-        let _ = client
-            .post::<serde_json::Value, _>("/api/auth/logout", &serde_json::json!({}))
-            .await;
+        let access_secret = config.token.as_deref().unwrap_or("").to_string();
+        let refresh_secret = config.refresh_token.as_deref().unwrap_or("").to_string();
+        match revoke_remote_session(&client, config.refresh_token.as_deref()).await {
+            Ok(()) => {
+                revoked_remotely = true;
+            }
+            Err(err) => {
+                let sanitized =
+                    redact_secret(err, &[access_secret.as_str(), refresh_secret.as_str()]);
+                remote_warning = Some(sanitized.raw_message());
+            }
+        }
     }
 
     let clear_result = config.clear_with_path(context.config_path());
@@ -255,8 +322,23 @@ pub async fn logout(context: &CommandContext) -> Result<()> {
     clear_result?;
 
     if context.json_output() {
-        print_json(&serde_json::json!({ "status": "ok", "message": "Logged out" }));
+        let mut payload = serde_json::json!({
+            "status": "ok",
+            "message": "Logged out",
+            "revokedRemotely": revoked_remotely,
+        });
+        if let Some(warning) = remote_warning {
+            payload["warning"] = serde_json::json!(warning);
+        }
+        print_json(&payload);
         return Ok(());
+    }
+
+    if let Some(warning) = remote_warning {
+        print_warn(&format!(
+            "Server-side session revocation did not complete ({}); local credentials were cleared.",
+            warning
+        ));
     }
 
     print_success("Logged out successfully");
@@ -274,6 +356,11 @@ pub async fn whoami(context: &CommandContext) -> Result<()> {
             spinner.finish_and_clear();
             if context.json_output() {
                 print_json(&user);
+                return Ok(());
+            }
+
+            if context.quiet() {
+                println!("{}", user.username);
                 return Ok(());
             }
 
@@ -329,7 +416,6 @@ pub async fn whoami(context: &CommandContext) -> Result<()> {
         }
         Err(e) => {
             spinner.finish_and_clear();
-            print_error("Failed to fetch user info");
             let secret = config.token.as_deref().unwrap_or("");
             Err(redact_secret(e, &[secret]))
         }
@@ -340,12 +426,12 @@ pub async fn list_sessions(context: &CommandContext) -> Result<()> {
     crate::commands::sessions::list(context).await
 }
 
-pub async fn revoke_session(context: &CommandContext, id: &str) -> Result<()> {
-    crate::commands::sessions::revoke(context, id).await
+pub async fn revoke_session(context: &CommandContext, id: &str, force: bool) -> Result<()> {
+    crate::commands::sessions::revoke(context, id, force).await
 }
 
-pub async fn revoke_all_sessions(context: &CommandContext) -> Result<()> {
-    crate::commands::sessions::revoke_all(context).await
+pub async fn revoke_all_sessions(context: &CommandContext, force: bool) -> Result<()> {
+    crate::commands::sessions::revoke_all(context, force).await
 }
 
 #[cfg(test)]
