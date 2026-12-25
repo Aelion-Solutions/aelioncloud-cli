@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::error::{CliError, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 const HELP_ABOUT: &str = concat!(
@@ -219,7 +220,7 @@ pub enum ContextCommands {
     },
 }
 
-#[derive(Debug, Clone, Args, Default)]
+#[derive(Clone, Args, Default)]
 pub struct LoginArgs {
     /// Username
     #[arg(short, long)]
@@ -232,6 +233,16 @@ pub struct LoginArgs {
     /// API key for programmatic login
     #[arg(long, value_name = "KEY")]
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for LoginArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginArgs")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1025,7 +1036,7 @@ pub enum SettingsCommands {
     },
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct SetupCompleteArgs {
     /// One-time bootstrap setup token (X-Setup-Token)
     #[arg(long)]
@@ -1074,6 +1085,38 @@ pub struct SetupCompleteArgs {
     /// Maximum failed login attempts before lockout (1-20)
     #[arg(long)]
     pub max_login_attempts: Option<i32>,
+}
+
+impl fmt::Debug for SetupCompleteArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupCompleteArgs")
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("admin_username", &self.admin_username)
+            .field("admin_email", &self.admin_email)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("site_name", &self.site_name)
+            .field("site_description", &self.site_description)
+            .field("frontend_url", &self.frontend_url)
+            .field("backend_url", &self.backend_url)
+            .field("allow_registration", &self.allow_registration)
+            .field("two_factor", &self.two_factor)
+            .field("max_login_attempts", &self.max_login_attempts)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1422,6 +1465,13 @@ impl CommandContext {
     }
 
     pub fn load_config(&self) -> Result<Config> {
+        self.load_config_with_env(non_empty_env)
+    }
+
+    pub(crate) fn load_config_with_env(
+        &self,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
         let mut config = Config::load_with_profile(
             Some(resolved_path.as_path()),
@@ -1429,30 +1479,33 @@ impl CommandContext {
         )?;
         if let Some(host) = &self.global.host {
             config.override_host_and_reload_tokens(host, resolved_path.as_path())?;
-        } else if let Ok(env_host) = std::env::var("AELION_HOST") {
-            let trimmed = env_host.trim();
-            if !trimmed.is_empty() {
-                config.override_host_and_reload_tokens(trimmed, resolved_path.as_path())?;
-            }
+        } else if let Some(env_host) = env_lookup("AELION_HOST") {
+            config.override_host_and_reload_tokens(&env_host, resolved_path.as_path())?;
         }
-        if let Ok(api_key) = std::env::var("AELION_API_KEY") {
-            let trimmed = api_key.trim();
-            if !trimmed.is_empty() {
-                config.token = Some(trimmed.to_string());
-                config.set_auth_kind(crate::config::AuthKind::ApiKey);
-            }
-        } else if let Ok(token) = std::env::var("AELION_TOKEN") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                config.token = Some(trimmed.to_string());
-                config.set_auth_kind(crate::config::AuthKind::Jwt);
-            }
+        if let Some(api_key) = env_lookup("AELION_API_KEY") {
+            config.token = Some(api_key);
+            config.refresh_token = None;
+            config.set_auth_kind(crate::config::AuthKind::ApiKey);
+        } else if let Some(token) = env_lookup("AELION_TOKEN") {
+            config.token = Some(token);
+            config.refresh_token = None;
+            config.set_auth_kind(crate::config::AuthKind::Jwt);
         }
         Ok(config)
     }
 
     pub fn load_config_for_login(&self) -> Result<Config> {
+        self.load_config_for_login_with_env(non_empty_env)
+    }
+
+    pub(crate) fn load_config_for_login_with_env(
+        &self,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
+        let env_host = env_lookup("AELION_HOST");
+        let explicit_host = self.global.host.as_deref().or(env_host.as_deref());
+
         if let Some(profile) = self.global.profile.as_deref() {
             Config::validate_profile_name(profile)?;
             let mut config = Config::load_raw_with_path(Some(resolved_path.as_path()))?;
@@ -1462,12 +1515,12 @@ impl CommandContext {
                 config.auth_kind = existing.auth_kind;
                 config.user_id = existing.user_id;
                 config.username = existing.username;
-                if let Some(host) = &self.global.host {
+                if let Some(host) = explicit_host {
                     config.set_host(host)?;
                 }
                 return Ok(config);
             }
-            if let Some(host) = &self.global.host {
+            if let Some(host) = explicit_host {
                 config.upsert_profile(profile, host, config.active_profile.is_none())?;
                 config.selected_profile = Some(profile.to_string());
                 config.set_host(host)?;
@@ -1480,7 +1533,7 @@ impl CommandContext {
         }
 
         let mut config = Config::load_with_profile(Some(resolved_path.as_path()), None)?;
-        if let Some(host) = &self.global.host {
+        if let Some(host) = explicit_host {
             config.set_host(host)?;
         }
         Ok(config)
@@ -1517,6 +1570,13 @@ impl CommandContext {
     pub fn skip_confirmations(&self) -> bool {
         self.global.yes
     }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]

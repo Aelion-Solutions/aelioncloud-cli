@@ -3,7 +3,9 @@ use crate::secure_storage::SecureStorage;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +28,7 @@ pub struct ProfileConfig {
     pub username: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     pub host: String,
     #[serde(default)]
@@ -45,6 +47,25 @@ pub struct Config {
     pub profiles: BTreeMap<String, ProfileConfig>,
     #[serde(skip)]
     pub selected_profile: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("auth_kind", &self.auth_kind)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("active_profile", &self.active_profile)
+            .field("profiles", &self.profiles)
+            .field("selected_profile", &self.selected_profile)
+            .finish()
+    }
 }
 
 impl Config {
@@ -75,6 +96,11 @@ impl Config {
                 "Profile name must be 1 to 64 characters long".to_string(),
             ));
         }
+        if trimmed != name {
+            return Err(CliError::Config(
+                "Profile name may not have leading or trailing whitespace".to_string(),
+            ));
+        }
         if !trimmed
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
@@ -88,7 +114,24 @@ impl Config {
 
     fn ensure_parent_dir(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let is_aelion_dir = parent
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == ".aelion");
+                if !existed || is_aelion_dir {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = existed;
+            }
         }
 
         Ok(())
@@ -99,23 +142,22 @@ impl Config {
             return false;
         };
 
-        if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        if host.eq_ignore_ascii_case("localhost")
+            || host.to_ascii_lowercase().ends_with(".localhost")
+        {
             return true;
         }
 
-        if host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("127.") {
-            return true;
-        }
-
-        if let Some(rest) = host.strip_prefix("172.") {
-            if let Some(segment) = rest.split('.').next() {
-                if let Ok(octet) = segment.parse::<u8>() {
-                    return (16..=31).contains(&octet);
-                }
+        let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+        match trimmed.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                ip.is_loopback() || ip.is_private() || ip.is_link_local()
             }
+            Ok(std::net::IpAddr::V6(ip)) => {
+                ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
+            }
+            Err(_) => false,
         }
-
-        false
     }
 
     fn normalize_host(host: &str) -> Result<String> {
@@ -138,6 +180,18 @@ impl Config {
         if url.host_str().is_none() {
             return Err(CliError::Config(
                 "Host must include a valid hostname".to_string(),
+            ));
+        }
+
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(CliError::Config(
+                "Host URL must not contain embedded credentials".to_string(),
+            ));
+        }
+
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(CliError::Config(
+                "Host URL must not include a query string or fragment".to_string(),
             ));
         }
 
@@ -184,23 +238,37 @@ impl Config {
             .and_then(|value| value.to_str())
             .ok_or_else(|| CliError::Config("Config file name is invalid".to_string()))?;
 
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or_default();
-        let temp_path = parent.join(format!(".{}.{}.tmp", file_name, stamp));
+        let mut temp = tempfile::Builder::new()
+            .prefix(&format!(".{}.", file_name))
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        Self::apply_security_permissions(temp.path())?;
 
-        fs::write(&temp_path, content)?;
-        Self::apply_security_permissions(&temp_path)?;
+        temp.write_all(content.as_bytes())?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
 
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-
-        fs::rename(&temp_path, path)?;
+        temp.persist(path).map_err(|err| err.error)?;
         Self::apply_security_permissions(path)?;
         Ok(())
+    }
+
+    pub fn recover_corrupted_config(path: &Path) -> Result<PathBuf> {
+        let parent = path.parent().ok_or_else(|| {
+            CliError::Config("Config path is missing a parent directory".to_string())
+        })?;
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("config.json");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_millis())
+            .unwrap_or_default();
+        let backup_path = parent.join(format!("{}.corrupt.{}", file_name, stamp));
+        fs::rename(path, &backup_path)?;
+        let _ = Self::apply_security_permissions(&backup_path);
+        Ok(backup_path)
     }
 
     pub fn set_host(&mut self, host: &str) -> Result<()> {
@@ -217,6 +285,29 @@ impl Config {
         Ok(())
     }
 
+    fn normalize_loaded_config(mut config: Config) -> Result<Config> {
+        if config.host.trim().is_empty() {
+            config.host = Self::default_host();
+        }
+        config.host = Self::normalize_host(&config.host)?;
+        for profile in config.profiles.values_mut() {
+            if !profile.host.trim().is_empty() {
+                profile.host = Self::normalize_host(&profile.host)?;
+            }
+        }
+        config.token = config
+            .token
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        config.refresh_token = config
+            .refresh_token
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        Ok(config)
+    }
+
     pub fn load_raw_with_path(path: Option<&Path>) -> Result<Self> {
         let path = Self::resolve_path(path)?;
         if !path.exists() {
@@ -227,17 +318,21 @@ impl Config {
         }
 
         let content = fs::read_to_string(&path)?;
-        let mut config: Config = serde_json::from_str(&content)?;
-        if config.host.trim().is_empty() {
-            config.host = Self::default_host();
+        if content.trim().is_empty() {
+            return Ok(Self {
+                host: Self::default_host(),
+                ..Default::default()
+            });
         }
-        config.host = Self::normalize_host(&config.host)?;
-        for profile in config.profiles.values_mut() {
-            if !profile.host.trim().is_empty() {
-                profile.host = Self::normalize_host(&profile.host)?;
-            }
-        }
-        Ok(config)
+
+        let config: Config = serde_json::from_str(&content).map_err(|err| {
+            CliError::Config(format!(
+                "Configuration file '{}' is corrupted: {}",
+                path.display(),
+                err
+            ))
+        })?;
+        Self::normalize_loaded_config(config)
     }
 
     #[cfg(test)]
@@ -264,16 +359,62 @@ impl Config {
         }
 
         let content = fs::read_to_string(&path)?;
-        let mut config: Config = serde_json::from_str(&content)?;
-        if config.host.trim().is_empty() {
-            config.host = Self::default_host();
-        }
-        config.host = Self::normalize_host(&config.host)?;
-        for profile in config.profiles.values_mut() {
-            if !profile.host.trim().is_empty() {
-                profile.host = Self::normalize_host(&profile.host)?;
+        if content.trim().is_empty() {
+            if let Some(name) = requested_profile {
+                Self::validate_profile_name(name)?;
+                return Err(CliError::Config(format!(
+                    "Profile '{}' not found. Add it with 'aecli context add {} <url>'.",
+                    name, name
+                )));
             }
+            let mut config = Self {
+                host: Self::default_host(),
+                ..Default::default()
+            };
+            config.load_secure_tokens(path.as_path())?;
+            return Ok(config);
         }
+
+        let parsed: Config = match serde_json::from_str(&content) {
+            Ok(config) => config,
+            Err(err) => {
+                if let Some(name) = requested_profile {
+                    Self::validate_profile_name(name)?;
+                    return Err(CliError::Config(format!(
+                        "Configuration file '{}' is corrupted ({}); cannot load profile '{}'.",
+                        path.display(),
+                        err,
+                        name
+                    )));
+                }
+                match Self::recover_corrupted_config(path.as_path()) {
+                    Ok(backup_path) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            backup = %backup_path.display(),
+                            error = %err,
+                            "corrupted configuration file backed up; falling back to defaults"
+                        );
+                    }
+                    Err(backup_err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            backup_error = %backup_err,
+                            "corrupted configuration file could not be backed up; falling back to defaults"
+                        );
+                    }
+                }
+                let mut config = Self {
+                    host: Self::default_host(),
+                    ..Default::default()
+                };
+                config.load_secure_tokens(path.as_path())?;
+                return Ok(config);
+            }
+        };
+
+        let mut config = Self::normalize_loaded_config(parsed)?;
 
         let legacy_token = config.token.take();
         let legacy_refresh_token = config.refresh_token.take();
@@ -429,7 +570,9 @@ impl Config {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.token.is_some()
+        self.token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
     }
 
     pub fn auth_kind(&self) -> AuthKind {
@@ -441,7 +584,7 @@ impl Config {
     }
 
     pub fn is_api_key_auth(&self) -> bool {
-        self.auth_kind == AuthKind::ApiKey && self.token.is_some()
+        self.auth_kind == AuthKind::ApiKey && self.is_authenticated()
     }
 
     pub fn clear_with_path(&mut self, path: Option<&Path>) -> Result<()> {
