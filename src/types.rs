@@ -163,6 +163,8 @@ pub struct Server {
     pub port: Option<f64>,
     #[serde(rename = "templateId")]
     pub template_id: Option<String>,
+    #[serde(rename = "templateRevision")]
+    pub template_revision: Option<i64>,
     #[serde(rename = "javaPath")]
     pub java_path: Option<String>,
     #[serde(default, rename = "jvmArgs")]
@@ -616,6 +618,14 @@ pub struct GroupScalingConfig {
     pub scale_up_increment: Option<i32>,
     #[serde(rename = "scaleDownIncrement", skip_serializing_if = "Option::is_none")]
     pub scale_down_increment: Option<i32>,
+    #[serde(
+        default,
+        rename = "healCircuitOpen",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub heal_circuit_open: Option<bool>,
+    #[serde(rename = "capacityDrain", skip_serializing_if = "Option::is_none")]
+    pub capacity_drain: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -656,6 +666,10 @@ pub struct ServerGroup {
     #[serde(default, rename = "templateId")]
     pub template_id: String,
     pub template: Option<GroupTemplateRef>,
+    #[serde(default, rename = "templateDeploy")]
+    pub template_deploy: Option<GroupTemplateDeploy>,
+    #[serde(default, rename = "templateDrift")]
+    pub template_drift: Option<GroupTemplateDrift>,
     #[serde(default)]
     pub scaling: GroupScalingConfig,
     #[serde(default, rename = "serverConfig")]
@@ -1413,6 +1427,592 @@ pub struct AeroRotateTokensResponse {
     pub prefix: Option<String>,
     #[serde(rename = "controlPort", default)]
     pub control_port: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GroupTemplateRolloutActive {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, rename = "targetTemplateId")]
+    pub target_template_id: String,
+    #[serde(default, rename = "targetRevision")]
+    pub target_revision: i64,
+    #[serde(default, rename = "startedAt")]
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GroupTemplatePendingRollout {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, rename = "targetTemplateId")]
+    pub target_template_id: String,
+    #[serde(default, rename = "targetRevision")]
+    pub target_revision: i64,
+    #[serde(default, rename = "requestedAt")]
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GroupTemplateDeploy {
+    #[serde(default, rename = "templateId")]
+    pub template_id: String,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub rollout: Option<GroupTemplateRolloutActive>,
+    #[serde(default, rename = "pendingRollout")]
+    pub pending_rollout: Option<GroupTemplatePendingRollout>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GroupTemplateDrift {
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, rename = "currentTemplateId")]
+    pub current_template_id: String,
+    #[serde(default, rename = "currentRevision")]
+    pub current_revision: i64,
+    #[serde(default, rename = "deployedTemplateId")]
+    pub deployed_template_id: String,
+    #[serde(default, rename = "deployedRevision")]
+    pub deployed_revision: i64,
+    #[serde(default, rename = "staleServerCount")]
+    pub stale_server_count: i64,
+    #[serde(default, rename = "rolloutActive")]
+    pub rollout_active: bool,
+    #[serde(default, rename = "rolloutMode")]
+    pub rollout_mode: Option<String>,
+    #[serde(default, rename = "templateFileCount")]
+    pub template_file_count: i64,
+    #[serde(default, rename = "templateEmpty")]
+    pub template_empty: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TemplateManifestResponse {
+    #[serde(rename = "templateId")]
+    pub template_id: String,
+    #[serde(default, rename = "templateName")]
+    pub template_name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub files: Vec<TemplateFileMeta>,
+    #[serde(default, rename = "totalSize")]
+    pub total_size: i64,
+    #[serde(default)]
+    pub checksum: Option<String>,
+    #[serde(default, rename = "entryPointJar")]
+    pub entry_point_jar: Option<String>,
+    #[serde(default, rename = "generatedAt")]
+    pub generated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BlockingStandaloneServer {
+    #[serde(default, rename = "serverId", alias = "id")]
+    pub server_id: String,
+    #[serde(default, rename = "serverName", alias = "name")]
+    pub server_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, rename = "currentPlayers", alias = "players")]
+    pub current_players: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NodeDrainStatus {
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default, rename = "nodeName")]
+    pub node_name: String,
+    #[serde(default, rename = "isDraining")]
+    pub is_draining: bool,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, rename = "remainingServers")]
+    pub remaining_servers: i64,
+    #[serde(default, rename = "remainingPlayers")]
+    pub remaining_players: i64,
+    #[serde(default, rename = "blockingStandalone")]
+    pub blocking_standalone: Vec<BlockingStandaloneServer>,
+    #[serde(default, rename = "drainStartedAt")]
+    pub drain_started_at: Option<Value>,
+    #[serde(default, rename = "drainReason")]
+    pub drain_reason: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerLifecycleRequest {
+    #[serde(rename = "gracefulDrain")]
+    pub graceful_drain: bool,
+    #[serde(rename = "countdownSeconds", skip_serializing_if = "Option::is_none")]
+    pub countdown_seconds: Option<u32>,
+    #[serde(rename = "transferGroupId", skip_serializing_if = "Option::is_none")]
+    pub transfer_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PluginScope {
+    pub mode: String,
+    #[serde(default, rename = "groupTypes", skip_serializing_if = "Vec::is_empty")]
+    pub group_types: Vec<String>,
+    #[serde(default, rename = "groupIds", skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, rename = "serverIds", skip_serializing_if = "Vec::is_empty")]
+    pub server_ids: Vec<String>,
+    #[serde(
+        default,
+        rename = "excludeGroupIds",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_group_ids: Vec<String>,
+    #[serde(default, rename = "excludeTags", skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginPinRequest {
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginRollbackRequest {
+    #[serde(rename = "targetVersion", skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(rename = "rolloutAffectedGroups")]
+    pub rollout_affected_groups: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginInventoryEntry {
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, rename = "sizeBytes")]
+    pub size_bytes: i64,
+    #[serde(default, rename = "expectedVersion")]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub drifted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginInventoryServer {
+    #[serde(default, rename = "serverId")]
+    pub server_id: String,
+    #[serde(default, rename = "serverName")]
+    pub server_name: String,
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default)]
+    pub plugins: Vec<PluginInventoryEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PluginInventoryResponse {
+    #[serde(default)]
+    pub servers: Vec<PluginInventoryServer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SystemUpdateStatusNode {
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default, rename = "nodeName")]
+    pub node_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, rename = "currentVersion")]
+    pub current_version: Option<String>,
+    #[serde(default, rename = "latestVersion")]
+    pub latest_version: Option<String>,
+    #[serde(default, rename = "updateAvailable")]
+    pub update_available: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SystemUpdateStatusResponse {
+    #[serde(default, rename = "currentVersion")]
+    pub current_version: Option<String>,
+    #[serde(default, rename = "latestVersion")]
+    pub latest_version: Option<String>,
+    #[serde(default, rename = "updateAvailable")]
+    pub update_available: bool,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<SystemUpdateStatusNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggerUpdateRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(rename = "targetVersion", skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(rename = "drainFirst", skip_serializing_if = "Option::is_none")]
+    pub drain_first: Option<bool>,
+    #[serde(rename = "dryRun", skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NotificationChannel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub channel_type: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "urlMasked")]
+    pub url_masked: Option<String>,
+    #[serde(default, rename = "hasSecret")]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, rename = "minSeverity")]
+    pub min_severity: Option<String>,
+    #[serde(default, rename = "cooldownSec")]
+    pub cooldown_sec: Option<i64>,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CreateNotificationChannelRequest {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub channel_type: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    #[serde(rename = "minSeverity", skip_serializing_if = "Option::is_none")]
+    pub min_severity: Option<String>,
+    #[serde(rename = "cooldownSec", skip_serializing_if = "Option::is_none")]
+    pub cooldown_sec: Option<i64>,
+}
+
+impl fmt::Debug for CreateNotificationChannelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateNotificationChannelRequest")
+            .field("name", &self.name)
+            .field("channel_type", &self.channel_type)
+            .field("url", &"[REDACTED]")
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("min_severity", &self.min_severity)
+            .field("cooldown_sec", &self.cooldown_sec)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NotificationTestResult {
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default, rename = "statusCode")]
+    pub status_code: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NotificationDelivery {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "channelId")]
+    pub channel_id: String,
+    #[serde(default, rename = "channelName")]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub delivered: Option<bool>,
+    #[serde(default, rename = "statusCode")]
+    pub status_code: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ScheduledTask {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "cronExpr")]
+    pub cron_expr: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default, rename = "targetType")]
+    pub target_type: String,
+    #[serde(default, rename = "targetId")]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, rename = "nextRunAt")]
+    pub next_run_at: Option<String>,
+    #[serde(default, rename = "lastRunAt")]
+    pub last_run_at: Option<String>,
+    #[serde(default, rename = "lastStatus")]
+    pub last_status: Option<String>,
+    #[serde(default, rename = "lastError")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateScheduledTaskRequest {
+    pub name: String,
+    #[serde(rename = "cronExpr")]
+    pub cron_expr: String,
+    pub timezone: String,
+    #[serde(rename = "targetType")]
+    pub target_type: String,
+    #[serde(rename = "targetId", skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ScheduledTaskRun {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "taskId")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, rename = "startedAt")]
+    pub started_at: Option<String>,
+    #[serde(default, rename = "completedAt")]
+    pub completed_at: Option<String>,
+    #[serde(default, rename = "durationMs")]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PanelSubscribeRequest {
+    #[serde(rename = "serverIds", skip_serializing_if = "Vec::is_empty")]
+    pub server_ids: Vec<String>,
+    #[serde(rename = "nodeIds", skip_serializing_if = "Vec::is_empty")]
+    pub node_ids: Vec<String>,
+    #[serde(rename = "includeJobs")]
+    pub include_jobs: bool,
+    #[serde(rename = "includeAllJobs")]
+    pub include_all_jobs: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamServerStats {
+    #[serde(default, rename = "serverId")]
+    pub server_id: String,
+    #[serde(default)]
+    pub cpu: f64,
+    #[serde(default)]
+    pub memory: i64,
+    #[serde(default, rename = "memoryMax")]
+    pub memory_max: i64,
+    #[serde(default)]
+    pub tps: Option<f64>,
+    #[serde(default)]
+    pub players: i64,
+    #[serde(default)]
+    pub uptime: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamServerStatusEvent {
+    #[serde(default, rename = "serverId")]
+    pub server_id: String,
+    #[serde(default)]
+    pub status: Option<Value>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamNodeResources {
+    #[serde(default)]
+    pub cpu: f64,
+    #[serde(default)]
+    pub memory: i64,
+    #[serde(default)]
+    pub disk: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamNodeHeartbeat {
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default)]
+    pub status: Option<Value>,
+    #[serde(default)]
+    pub resources: Option<StreamNodeResources>,
+    #[serde(default, rename = "allocatedResources")]
+    pub allocated_resources: Option<StreamNodeResources>,
+    #[serde(default, rename = "runningServers")]
+    pub running_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamNodeStatusEvent {
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default)]
+    pub status: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamTemplateSyncProgress {
+    #[serde(default, rename = "nodeId")]
+    pub node_id: String,
+    #[serde(default, rename = "templateId")]
+    pub template_id: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub progress: i32,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamEntityRef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: Option<Value>,
+    #[serde(default, rename = "liveStatus")]
+    pub live_status: Option<Value>,
+    #[serde(default, rename = "nodeId")]
+    pub node_id: Option<String>,
+    #[serde(default, rename = "groupId")]
+    pub group_id: Option<String>,
+    #[serde(default, rename = "currentPlayers")]
+    pub current_players: Option<i64>,
+    #[serde(default, rename = "maxPlayers")]
+    pub max_players: Option<i64>,
+    #[serde(default)]
+    pub memory: Option<i64>,
+    #[serde(default, rename = "isDraining")]
+    pub is_draining: Option<bool>,
+    #[serde(default, rename = "isConnected")]
+    pub is_connected: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PanelEvent {
+    #[serde(default, rename = "serverStatusChanged")]
+    pub server_status_changed: Option<StreamServerStatusEvent>,
+    #[serde(default, rename = "serverStats")]
+    pub server_stats: Option<StreamServerStats>,
+    #[serde(default, rename = "serverCreated")]
+    pub server_created: Option<StreamEntityRef>,
+    #[serde(default, rename = "serverUpdated")]
+    pub server_updated: Option<StreamEntityRef>,
+    #[serde(default, rename = "serverDeleted")]
+    pub server_deleted: Option<String>,
+    #[serde(default, rename = "nodeStatusChanged")]
+    pub node_status_changed: Option<StreamNodeStatusEvent>,
+    #[serde(default, rename = "nodeHeartbeat")]
+    pub node_heartbeat: Option<StreamNodeHeartbeat>,
+    #[serde(default, rename = "nodeConnected")]
+    pub node_connected: Option<String>,
+    #[serde(default, rename = "nodeDisconnected")]
+    pub node_disconnected: Option<String>,
+    #[serde(default, rename = "nodeUpdated")]
+    pub node_updated: Option<StreamEntityRef>,
+    #[serde(default, rename = "templateSyncProgress")]
+    pub template_sync_progress: Option<StreamTemplateSyncProgress>,
+    #[serde(default, rename = "groupCreated")]
+    pub group_created: Option<StreamEntityRef>,
+    #[serde(default, rename = "groupUpdated")]
+    pub group_updated: Option<StreamEntityRef>,
+    #[serde(default, rename = "groupDeleted")]
+    pub group_deleted: Option<String>,
+    #[serde(default)]
+    pub error: Option<RpcErrorDetail>,
+}
+
+pub fn normalize_proto_server_status(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed
+                .strip_prefix("SERVER_STATUS_")
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase()
+        }
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(1) => "stopped".to_string(),
+            Some(2) => "starting".to_string(),
+            Some(3) => "running".to_string(),
+            Some(4) => "stopping".to_string(),
+            Some(5) => "crashed".to_string(),
+            Some(6) => "restarting".to_string(),
+            Some(7) => "error".to_string(),
+            Some(8) => "provisioning".to_string(),
+            _ => "stopped".to_string(),
+        },
+        _ => "unknown".to_string(),
+    }
+}
+
+pub fn normalize_proto_node_status(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed
+                .strip_prefix("NODE_LIVE_STATUS_")
+                .or_else(|| trimmed.strip_prefix("PERSISTED_NODE_STATUS_"))
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase()
+        }
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(1) => "online".to_string(),
+            Some(2) => "offline".to_string(),
+            Some(3) => "maintenance".to_string(),
+            Some(4) => "error".to_string(),
+            _ => "offline".to_string(),
+        },
+        _ => "offline".to_string(),
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "console",
  "dialoguer",
  "dirs",
  "ed25519-dalek",

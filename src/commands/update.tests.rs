@@ -336,6 +336,7 @@ async fn check_and_dry_run_do_not_download_or_modify_binary() {
             check: true,
             version: None,
             allow_unsigned: false,
+            ..Default::default()
         },
         &runtime,
     )
@@ -535,6 +536,7 @@ async fn valid_signed_tar_gz_and_zip_updates_replace_binary() {
                 check: false,
                 version: Some("0.1.36".to_string()),
                 allow_unsigned: false,
+                ..Default::default()
             },
             &runtime,
         )
@@ -709,6 +711,7 @@ async fn tampered_archive_sha256_is_rejected_even_with_allow_unsigned() {
             check: false,
             version: None,
             allow_unsigned: true,
+            ..Default::default()
         },
         &runtime,
     )
@@ -780,6 +783,7 @@ async fn missing_signature_rejected_by_default_and_accepted_with_allow_unsigned(
             check: false,
             version: None,
             allow_unsigned: true,
+            ..Default::default()
         },
         &runtime,
     )
@@ -854,6 +858,7 @@ async fn unconfigured_pubkey_fails_closed_without_allow_unsigned() {
             check: false,
             version: None,
             allow_unsigned: true,
+            ..Default::default()
         },
         &runtime,
     )
@@ -973,6 +978,7 @@ async fn env_override_routes_run_to_wiremock_server() {
                 check: true,
                 version: None,
                 allow_unsigned: false,
+                ..Default::default()
             },
         )
         .await;
@@ -1456,6 +1462,7 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
                 check: true,
                 version: None,
                 allow_unsigned: false,
+                ..Default::default()
             },
             &unconf_runtime,
         )
@@ -1547,6 +1554,7 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
                 check: true,
                 version: None,
                 allow_unsigned: false,
+                ..Default::default()
             },
             &runtime,
         )
@@ -1569,6 +1577,7 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
                 check: true,
                 version: None,
                 allow_unsigned: false,
+                ..Default::default()
             },
             &runtime,
         )
@@ -1599,6 +1608,7 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
                 check: true,
                 version: None,
                 allow_unsigned: false,
+                ..Default::default()
             },
             &UpdateRuntime {
                 release_pubkey: "UNCONFIGURED".to_string(),
@@ -1621,6 +1631,7 @@ async fn fetch_release_errors_missing_assets_and_human_output_branches() {
                 check: false,
                 version: None,
                 allow_unsigned: true,
+                ..Default::default()
             },
             &rotated_runtime,
         )
@@ -1873,4 +1884,190 @@ async fn streaming_extract_and_shielded_binary_swap_survive_ctrl_c_intact() {
         new_linux_bin,
         "target binary must be completely replaced and never left missing after deferred Ctrl+C"
     );
+}
+
+#[tokio::test]
+async fn fleet_update_validation_guards_work_offline() {
+    let temp = tempdir().unwrap();
+    let cfg = temp.path().join("config.json");
+    let ctx = CommandContext::new(GlobalArgs {
+        host: Some("http://127.0.0.1:1".to_string()),
+        config: Some(cfg),
+        json: true,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+
+    // --all-nodes without --rolling is rejected
+    let err = super::run_update_all_nodes(
+        &ctx,
+        &UpdateArgs {
+            all_nodes: true,
+            rolling: false,
+            ..Default::default()
+        },
+        std::time::Duration::from_millis(5),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+
+    // Invalid channel rejected
+    let err = super::run_check_all(
+        &ctx,
+        &UpdateArgs {
+            check_all: true,
+            channel: Some("alpha".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+
+    // --drain without fleet target rejected
+    let err = super::run(
+        &ctx,
+        &UpdateArgs {
+            drain: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+}
+
+#[tokio::test]
+async fn fleet_update_check_all_node_all_nodes_and_panel_work_via_rest() {
+    use crate::commands::test_support::{
+        cleanup_config, save_authenticated_config, success_envelope,
+    };
+    use crate::config::AuthKind;
+
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/system/update-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "currentVersion": "0.9.0",
+                "latestVersion": "0.9.1",
+                "updateAvailable": true,
+                "channel": "stable",
+                "nodes": [
+                    {
+                        "nodeId": "node_1",
+                        "nodeName": "Node Alpha",
+                        "status": "online",
+                        "currentVersion": "0.9.0",
+                        "latestVersion": "0.9.1",
+                        "updateAvailable": true
+                    }
+                ]
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({ "status": "updating", "nodeId": "node_1" }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/node_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "id": "node_1",
+                "name": "Node Alpha",
+                "status": "online",
+                "isConnected": true,
+                "createdAt": "2026-05-01T10:00:00Z"
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/system/update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({ "status": "updating" }),
+        )))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().unwrap();
+    let cfg = temp.path().join("config.json");
+    save_authenticated_config(&cfg, &server.uri(), AuthKind::Jwt, "tok_fleet_upd");
+
+    for (is_json, is_dry_run) in [(true, false), (false, true), (false, false)] {
+        let ctx = CommandContext::new(GlobalArgs {
+            host: Some(server.uri()),
+            config: Some(cfg.clone()),
+            json: is_json,
+            quiet: true,
+            no_color: true,
+            dry_run: is_dry_run,
+            ..Default::default()
+        });
+
+        super::run_check_all(
+            &ctx,
+            &UpdateArgs {
+                check_all: true,
+                channel: Some("stable".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        super::run_update_node(
+            &ctx,
+            &UpdateArgs {
+                node: Some("node_1".to_string()),
+                drain: true,
+                channel: Some("stable".to_string()),
+                ..Default::default()
+            },
+            "node_1",
+        )
+        .await
+        .unwrap();
+
+        super::run_update_all_nodes(
+            &ctx,
+            &UpdateArgs {
+                all_nodes: true,
+                rolling: true,
+                drain: true,
+                channel: Some("stable".to_string()),
+                ..Default::default()
+            },
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        super::run_update_panel(
+            &ctx,
+            &UpdateArgs {
+                panel: true,
+                channel: Some("stable".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    cleanup_config(&cfg);
 }

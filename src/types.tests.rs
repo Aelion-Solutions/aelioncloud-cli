@@ -417,3 +417,91 @@ fn streaming_and_custom_plugin_types_normalize_enums_and_redact_secrets() {
     assert_eq!(display["username"], "[REDACTED]");
     assert_eq!(display["token"], "[REDACTED]");
 }
+
+#[test]
+fn normalize_proto_status_helpers_cover_strings_and_numbers() {
+    use super::{
+        normalize_proto_node_status, normalize_proto_server_status,
+        CreateNotificationChannelRequest,
+    };
+
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!("SERVER_STATUS_RUNNING"))),
+        "running"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(1))),
+        "stopped"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(2))),
+        "starting"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(3))),
+        "running"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(4))),
+        "stopping"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(5))),
+        "crashed"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(6))),
+        "restarting"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(7))),
+        "error"
+    );
+    assert_eq!(
+        normalize_proto_server_status(Some(&serde_json::json!(8))),
+        "provisioning"
+    );
+    assert_eq!(normalize_proto_server_status(None), "unknown");
+
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!("NODE_LIVE_STATUS_ONLINE"))),
+        "online"
+    );
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!(
+            "PERSISTED_NODE_STATUS_MAINTENANCE"
+        ))),
+        "maintenance"
+    );
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!(1))),
+        "online"
+    );
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!(2))),
+        "offline"
+    );
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!(3))),
+        "maintenance"
+    );
+    assert_eq!(
+        normalize_proto_node_status(Some(&serde_json::json!(4))),
+        "error"
+    );
+    assert_eq!(normalize_proto_node_status(None), "offline");
+
+    let req = CreateNotificationChannelRequest {
+        name: "ops".to_string(),
+        channel_type: "webhook".to_string(),
+        url: "https://hooks.example.com/secret".to_string(),
+        secret: Some("hmac-secret".to_string()),
+        events: vec![],
+        enabled: true,
+        min_severity: None,
+        cooldown_sec: None,
+    };
+    let dbg = format!("{:?}", req);
+    assert!(!dbg.contains("hmac-secret"));
+    assert!(!dbg.contains("hooks.example.com"));
+}

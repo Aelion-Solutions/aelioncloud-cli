@@ -1,10 +1,10 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs};
+use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs, ServerPowerDrainArgs};
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
     ProxyChildrenResponse, ProxySyncResult, RestConsoleCommandRequest, RestConsoleCommandResponse,
-    Server,
+    Server, ServerLifecycleRequest,
 };
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_date,
@@ -279,64 +279,175 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn lifecycle_action(
+async fn lifecycle_action_with_payload(
     context: &CommandContext,
     id: &str,
     action: &str,
     verb: &str,
+    payload: serde_json::Value,
+    graceful_drain: bool,
 ) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
     if context.dry_run() {
+        let summary = if graceful_drain {
+            format!("Would gracefully drain and {} server {}", action, id)
+        } else {
+            format!("Would {} server {}", action, id)
+        };
         print_dry_run(
             context,
-            &format!("Would {} server {}", action, id),
+            &summary,
             &serde_json::json!({
                 "dryRun": true,
                 "command": format!("servers.{}", action),
                 "id": id,
+                "payload": payload,
             }),
         );
         return Ok(());
     }
 
     let config = context.require_auth()?;
-    let spinner = create_spinner(
-        context.spinner_enabled(),
-        format!("{} server {}...", verb, id),
-    );
+    let spinner_msg = if graceful_drain {
+        format!(
+            "Gracefully draining and {} server {}...",
+            verb.to_lowercase(),
+            id
+        )
+    } else {
+        format!("{} server {}...", verb, id)
+    };
+    let spinner = create_spinner(context.spinner_enabled(), spinner_msg);
 
     let client = ApiClient::new(config);
     let result = client
-        .post::<serde_json::Value, _>(
-            &format!("/api/servers/{}/{}", encoded_id, action),
-            &serde_json::json!({}),
-        )
+        .post::<serde_json::Value, _>(&format!("/api/servers/{}/{}", encoded_id, action), &payload)
         .await;
     spinner.finish_and_clear();
-    result?;
+    let response = result?;
 
     if context.json_output() {
-        print_json(&serde_json::json!({ "status": "ok", "action": action, "id": id }));
+        print_json(&serde_json::json!({
+            "status": "ok",
+            "action": action,
+            "id": id,
+            "gracefulDrain": graceful_drain,
+            "response": response,
+        }));
+    } else if graceful_drain {
+        print_success(&format!(
+            "Server {} graceful drain + {} command accepted",
+            id, action
+        ));
     } else {
         print_success(&format!("Server {} {} command accepted", id, action));
     }
     Ok(())
 }
 
+fn build_drain_payload(args: &ServerPowerDrainArgs) -> Result<serde_json::Value> {
+    if !args.drain {
+        if args.transfer_group.is_some() || args.message.is_some() {
+            return Err(CliError::Config(
+                "--transfer-group and --message require --drain".to_string(),
+            ));
+        }
+        return Ok(serde_json::json!({}));
+    }
+
+    if args.countdown == 0 {
+        return Err(CliError::Config(
+            "--countdown must be at least 1 second when --drain is enabled".to_string(),
+        ));
+    }
+
+    let transfer_group_id = args
+        .transfer_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let message = args
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let req = ServerLifecycleRequest {
+        graceful_drain: true,
+        countdown_seconds: Some(args.countdown),
+        transfer_group_id,
+        message,
+    };
+    Ok(serde_json::to_value(req)?)
+}
+
 pub async fn start(context: &CommandContext, id: &str) -> Result<()> {
-    lifecycle_action(context, id, "start", "Starting").await
+    lifecycle_action_with_payload(
+        context,
+        id,
+        "start",
+        "Starting",
+        serde_json::json!({}),
+        false,
+    )
+    .await
 }
 
+#[cfg(test)]
 pub async fn stop(context: &CommandContext, id: &str) -> Result<()> {
-    lifecycle_action(context, id, "stop", "Stopping").await
+    stop_with_options(
+        context,
+        &ServerPowerDrainArgs {
+            id: id.to_string(),
+            countdown: 30,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
+pub async fn stop_with_options(
+    context: &CommandContext,
+    args: &ServerPowerDrainArgs,
+) -> Result<()> {
+    let payload = build_drain_payload(args)?;
+    lifecycle_action_with_payload(context, &args.id, "stop", "Stopping", payload, args.drain).await
+}
+
+#[cfg(test)]
 pub async fn restart(context: &CommandContext, id: &str) -> Result<()> {
-    lifecycle_action(context, id, "restart", "Restarting").await
+    restart_with_options(
+        context,
+        &ServerPowerDrainArgs {
+            id: id.to_string(),
+            countdown: 30,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn restart_with_options(
+    context: &CommandContext,
+    args: &ServerPowerDrainArgs,
+) -> Result<()> {
+    let payload = build_drain_payload(args)?;
+    lifecycle_action_with_payload(
+        context,
+        &args.id,
+        "restart",
+        "Restarting",
+        payload,
+        args.drain,
+    )
+    .await
 }
 
 pub async fn kill(context: &CommandContext, id: &str) -> Result<()> {
-    lifecycle_action(context, id, "kill", "Killing").await
+    lifecycle_action_with_payload(context, id, "kill", "Killing", serde_json::json!({}), false)
+        .await
 }
 
 pub async fn command(context: &CommandContext, id: &str, command_tokens: &[String]) -> Result<()> {

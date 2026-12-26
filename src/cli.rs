@@ -156,6 +156,20 @@ pub enum Commands {
     #[command(subcommand)]
     Maintenance(MaintenanceCommands),
 
+    /// Live interactive fleet monitor dashboard (Nodes & Servers)
+    Top(TopArgs),
+
+    /// Pack, upload, sync, and roll out a local template directory to a server group
+    Deploy(DeployArgs),
+
+    /// Manage alerting and notification webhook channels
+    #[command(subcommand, alias = "alert")]
+    Alerts(AlertsCommands),
+
+    /// Manage scheduled cron tasks
+    #[command(subcommand, alias = "schedule")]
+    Schedules(SchedulesCommands),
+
     /// Display system status
     Status,
 
@@ -191,6 +205,34 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub check: bool,
 
+    /// Check CLI, Panel, and all connected Daemon node versions in one matrix
+    #[arg(long, conflicts_with_all = ["check", "node", "all_nodes", "panel"])]
+    pub check_all: bool,
+
+    /// Trigger remote daemon update on a specific node ID
+    #[arg(long, value_name = "NODE_ID", conflicts_with_all = ["check", "check_all", "all_nodes", "panel"])]
+    pub node: Option<String>,
+
+    /// Trigger remote daemon updates across all connected nodes (requires --rolling)
+    #[arg(long, conflicts_with_all = ["check", "check_all", "node", "panel"])]
+    pub all_nodes: bool,
+
+    /// Upgrade nodes one at a time, waiting for reconnect before advancing (used with --all-nodes)
+    #[arg(long)]
+    pub rolling: bool,
+
+    /// Trigger remote Panel self-upgrade
+    #[arg(long, conflicts_with_all = ["check", "check_all", "node", "all_nodes"])]
+    pub panel: bool,
+
+    /// Drain node(s) before triggering remote daemon update (used with --node or --all-nodes)
+    #[arg(long)]
+    pub drain: bool,
+
+    /// Release channel for remote Panel/Daemon updates (stable, rc, or nightly)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
+
     /// Install a specific release tag (e.g. v0.1.59 or 0.1.59)
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
@@ -198,6 +240,203 @@ pub struct UpdateArgs {
     /// Allow updating when SHA256SUMS.txt.sig is missing or pubkey is unconfigured (invalid signatures always fail; SHA256 is still enforced)
     #[arg(long)]
     pub allow_unsigned: bool,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct TopArgs {
+    /// Filter nodes and servers by node ID
+    #[arg(long, value_name = "NODE_ID")]
+    pub node: Option<String>,
+
+    /// Filter servers by group ID
+    #[arg(long, value_name = "GROUP_ID")]
+    pub group: Option<String>,
+
+    /// Refresh tick interval in milliseconds (default: 1000)
+    #[arg(long, default_value_t = 1000, value_name = "MS")]
+    pub interval: u64,
+
+    /// Print a single one-shot snapshot and exit (automatic in non-TTY / --json mode)
+    #[arg(long)]
+    pub once: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DeployArgs {
+    /// Target server group ID
+    pub group_id: String,
+
+    /// Local directory containing template files to deploy
+    #[arg(long, value_name = "PATH")]
+    pub dir: PathBuf,
+
+    /// Rollout mode (gradual or full)
+    #[arg(long, default_value = "gradual")]
+    pub mode: String,
+
+    /// Watch rollout progress until completion
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Clear existing template files before extracting uploaded archive
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Clone, Args)]
+pub struct AlertCreateArgs {
+    /// Channel display name
+    #[arg(long)]
+    pub name: String,
+
+    /// Channel type (discord, slack, or webhook)
+    #[arg(long = "type", value_name = "TYPE")]
+    pub channel_type: String,
+
+    /// Webhook target URL (HTTPS)
+    #[arg(long)]
+    pub url: String,
+
+    /// Optional HMAC signing secret for generic webhooks
+    #[arg(long)]
+    pub secret: Option<String>,
+
+    /// Subscribed event types (repeatable or comma-separated)
+    #[arg(long = "event", value_name = "EVENT", value_delimiter = ',')]
+    pub events: Vec<String>,
+
+    /// Minimum severity filter (info, warning, critical)
+    #[arg(long)]
+    pub min_severity: Option<String>,
+
+    /// Deduplication cooldown in seconds
+    #[arg(long)]
+    pub cooldown: Option<i64>,
+
+    /// Create channel in disabled state
+    #[arg(long)]
+    pub disabled: bool,
+}
+
+impl fmt::Debug for AlertCreateArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertCreateArgs")
+            .field("name", &self.name)
+            .field("channel_type", &self.channel_type)
+            .field("url", &"[REDACTED]")
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("events", &self.events)
+            .field("min_severity", &self.min_severity)
+            .field("cooldown", &self.cooldown)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlertsCommands {
+    /// List configured alert notification channels
+    #[command(alias = "ls")]
+    List,
+
+    /// Create a notification channel (discord, slack, or webhook)
+    Create(AlertCreateArgs),
+
+    /// Delete a notification channel
+    #[command(alias = "rm")]
+    Delete {
+        /// Notification channel ID
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Send a test notification through a channel
+    Test {
+        /// Notification channel ID
+        id: String,
+    },
+
+    /// List recent alert delivery attempts
+    Deliveries {
+        /// Maximum number of deliveries to return (default: 50)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScheduleCreateArgs {
+    /// Task display name
+    #[arg(long)]
+    pub name: String,
+
+    /// 5-field cron expression (e.g. "0 4 * * *")
+    #[arg(long)]
+    pub cron: String,
+
+    /// IANA timezone name (default: UTC)
+    #[arg(long, default_value = "UTC")]
+    pub timezone: String,
+
+    /// Target scope type (server, group, tag, or fleet)
+    #[arg(long)]
+    pub target_type: String,
+
+    /// Target resource ID or tag (omitted for fleet target)
+    #[arg(long)]
+    pub target_id: Option<String>,
+
+    /// Scheduled action (graceful_restart, console_command, snapshot, template_rollout, plugin_update_check)
+    #[arg(long)]
+    pub action: String,
+
+    /// Optional JSON object payload for the action
+    #[arg(long)]
+    pub payload: Option<String>,
+
+    /// Create schedule in disabled state
+    #[arg(long)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SchedulesCommands {
+    /// List configured scheduled tasks
+    #[command(alias = "ls")]
+    List,
+
+    /// Create a scheduled cron task
+    Create(ScheduleCreateArgs),
+
+    /// Delete a scheduled task
+    #[command(alias = "rm")]
+    Delete {
+        /// Scheduled task ID
+        id: String,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Trigger an immediate manual run of a scheduled task
+    Run {
+        /// Scheduled task ID
+        id: String,
+    },
+
+    /// List execution history for a scheduled task
+    Runs {
+        /// Scheduled task ID
+        id: String,
+
+        /// Maximum number of runs to return (default: 25)
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -520,6 +759,28 @@ pub enum ProxyChildrenCommands {
     },
 }
 
+#[derive(Debug, Clone, Args, Default)]
+pub struct ServerPowerDrainArgs {
+    /// Server ID
+    pub id: String,
+
+    /// Perform a player-aware graceful drain before stopping/restarting
+    #[arg(long)]
+    pub drain: bool,
+
+    /// Countdown duration in seconds for graceful drain (default: 30)
+    #[arg(long, default_value_t = 30)]
+    pub countdown: u32,
+
+    /// Optional target server group ID to evacuate players to during drain
+    #[arg(long, value_name = "GROUP_ID")]
+    pub transfer_group: Option<String>,
+
+    /// Optional broadcast/disconnect message for players during drain
+    #[arg(long)]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ServersCommands {
     /// Create a server
@@ -535,11 +796,11 @@ pub enum ServersCommands {
     /// Start a server
     Start { id: String },
 
-    /// Stop a server
-    Stop { id: String },
+    /// Stop a server (supports player-aware --drain)
+    Stop(ServerPowerDrainArgs),
 
-    /// Restart a server
-    Restart { id: String },
+    /// Restart a server (supports player-aware --drain)
+    Restart(ServerPowerDrainArgs),
 
     /// Force-kill a server process
     Kill { id: String },
@@ -680,6 +941,16 @@ pub enum TemplatesCommands {
         /// Specific node ID to sync (repeatable)
         #[arg(long = "node", value_name = "NODE_ID")]
         nodes: Vec<String>,
+    },
+
+    /// Compare local directory against a template manifest, or inspect fleet revision drift
+    Diff {
+        /// Template ID
+        id: String,
+
+        /// Optional local directory to compare against the remote template manifest
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -876,6 +1147,34 @@ pub enum GroupsCommands {
 
     /// Roll out a group's current template revision to its members
     Rollout(GroupRolloutArgs),
+
+    /// Cancel an active or pending template rollout for a group
+    RolloutCancel {
+        /// Group ID
+        id: String,
+    },
+
+    /// Begin draining capacity from a server group
+    Drain {
+        /// Group ID
+        id: String,
+
+        /// Optional player kick/evacuation message
+        #[arg(long)]
+        kick_message: Option<String>,
+    },
+
+    /// Cancel an active capacity drain on a server group
+    DrainCancel {
+        /// Group ID
+        id: String,
+    },
+
+    /// Reset a tripped heal circuit breaker on a server group
+    HealReset {
+        /// Group ID
+        id: String,
+    },
 
     /// Delete a server group
     #[command(alias = "rm")]
@@ -1083,6 +1382,28 @@ pub struct NodeUpdateArgs {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct NodeDrainArgs {
+    /// Node ID
+    pub id: String,
+
+    /// Optional maintenance drain reason
+    #[arg(long)]
+    pub reason: Option<String>,
+
+    /// Also gracefully stop standalone servers hosted on the node
+    #[arg(long)]
+    pub stop_standalone: bool,
+
+    /// Watch drain progress until completion or timeout
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Maximum drain/watch timeout in seconds (default: 300)
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum NodesCommands {
     /// List all nodes
@@ -1106,6 +1427,25 @@ pub enum NodesCommands {
         /// Skip confirmation for this command
         #[arg(short, long)]
         force: bool,
+    },
+
+    /// Cordon a node to block new server placements without evacuating existing servers
+    Cordon {
+        /// Node ID
+        id: String,
+
+        /// Optional maintenance reason
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Drain a node (cordon and evacuate group servers to healthy nodes)
+    Drain(NodeDrainArgs),
+
+    /// Remove drain/cordon state and return a node to normal scheduling
+    Undrain {
+        /// Node ID
+        id: String,
     },
 
     /// Generate a daemon registration token for a node
@@ -1327,6 +1667,20 @@ pub struct BackupRestoreArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct BackupDownloadArgs {
+    /// Server ID
+    #[arg(short = 's', long)]
+    pub server: String,
+
+    /// Snapshot ID to download
+    pub snapshot_id: String,
+
+    /// Local destination file path
+    #[arg(short = 'o', long, value_name = "FILE")]
+    pub output: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum BackupsCommands {
     /// List snapshots for a server
@@ -1342,6 +1696,9 @@ pub enum BackupsCommands {
 
     /// Restore a server snapshot
     Restore(BackupRestoreArgs),
+
+    /// Download a server snapshot archive to a local file
+    Download(BackupDownloadArgs),
 
     /// Delete a server snapshot
     #[command(alias = "rm")]
@@ -1456,6 +1813,58 @@ pub enum LogsCommands {
     },
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct PluginScopeArgs {
+    /// Plugin package ID (e.g. aero, signs)
+    pub id: String,
+
+    /// Scope mode (global, scoped, or manual)
+    #[arg(long)]
+    pub mode: String,
+
+    /// Target group types (repeatable or comma-separated, e.g. LOBBY,GAME)
+    #[arg(long = "group-types", value_name = "TYPE", value_delimiter = ',')]
+    pub group_types: Vec<String>,
+
+    /// Target group IDs (repeatable or comma-separated)
+    #[arg(long = "group-ids", value_name = "GROUP_ID", value_delimiter = ',')]
+    pub group_ids: Vec<String>,
+
+    /// Target tags (repeatable or comma-separated)
+    #[arg(long = "tags", value_name = "TAG", value_delimiter = ',')]
+    pub tags: Vec<String>,
+
+    /// Target server IDs (repeatable or comma-separated)
+    #[arg(long = "server-ids", value_name = "SERVER_ID", value_delimiter = ',')]
+    pub server_ids: Vec<String>,
+
+    /// Excluded group IDs (repeatable or comma-separated)
+    #[arg(
+        long = "exclude-group-ids",
+        value_name = "GROUP_ID",
+        value_delimiter = ','
+    )]
+    pub exclude_group_ids: Vec<String>,
+
+    /// Excluded tags (repeatable or comma-separated)
+    #[arg(long = "exclude-tags", value_name = "TAG", value_delimiter = ',')]
+    pub exclude_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PluginRollbackArgs {
+    /// Plugin package or custom source ID
+    pub id: String,
+
+    /// Explicit cached version to roll back to (defaults to previous cached version)
+    #[arg(long)]
+    pub version: Option<String>,
+
+    /// Automatically trigger a gradual rollout on affected groups after rollback
+    #[arg(long)]
+    pub rollout: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PluginsCommands {
     /// List built-in Aelion plugin catalog packages and cache status
@@ -1467,6 +1876,27 @@ pub enum PluginsCommands {
         /// Plugin package ID (e.g. aero, signs, npcs)
         package: String,
     },
+
+    /// Pin a built-in plugin package to a version (or 'latest' to unpin)
+    Pin {
+        /// Plugin package ID
+        id: String,
+
+        /// Target version or 'latest' to track newest release
+        version: String,
+    },
+
+    /// Configure deployment scope for a built-in plugin package
+    Scope(PluginScopeArgs),
+
+    /// Roll back a plugin to a previous cached version
+    Rollback(PluginRollbackArgs),
+
+    /// Trigger an immediate update check across built-in and custom plugins
+    CheckUpdates,
+
+    /// Audit installed plugin JARs and version drift across all servers
+    Audit,
 
     /// Manage plugin version caches
     #[command(subcommand)]
