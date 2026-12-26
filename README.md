@@ -189,6 +189,18 @@ aecli groups rollout <id> --mode full
 aecli groups delete <id> --force
 ```
 
+### Live Network Players, Broadcasts & Template Stale Rollouts
+
+```bash
+aecli players list [--server <id>] [--group <id>] [--search <query>] [--json]
+aecli players transfer <uuid-or-name> --server <id>
+aecli players transfer <uuid-or-name> --group <id>
+aecli players kick <uuid-or-name> [--reason "Scheduled maintenance"]
+
+aecli servers broadcast <id> "Server restarting in 60s" --type title --subtitle "Please save your progress"
+aecli templates rollout-stale <template-id> [--mode gradual|full]
+```
+
 ### Remote Files (Servers & Templates)
 
 ```bash
@@ -258,9 +270,10 @@ List commands (`servers list`, `nodes list`, `groups list`, `templates list`, `u
 
 ### Safety Model (Read-Only by Default)
 
-- **Read-only by default:** `aecli mcp` / `aecli mcp serve` exposes only read-only inspection tools (`health_check`, `list_nodes`, `get_node`, `list_servers`, `get_server`, `get_server_logs`, `list_groups`, `get_group`, `list_templates`, `get_template`, `list_server_files`, `read_server_file`, `list_plugins`, `list_aero_proxies`, `list_server_backups`, `list_audit_logs`, `list_jobs`), read-only `aelion://*` resources, and diagnostic prompts (`triage-fleet`, `inspect-server`, `capacity-review`, `proxy-sync-check`).
-- **Opt-in guarded mutations (`--allow-mutations`):** Pass `--allow-mutations` to additionally expose non-destructive operational tools (`server_power` limited to `start`/`stop`/`restart`, `server_command`, `group_scale`, `create_server_backup`). Destructive delete/wipe/revoke tools are intentionally omitted.
-- **File & secret guardrails:** `read_server_file` blocks path traversal (`..`), protected Aero bridge credential files (`.aelion-*.ae`, `plugins/*/aero.ae`), and enforces `--max-file-bytes` (default `262144`, cap `1048576`). `get_server_logs` enforces `--max-log-lines` (default `200`, cap `1000`). All errors are secret-redacted before returning to the MCP client, and `stdout` is strictly reserved for newline-delimited JSON-RPC frames.
+- **Read-only by default:** `aecli mcp` / `aecli mcp serve` exposes only read-only inspection tools (`health_check`, `list_nodes`, `get_node`, `get_node_inventory`, `list_servers`, `get_server`, `get_server_logs`, `get_server_metrics`, `get_fleet_metrics`, `list_groups`, `get_group`, `list_templates`, `get_template`, `list_template_files`, `read_template_file`, `list_server_files`, `read_server_file`, `list_plugins`, `list_aero_proxies`, `list_aero_players`, `list_server_backups`, `list_audit_logs`, `list_jobs`, `get_update_status`, `list_alerts`, `list_schedules`), all 7 read-only `aelion://*` resources (`health`, `nodes`, `servers`, `groups`, `templates`, `plugins`, `audit/recent`), and the canonical prompt catalog (`diagnose-server`, `fleet-overview`, `audit-review`, `backup-readiness`, `triage-fleet`, `capacity-review`).
+- **Opt-in guarded mutations (`--allow-mutations`):** Pass `--allow-mutations` to additionally expose guarded operational tools (`server_power` limited to `start`/`stop`/`restart`, `server_command`, `group_scale`, `create_server_backup`, `trigger_template_rollout`, `drain_node`, `undrain_node`, `drain_group_capacity`, `transfer_aero_player`, `prefetch_plugin`, and `restore_server_backup` which requires explicit `confirm: true`). Destructive delete/wipe/revoke tools are intentionally omitted.
+- **Remote proxy mode (`--proxy-remote`):** Run `aecli mcp --proxy-remote` (or `aecli mcp serve --proxy-remote`) to transparently bridge stdio JSON-RPC 2.0 directly to the active profile's Panel `/mcp` Streamable HTTP endpoint (forwarding `Mcp-Session-Id`, supporting both `application/json` and `text/event-stream` SSE responses) so MCP clients never experience version drift.
+- **File & secret guardrails:** `read_server_file` and `read_template_file` block path traversal (`..`), protected Aero bridge credential files (`.aelion-*.ae`, `plugins/*/aero.ae`), and enforce `--max-file-bytes` (default `262144`, cap `1048576`). `get_server_logs` enforces `--max-log-lines` (default `200`, cap `1000`). All errors are secret-redacted before returning to the MCP client, and `stdout` is strictly reserved for newline-delimited JSON-RPC frames.
 - **Least-privilege credentials:** Authenticate with a dedicated least-privilege API key (`aecli login --api-key <key>` or `AELION_API_KEY` + `AELION_HOST`) scoped only to the read (or operational) permissions your agent needs, or target an existing named profile via `--profile <NAME>`.
 
 ### Running & Generating Client Config
@@ -270,6 +283,9 @@ List commands (`servers list`, `nodes list`, `groups list`, `templates list`, `u
 aecli mcp
 aecli mcp serve --read-only
 
+# Bridge stdio directly to the remote Panel /mcp endpoint (zero drift)
+aecli --profile prod mcp --proxy-remote
+
 # Run against a named profile with guarded operational tools and custom caps
 aecli --profile prod mcp serve --allow-mutations --max-log-lines 500 --max-file-bytes 524288
 
@@ -277,6 +293,7 @@ aecli --profile prod mcp serve --allow-mutations --max-log-lines 500 --max-file-
 aecli mcp config
 aecli mcp config --client claude --profile prod
 aecli mcp config --client cursor --allow-mutations
+aecli mcp config --proxy-remote --profile prod
 aecli mcp print-config --client generic
 ```
 

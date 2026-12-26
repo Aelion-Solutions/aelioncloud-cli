@@ -3,9 +3,9 @@ use super::{
     BackupsCommands, Cli, CommandContext, Commands, CompletionsArgs, ConsoleCommands,
     ContextCommands, CustomPluginsCommands, FilesCommands, GlobalArgs, GroupsCommands, LoginArgs,
     LogsCommands, MaintenanceCommands, McpArgs, McpCommands, McpConfigClient, NodesCommands,
-    PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands, SessionsCommands,
-    SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands, UpdateArgs,
-    UsersCommands,
+    PlayersCommands, PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, ServersCommands,
+    SessionsCommands, SettingsCommands, SetupCommands, SetupCompleteArgs, TemplatesCommands,
+    UpdateArgs, UsersCommands,
 };
 use crate::config::{AuthKind, Config};
 use clap::Parser;
@@ -1616,5 +1616,120 @@ fn parse_wave_b_expansion_commands_and_flags() {
     assert!(matches!(
         Cli::parse_from(["aecli", "schedules", "runs", "sch_1", "--limit", "15"]).command,
         Commands::Schedules(SchedulesCommands::Runs { limit: 15, .. })
+    ));
+
+    // aecli players
+    match Cli::parse_from([
+        "aecli", "players", "list", "--server", "srv_1", "--group", "grp_1", "--search", "Steve",
+    ])
+    .command
+    {
+        Commands::Players(PlayersCommands::List(args)) => {
+            assert_eq!(args.server.as_deref(), Some("srv_1"));
+            assert_eq!(args.group.as_deref(), Some("grp_1"));
+            assert_eq!(args.search.as_deref(), Some("Steve"));
+        }
+        _ => panic!("expected players list"),
+    }
+    match Cli::parse_from([
+        "aecli",
+        "players",
+        "transfer",
+        "Steve",
+        "--group",
+        "grp_lobby",
+    ])
+    .command
+    {
+        Commands::Players(PlayersCommands::Transfer(args)) => {
+            assert_eq!(args.player, "Steve");
+            assert_eq!(args.group.as_deref(), Some("grp_lobby"));
+            assert!(args.server.is_none());
+        }
+        _ => panic!("expected players transfer"),
+    }
+    match Cli::parse_from([
+        "aecli",
+        "player",
+        "kick",
+        "Steve",
+        "--reason",
+        "Scheduled restart",
+    ])
+    .command
+    {
+        Commands::Players(PlayersCommands::Kick { player, reason }) => {
+            assert_eq!(player, "Steve");
+            assert_eq!(reason.as_deref(), Some("Scheduled restart"));
+        }
+        _ => panic!("expected players kick"),
+    }
+    assert!(
+        Cli::try_parse_from([
+            "aecli", "players", "transfer", "Steve", "--server", "srv_1", "--group", "grp_1"
+        ])
+        .is_err(),
+        "players transfer must reject combining --server and --group"
+    );
+
+    // aecli servers broadcast
+    match Cli::parse_from([
+        "aecli",
+        "servers",
+        "broadcast",
+        "srv_1",
+        "Maintenance",
+        "--type",
+        "title",
+        "--subtitle",
+        "In 60 seconds",
+    ])
+    .command
+    {
+        Commands::Servers(ServersCommands::Broadcast(args)) => {
+            assert_eq!(args.id, "srv_1");
+            assert_eq!(args.message, "Maintenance");
+            assert_eq!(args.broadcast_type, "title");
+            assert_eq!(args.subtitle.as_deref(), Some("In 60 seconds"));
+        }
+        _ => panic!("expected servers broadcast"),
+    }
+
+    // aecli templates rollout-stale
+    match Cli::parse_from([
+        "aecli",
+        "templates",
+        "rollout-stale",
+        "tpl_1",
+        "--mode",
+        "full",
+    ])
+    .command
+    {
+        Commands::Templates(TemplatesCommands::RolloutStale { id, mode }) => {
+            assert_eq!(id, "tpl_1");
+            assert_eq!(mode, "full");
+        }
+        _ => panic!("expected templates rollout-stale"),
+    }
+
+    // aecli mcp --proxy-remote & config --proxy-remote
+    let mcp_proxy = Cli::parse_from(["aecli", "mcp", "--proxy-remote"]);
+    assert!(mcp_proxy.command.is_mcp_serve());
+    assert!(matches!(
+        mcp_proxy.command,
+        Commands::Mcp(McpArgs {
+            command: None,
+            ref serve
+        }) if serve.proxy_remote
+    ));
+    let mcp_cfg_proxy = Cli::parse_from(["aecli", "mcp", "config", "--proxy-remote"]);
+    assert!(!mcp_cfg_proxy.command.is_mcp_serve());
+    assert!(matches!(
+        mcp_cfg_proxy.command,
+        Commands::Mcp(McpArgs {
+            command: Some(McpCommands::Config(ref cfg)),
+            ..
+        }) if cfg.proxy_remote
     ));
 }

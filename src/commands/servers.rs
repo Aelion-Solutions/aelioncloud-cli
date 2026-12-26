@@ -1,10 +1,12 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, ServerCreateArgs, ServerListArgs, ServerPowerDrainArgs};
+use crate::cli::{
+    CommandContext, ServerBroadcastArgs, ServerCreateArgs, ServerListArgs, ServerPowerDrainArgs,
+};
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
     ProxyChildrenResponse, ProxySyncResult, RestConsoleCommandRequest, RestConsoleCommandResponse,
-    Server, ServerLifecycleRequest,
+    Server, ServerBroadcastRequest, ServerLifecycleRequest,
 };
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_date,
@@ -822,6 +824,81 @@ where
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
     } else {
         print_success(&format!("Server {} deleted successfully", id));
+    }
+    Ok(())
+}
+
+pub async fn broadcast(context: &CommandContext, args: &ServerBroadcastArgs) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    let message = args.message.trim();
+    if message.is_empty() {
+        return Err(CliError::Config(
+            "Broadcast message cannot be empty".to_string(),
+        ));
+    }
+    let broadcast_type = args.broadcast_type.trim().to_ascii_lowercase();
+    if !matches!(broadcast_type.as_str(), "chat" | "title" | "actionbar") {
+        return Err(CliError::Config(
+            "--type must be one of: chat, title, actionbar".to_string(),
+        ));
+    }
+    let subtitle = args
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if subtitle.is_some() && broadcast_type != "title" {
+        return Err(CliError::Config(
+            "--subtitle can only be used with --type title".to_string(),
+        ));
+    }
+
+    let request = ServerBroadcastRequest {
+        broadcast_type: broadcast_type.clone(),
+        message: message.to_string(),
+        subtitle,
+    };
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!(
+                "Would send {} broadcast to server {}: {}",
+                broadcast_type, args.id, message
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.broadcast",
+                "serverId": args.id,
+                "payload": request,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!(
+            "Sending {} broadcast to server {}...",
+            broadcast_type, args.id
+        ),
+    );
+    let client = ApiClient::new(config);
+    let result: Result<serde_json::Value> = client
+        .post(&format!("/api/servers/{}/broadcast", encoded_id), &request)
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+    } else {
+        print_success(&format!(
+            "Broadcast ({}) sent to server {}",
+            broadcast_type, args.id
+        ));
     }
     Ok(())
 }

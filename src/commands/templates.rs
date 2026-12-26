@@ -4,7 +4,7 @@ use crate::commands::ignore::collect_local_files;
 use crate::error::{CliError, Result};
 use crate::types::{
     Server, ServerGroup, Template, TemplateFilesResult, TemplateManifestResponse,
-    TemplateSyncResult,
+    TemplateRolloutStaleResponse, TemplateSyncResult,
 };
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_bytes,
@@ -1004,6 +1004,122 @@ pub async fn diff(context: &CommandContext, id: &str, dir: Option<&Path>) -> Res
         ));
     }
 
+    Ok(())
+}
+
+fn format_rollout_group_entry(value: &serde_json::Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = value.as_object() {
+        let id = obj
+            .get("groupId")
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let name = obj
+            .get("groupName")
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        let reason = obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        let label = match name {
+            Some(n) => format!("{} ({})", n, id),
+            None => id.to_string(),
+        };
+        return match reason {
+            Some(r) => format!("{} [{}]", label, r),
+            None => label,
+        };
+    }
+    value.to_string()
+}
+
+pub async fn rollout_stale(context: &CommandContext, id: &str, mode: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    let normalized_mode = mode.trim().to_ascii_lowercase();
+    if normalized_mode != "gradual" && normalized_mode != "full" {
+        return Err(CliError::Config(
+            "--mode must be one of: gradual, full".to_string(),
+        ));
+    }
+
+    let body = serde_json::json!({ "mode": normalized_mode });
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!(
+                "Would trigger {} rollout across stale groups for template {}",
+                normalized_mode, id
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.rollout-stale",
+                "id": id,
+                "mode": normalized_mode,
+                "payload": body,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!(
+            "Triggering {} rollout for stale groups using template {}...",
+            normalized_mode, id
+        ),
+    );
+    let client = ApiClient::new(config);
+    let result: Result<TemplateRolloutStaleResponse> = client
+        .post(
+            &format!("/api/templates/{}/rollout-stale", encoded_id),
+            &body,
+        )
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+        return Ok(());
+    }
+
+    if response.triggered_groups.is_empty() && response.skipped_groups.is_empty() {
+        print_info(&format!("No stale groups found for template {}", id));
+        return Ok(());
+    }
+
+    if !response.triggered_groups.is_empty() {
+        let items: Vec<String> = response
+            .triggered_groups
+            .iter()
+            .map(format_rollout_group_entry)
+            .collect();
+        print_success(&format!(
+            "Triggered {} rollout for {} stale group(s): {}",
+            normalized_mode,
+            items.len(),
+            items.join(", ")
+        ));
+    }
+    if !response.skipped_groups.is_empty() {
+        let items: Vec<String> = response
+            .skipped_groups
+            .iter()
+            .map(format_rollout_group_entry)
+            .collect();
+        print_warn(&format!(
+            "Skipped {} group(s): {}",
+            items.len(),
+            items.join(", ")
+        ));
+    }
     Ok(())
 }
 

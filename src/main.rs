@@ -14,9 +14,9 @@ use cli::{
     AeroCommands, AlertsCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli,
     CommandContext, Commands, ConsoleCommands, ContextCommands, CustomPluginsCommands,
     FilesCommands, GroupsCommands, LogsCommands, MaintenanceCommands, NodesCommands,
-    PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, SchedulesCommands,
-    ServersCommands, SessionsCommands, SettingsCommands, SetupCommands, TemplatesCommands,
-    UsersCommands,
+    PlayersCommands, PluginCacheCommands, PluginsCommands, ProxyChildrenCommands,
+    SchedulesCommands, ServersCommands, SessionsCommands, SettingsCommands, SetupCommands,
+    TemplatesCommands, UsersCommands,
 };
 use commands::*;
 use error::{CliError, Result};
@@ -95,6 +95,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ServersCommands::Command { id, command } => {
                 servers::command(context, &id, &command).await
             }
+            ServersCommands::Broadcast(args) => servers::broadcast(context, &args).await,
             ServersCommands::ProxyChildren(sub) => match sub {
                 ProxyChildrenCommands::List { proxy_id } => {
                     servers::proxy_children_list(context, &proxy_id).await
@@ -139,6 +140,9 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
             TemplatesCommands::Diff { id, dir } => {
                 templates::diff(context, &id, dir.as_deref()).await
+            }
+            TemplatesCommands::RolloutStale { id, mode } => {
+                templates::rollout_stale(context, &id, &mode).await
             }
         },
         Commands::Groups(cmd) => match cmd {
@@ -225,6 +229,13 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             AeroCommands::Transfer(args) => aero::transfer(context, &args).await,
             AeroCommands::RotateTokens { server_id } => {
                 aero::rotate_tokens(context, &server_id).await
+            }
+        },
+        Commands::Players(cmd) => match cmd {
+            PlayersCommands::List(args) => players::list(context, &args).await,
+            PlayersCommands::Transfer(args) => players::transfer(context, &args).await,
+            PlayersCommands::Kick { player, reason } => {
+                players::kick(context, &player, reason).await
             }
         },
         Commands::ApiKeys(cmd) => match cmd {
@@ -484,6 +495,7 @@ mod tests {
             vec!["aecli", "servers", "restart", "srv_1"],
             vec!["aecli", "servers", "kill", "srv_1"],
             vec!["aecli", "servers", "command", "srv_1", "list"],
+            vec!["aecli", "servers", "broadcast", "srv_1", "Restarting soon"],
             vec!["aecli", "servers", "proxy-children", "list", "p_1"],
             vec!["aecli", "servers", "proxy-children", "attach", "p_1", "c_1"],
             vec![
@@ -505,6 +517,7 @@ mod tests {
             vec!["aecli", "templates", "entrypoint", "tpl_1", "server.jar"],
             vec!["aecli", "templates", "sync", "tpl_1", "--all"],
             vec!["aecli", "templates", "diff", "tpl_1"],
+            vec!["aecli", "templates", "rollout-stale", "tpl_1"],
             vec!["aecli", "groups", "list"],
             vec!["aecli", "groups", "get", "grp_1"],
             vec![
@@ -607,6 +620,23 @@ mod tests {
                 "lobby",
             ],
             vec!["aecli", "aero", "rotate-tokens", "srv_1"],
+            vec!["aecli", "players", "list"],
+            vec![
+                "aecli",
+                "players",
+                "transfer",
+                "550e8400-e29b-41d4-a716-446655440000",
+                "--group",
+                "grp_1",
+            ],
+            vec![
+                "aecli",
+                "players",
+                "kick",
+                "550e8400-e29b-41d4-a716-446655440000",
+                "--reason",
+                "maintenance",
+            ],
             vec!["aecli", "api-keys", "list"],
             vec!["aecli", "api-keys", "create", "--name", "ci"],
             vec!["aecli", "api-keys", "revoke", "key_1"],
