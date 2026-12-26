@@ -1,14 +1,17 @@
+use crate::api::ApiClient;
 use crate::cli::{CommandContext, UpdateArgs};
 use crate::error::{CliError, Result};
 use crate::signal::{global_shield, SignalShield};
+use crate::types::{Node, SystemUpdateStatusResponse, TriggerUpdateRequest};
 use crate::utils::{
-    confirm_action, create_spinner, format_bytes, output_options, print_dry_run, print_info,
-    print_json, print_section, print_success,
+    confirm_action, create_spinner, create_table, format_bytes, format_status, output_options,
+    print_dry_run, print_info, print_json, print_section, print_success, print_warn,
 };
 use base64::Engine;
 use colored::Colorize;
 use ed25519_dalek::{Signature, VerifyingKey};
 use flate2::read::GzDecoder;
+use prettytable::row;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -322,8 +325,411 @@ struct UpdateCheckReport {
 }
 
 pub async fn run(context: &CommandContext, args: &UpdateArgs) -> Result<()> {
+    if args.check_all {
+        return run_check_all(context, args).await;
+    }
+    if let Some(node_id) = args.node.as_deref() {
+        return run_update_node(context, args, node_id).await;
+    }
+    if args.all_nodes {
+        return run_update_all_nodes(
+            context,
+            args,
+            Duration::from_secs(2),
+            Duration::from_secs(180),
+        )
+        .await;
+    }
+    if args.panel {
+        return run_update_panel(context, args).await;
+    }
+    if args.drain || args.rolling || args.channel.is_some() {
+        return Err(CliError::Config(
+            "--drain, --rolling, and --channel apply to fleet update flags (--check-all, --node, --all-nodes, --panel)".to_string(),
+        ));
+    }
+
     let runtime = UpdateRuntime::from_env()?;
     run_with_runtime(context, args, &runtime).await
+}
+
+fn validate_fleet_channel(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = val.to_ascii_lowercase();
+    if matches!(lower.as_str(), "stable" | "rc" | "nightly") {
+        Ok(Some(lower))
+    } else {
+        Err(CliError::Config(
+            "--channel must be one of: stable, rc, nightly".to_string(),
+        ))
+    }
+}
+
+pub(crate) async fn run_check_all(context: &CommandContext, args: &UpdateArgs) -> Result<()> {
+    let channel = validate_fleet_channel(args.channel.as_deref())?;
+    let endpoint = match &channel {
+        Some(ch) => {
+            ApiClient::build_query_path("/api/system/update-status", &[("channel", ch.clone())])?
+        }
+        None => "/api/system/update-status".to_string(),
+    };
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        "Fetching CLI, Panel, and Node version matrix...",
+    );
+    let client = ApiClient::new(config);
+    let res = client.get::<SystemUpdateStatusResponse>(&endpoint).await;
+    spinner.finish_and_clear();
+    let status = res?;
+
+    if context.json_output() {
+        print_json(&serde_json::json!({
+            "cli": {
+                "currentVersion": crate::VERSION,
+            },
+            "panel": {
+                "currentVersion": status.current_version,
+                "latestVersion": status.latest_version,
+                "updateAvailable": status.update_available,
+                "channel": status.channel.as_deref().or(channel.as_deref()),
+            },
+            "nodes": status.nodes,
+        }));
+        return Ok(());
+    }
+
+    print_section("Aelion Cloud Fleet Version Matrix");
+    let mut table = create_table();
+    table.set_titles(row![
+        "Component".cyan(),
+        "Status".cyan(),
+        "Current".cyan(),
+        "Latest".cyan(),
+        "Update".cyan(),
+    ]);
+
+    table.add_row(row![
+        "aecli (local)",
+        format_status("online"),
+        crate::VERSION,
+        "-",
+        "run 'aecli update --check'",
+    ]);
+
+    let panel_update = if status.update_available {
+        "AVAILABLE".yellow().bold().to_string()
+    } else {
+        "UP TO DATE".green().to_string()
+    };
+    table.add_row(row![
+        "aelion-panel",
+        format_status("online"),
+        status.current_version.as_deref().unwrap_or("unknown"),
+        status.latest_version.as_deref().unwrap_or("-"),
+        panel_update,
+    ]);
+
+    for node in &status.nodes {
+        let label = if node.node_name.is_empty() {
+            format!("node:{}", node.node_id)
+        } else {
+            format!("{} ({})", node.node_name, node.node_id)
+        };
+        let upd = if node.update_available {
+            "AVAILABLE".yellow().bold().to_string()
+        } else {
+            "UP TO DATE".green().to_string()
+        };
+        table.add_row(row![
+            label,
+            format_status(if node.status.is_empty() {
+                "unknown"
+            } else {
+                &node.status
+            }),
+            node.current_version.as_deref().unwrap_or("unknown"),
+            node.latest_version.as_deref().unwrap_or("-"),
+            upd,
+        ]);
+    }
+    table.printstd();
+    Ok(())
+}
+
+pub(crate) async fn run_update_node(
+    context: &CommandContext,
+    args: &UpdateArgs,
+    node_id: &str,
+) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(node_id)?;
+    let channel = validate_fleet_channel(args.channel.as_deref())?;
+    let target_version = args
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let req = TriggerUpdateRequest {
+        channel,
+        target_version,
+        drain_first: args.drain.then_some(true),
+        dry_run: context.dry_run().then_some(true),
+    };
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        if context.dry_run() {
+            format!("Running update dry-run on node {}...", node_id)
+        } else {
+            format!("Triggering daemon update on node {}...", node_id)
+        },
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<serde_json::Value, _>(&format!("/api/nodes/{}/update", encoded_id), &req)
+        .await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+    } else if context.dry_run() {
+        print_info(&format!("Dry-run complete for node {} update", node_id));
+    } else {
+        let drain_note = if args.drain {
+            " (drain-first enabled)"
+        } else {
+            ""
+        };
+        print_success(&format!(
+            "Triggered daemon update on node {}{}",
+            node_id, drain_note
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_update_panel(context: &CommandContext, args: &UpdateArgs) -> Result<()> {
+    let channel = validate_fleet_channel(args.channel.as_deref())?;
+    let target_version = args
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let req = TriggerUpdateRequest {
+        channel,
+        target_version,
+        drain_first: None,
+        dry_run: context.dry_run().then_some(true),
+    };
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        if context.dry_run() {
+            "Running Panel update dry-run..."
+        } else {
+            "Triggering Panel self-upgrade..."
+        },
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<serde_json::Value, _>("/api/system/update", &req)
+        .await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+    } else if context.dry_run() {
+        print_info("Panel update dry-run succeeded");
+    } else {
+        print_success("Triggered remote Panel self-upgrade");
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_update_all_nodes(
+    context: &CommandContext,
+    args: &UpdateArgs,
+    poll_interval: Duration,
+    reconnect_timeout: Duration,
+) -> Result<()> {
+    if !args.rolling {
+        return Err(CliError::Config(
+            "Pass --rolling with --all-nodes to upgrade daemons safely one node at a time"
+                .to_string(),
+        ));
+    }
+    let channel = validate_fleet_channel(args.channel.as_deref())?;
+    let target_version = args
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let config = context.require_auth()?;
+    let client = ApiClient::new(config);
+
+    let status_endpoint = match &channel {
+        Some(ch) => {
+            ApiClient::build_query_path("/api/system/update-status", &[("channel", ch.clone())])?
+        }
+        None => "/api/system/update-status".to_string(),
+    };
+    let status = client
+        .get::<SystemUpdateStatusResponse>(&status_endpoint)
+        .await?;
+
+    let mut targets: Vec<(String, String)> = status
+        .nodes
+        .iter()
+        .filter(|n| !n.node_id.is_empty() && !n.status.eq_ignore_ascii_case("offline"))
+        .map(|n| {
+            let name = if n.node_name.is_empty() {
+                n.node_id.clone()
+            } else {
+                n.node_name.clone()
+            };
+            (n.node_id.clone(), name)
+        })
+        .collect();
+
+    if targets.is_empty() {
+        let all_nodes = client.get::<Vec<Node>>("/api/nodes").await?;
+        targets = all_nodes
+            .into_iter()
+            .filter(|n| {
+                n.is_connected.unwrap_or(false)
+                    || n.effective_status().eq_ignore_ascii_case("online")
+            })
+            .map(|n| (n.id, n.name))
+            .collect();
+    }
+
+    if targets.is_empty() {
+        if context.json_output() {
+            print_json(&serde_json::json!({
+                "status": "no_nodes",
+                "rolling": true,
+                "results": [],
+            }));
+        } else {
+            print_info("No connected nodes eligible for rolling update");
+        }
+        return Ok(());
+    }
+
+    let mut results = Vec::new();
+    for (idx, (node_id, node_name)) in targets.iter().enumerate() {
+        let encoded_id = ApiClient::encode_path_segment(node_id)?;
+        let req = TriggerUpdateRequest {
+            channel: channel.clone(),
+            target_version: target_version.clone(),
+            drain_first: args.drain.then_some(true),
+            dry_run: context.dry_run().then_some(true),
+        };
+        let spinner = create_spinner(
+            context.spinner_enabled(),
+            format!(
+                "[{}/{}] Updating node '{}' ({})...",
+                idx + 1,
+                targets.len(),
+                node_name,
+                node_id
+            ),
+        );
+        let resp = client
+            .post::<serde_json::Value, _>(&format!("/api/nodes/{}/update", encoded_id), &req)
+            .await;
+        match resp {
+            Ok(val) => {
+                if !context.dry_run() {
+                    spinner.set_message(format!(
+                        "[{}/{}] Waiting for node '{}' to reconnect...",
+                        idx + 1,
+                        targets.len(),
+                        node_name
+                    ));
+                    wait_for_node_reconnect(
+                        &client,
+                        &encoded_id,
+                        node_name,
+                        poll_interval,
+                        reconnect_timeout,
+                    )
+                    .await?;
+                }
+                spinner.finish_and_clear();
+                results.push(serde_json::json!({
+                    "nodeId": node_id,
+                    "nodeName": node_name,
+                    "status": if context.dry_run() { "dry_run" } else { "updated" },
+                    "response": val,
+                }));
+            }
+            Err(err) => {
+                spinner.finish_and_clear();
+                print_warn(&format!(
+                    "Rolling update halted on node '{}' ({}): {}",
+                    node_name, node_id, err
+                ));
+                return Err(err);
+            }
+        }
+    }
+
+    if context.json_output() {
+        print_json(&serde_json::json!({
+            "status": if context.dry_run() { "dry_run" } else { "completed" },
+            "rolling": true,
+            "drainFirst": args.drain,
+            "nodesUpdated": results.len(),
+            "results": results,
+        }));
+    } else {
+        print_success(&format!(
+            "Rolling update finished for {} node(s)",
+            results.len()
+        ));
+    }
+    Ok(())
+}
+
+async fn wait_for_node_reconnect(
+    client: &ApiClient,
+    encoded_id: &str,
+    node_name: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let endpoint = format!("/api/nodes/{}", encoded_id);
+    loop {
+        if let Ok(node) = client.get::<Node>(&endpoint).await {
+            if node.is_connected.unwrap_or(false)
+                || node.effective_status().eq_ignore_ascii_case("online")
+            {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::Api(format!(
+                "Timed out waiting for node '{}' to reconnect after daemon update",
+                node_name
+            )));
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 pub(crate) async fn run_with_runtime(

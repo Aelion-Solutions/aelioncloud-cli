@@ -402,6 +402,7 @@ fn parse_update_command_flags() {
             check,
             version,
             allow_unsigned,
+            ..
         }) => {
             assert!(!check);
             assert!(version.is_none());
@@ -429,6 +430,7 @@ fn parse_update_command_flags() {
             check,
             version,
             allow_unsigned,
+            ..
         }) => {
             assert!(check);
             assert_eq!(version.as_deref(), Some("v0.1.42"));
@@ -1363,5 +1365,256 @@ fn parse_streaming_pagination_and_multi_provider_custom_plugin_flags() {
             force: true,
             ..
         }))
+    ));
+}
+
+#[test]
+fn parse_wave_b_expansion_commands_and_flags() {
+    use super::{AlertsCommands, SchedulesCommands};
+
+    // aecli top
+    match Cli::parse_from([
+        "aecli",
+        "top",
+        "--node",
+        "node_1",
+        "--group",
+        "grp_1",
+        "--interval",
+        "500",
+        "--once",
+    ])
+    .command
+    {
+        Commands::Top(args) => {
+            assert_eq!(args.node.as_deref(), Some("node_1"));
+            assert_eq!(args.group.as_deref(), Some("grp_1"));
+            assert_eq!(args.interval, 500);
+            assert!(args.once);
+        }
+        _ => panic!("expected top command"),
+    }
+
+    // aecli deploy
+    match Cli::parse_from([
+        "aecli", "deploy", "grp_1", "--dir", "./tpl", "--mode", "full", "--watch", "--clear",
+    ])
+    .command
+    {
+        Commands::Deploy(args) => {
+            assert_eq!(args.group_id, "grp_1");
+            assert_eq!(args.dir, std::path::PathBuf::from("./tpl"));
+            assert_eq!(args.mode, "full");
+            assert!(args.watch);
+            assert!(args.clear);
+        }
+        _ => panic!("expected deploy command"),
+    }
+
+    // aecli templates diff
+    match Cli::parse_from(["aecli", "templates", "diff", "tpl_1", "--dir", "./local"]).command {
+        Commands::Templates(TemplatesCommands::Diff { id, dir }) => {
+            assert_eq!(id, "tpl_1");
+            assert_eq!(dir, Some(std::path::PathBuf::from("./local")));
+        }
+        _ => panic!("expected templates diff"),
+    }
+
+    // aecli nodes cordon / drain / undrain
+    assert!(matches!(
+        Cli::parse_from(["aecli", "nodes", "cordon", "n1", "--reason", "maint"]).command,
+        Commands::Nodes(NodesCommands::Cordon { .. })
+    ));
+    match Cli::parse_from([
+        "aecli",
+        "nodes",
+        "drain",
+        "n1",
+        "--reason",
+        "patch",
+        "--stop-standalone",
+        "--watch",
+        "--timeout",
+        "600",
+    ])
+    .command
+    {
+        Commands::Nodes(NodesCommands::Drain(args)) => {
+            assert_eq!(args.id, "n1");
+            assert!(args.stop_standalone);
+            assert!(args.watch);
+            assert_eq!(args.timeout, 600);
+        }
+        _ => panic!("expected nodes drain"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["aecli", "nodes", "undrain", "n1"]).command,
+        Commands::Nodes(NodesCommands::Undrain { .. })
+    ));
+
+    // aecli groups drain / drain-cancel / rollout-cancel / heal-reset
+    assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "drain", "g1", "--kick-message", "bye"]).command,
+        Commands::Groups(GroupsCommands::Drain { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "drain-cancel", "g1"]).command,
+        Commands::Groups(GroupsCommands::DrainCancel { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "rollout-cancel", "g1"]).command,
+        Commands::Groups(GroupsCommands::RolloutCancel { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "groups", "heal-reset", "g1"]).command,
+        Commands::Groups(GroupsCommands::HealReset { .. })
+    ));
+
+    // aecli servers stop / restart --drain
+    match Cli::parse_from([
+        "aecli",
+        "servers",
+        "restart",
+        "s1",
+        "--drain",
+        "--countdown",
+        "45",
+        "--transfer-group",
+        "g_lobby",
+        "--message",
+        "restarting",
+    ])
+    .command
+    {
+        Commands::Servers(ServersCommands::Restart(args)) => {
+            assert_eq!(args.id, "s1");
+            assert!(args.drain);
+            assert_eq!(args.countdown, 45);
+            assert_eq!(args.transfer_group.as_deref(), Some("g_lobby"));
+            assert_eq!(args.message.as_deref(), Some("restarting"));
+        }
+        _ => panic!("expected servers restart"),
+    }
+
+    // aecli plugins pin / scope / rollback / check-updates / audit
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "pin", "aero", "latest"]).command,
+        Commands::Plugins(PluginsCommands::Pin { .. })
+    ));
+    match Cli::parse_from([
+        "aecli",
+        "plugins",
+        "scope",
+        "signs",
+        "--mode",
+        "scoped",
+        "--group-types",
+        "LOBBY,HUB",
+        "--tags",
+        "eu",
+    ])
+    .command
+    {
+        Commands::Plugins(PluginsCommands::Scope(args)) => {
+            assert_eq!(args.id, "signs");
+            assert_eq!(args.mode, "scoped");
+            assert_eq!(args.group_types, vec!["LOBBY", "HUB"]);
+            assert_eq!(args.tags, vec!["eu"]);
+        }
+        _ => panic!("expected plugins scope"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "rollback", "aero", "--rollout"]).command,
+        Commands::Plugins(PluginsCommands::Rollback(_))
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "check-updates"]).command,
+        Commands::Plugins(PluginsCommands::CheckUpdates)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "plugins", "audit"]).command,
+        Commands::Plugins(PluginsCommands::Audit)
+    ));
+
+    // aecli backups download
+    match Cli::parse_from([
+        "aecli",
+        "backups",
+        "download",
+        "--server",
+        "s1",
+        "snap_1",
+        "-o",
+        "backup.tar.gz",
+    ])
+    .command
+    {
+        Commands::Backups(BackupsCommands::Download(args)) => {
+            assert_eq!(args.server, "s1");
+            assert_eq!(args.snapshot_id, "snap_1");
+            assert_eq!(args.output, std::path::PathBuf::from("backup.tar.gz"));
+        }
+        _ => panic!("expected backups download"),
+    }
+
+    // aecli update fleet flags
+    match Cli::parse_from(["aecli", "update", "--check-all", "--channel", "rc"]).command {
+        Commands::Update(args) => {
+            assert!(args.check_all);
+            assert_eq!(args.channel.as_deref(), Some("rc"));
+        }
+        _ => panic!("expected update --check-all"),
+    }
+    match Cli::parse_from([
+        "aecli",
+        "update",
+        "--all-nodes",
+        "--rolling",
+        "--drain",
+        "--channel",
+        "stable",
+    ])
+    .command
+    {
+        Commands::Update(args) => {
+            assert!(args.all_nodes);
+            assert!(args.rolling);
+            assert!(args.drain);
+        }
+        _ => panic!("expected update --all-nodes"),
+    }
+    match Cli::parse_from(["aecli", "update", "--panel", "--dry-run"]).command {
+        Commands::Update(args) => {
+            assert!(args.panel);
+        }
+        _ => panic!("expected update --panel"),
+    }
+
+    // aecli alerts
+    assert!(matches!(
+        Cli::parse_from(["aecli", "alerts", "list"]).command,
+        Commands::Alerts(AlertsCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "alerts", "test", "ch_1"]).command,
+        Commands::Alerts(AlertsCommands::Test { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "alerts", "deliveries", "--limit", "10"]).command,
+        Commands::Alerts(AlertsCommands::Deliveries { limit: 10 })
+    ));
+
+    // aecli schedules
+    assert!(matches!(
+        Cli::parse_from(["aecli", "schedules", "list"]).command,
+        Commands::Schedules(SchedulesCommands::List)
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "schedules", "run", "sch_1"]).command,
+        Commands::Schedules(SchedulesCommands::Run { .. })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["aecli", "schedules", "runs", "sch_1", "--limit", "15"]).command,
+        Commands::Schedules(SchedulesCommands::Runs { limit: 15, .. })
     ));
 }

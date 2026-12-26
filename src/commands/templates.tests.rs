@@ -637,3 +637,250 @@ async fn templates_list_paginated_forwards_query_params() {
     .unwrap();
     cleanup_config(config_path.as_path());
 }
+
+#[test]
+fn compute_local_diff_classifies_added_modified_removed_and_unchanged() {
+    use crate::types::{TemplateFileMeta, TemplateManifestResponse};
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("same.txt"), "hello").unwrap();
+    std::fs::write(dir.path().join("changed.txt"), "new-body").unwrap();
+    std::fs::write(dir.path().join("added.txt"), "brand-new").unwrap();
+    let same_hash = super::compute_file_sha256(&dir.path().join("same.txt")).unwrap();
+
+    let manifest = TemplateManifestResponse {
+        template_id: "tpl_1".to_string(),
+        template_name: "Lobby".to_string(),
+        version: Some("1.21.4".to_string()),
+        revision: 4,
+        files: vec![
+            TemplateFileMeta {
+                path: "same.txt".to_string(),
+                size: 5,
+                checksum: format!("sha256:{}", same_hash),
+                uploaded_at: String::new(),
+                is_directory: false,
+            },
+            TemplateFileMeta {
+                path: "changed.txt".to_string(),
+                size: 8,
+                checksum: "0000deadbeef".to_string(),
+                uploaded_at: String::new(),
+                is_directory: false,
+            },
+            TemplateFileMeta {
+                path: "removed.txt".to_string(),
+                size: 12,
+                checksum: "1111cafe".to_string(),
+                uploaded_at: String::new(),
+                is_directory: false,
+            },
+            TemplateFileMeta {
+                path: "plugins".to_string(),
+                size: 0,
+                checksum: String::new(),
+                uploaded_at: String::new(),
+                is_directory: true,
+            },
+        ],
+        total_size: 25,
+        checksum: None,
+        entry_point_jar: None,
+        generated_at: None,
+    };
+
+    let report = super::compute_local_diff(dir.path(), &manifest).unwrap();
+    assert_eq!(report.summary.added, 1);
+    assert_eq!(report.summary.modified, 1);
+    assert_eq!(report.summary.removed, 1);
+    assert_eq!(report.summary.unchanged, 1);
+    assert_eq!(report.added[0].path, "added.txt");
+    assert_eq!(report.modified[0].path, "changed.txt");
+    assert_eq!(report.removed[0].path, "removed.txt");
+}
+
+#[test]
+fn compute_fleet_drift_identifies_drifted_groups_and_stale_servers() {
+    use crate::types::{Server, ServerGroup, Template};
+
+    let tpl: Template = serde_json::from_value(serde_json::json!({
+        "id": "tpl_1",
+        "name": "Lobby Template",
+        "type": "lobby",
+        "revision": 5,
+        "fileCount": 10,
+        "totalSize": 1024,
+        "createdAt": "2026-05-01T10:00:00Z"
+    }))
+    .unwrap();
+    let groups: Vec<ServerGroup> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "grp_1",
+            "name": "Lobbies",
+            "type": "lobby",
+            "templateId": "tpl_1",
+            "status": "active",
+            "mode": "dynamic",
+            "servers": ["srv_1", "srv_2"],
+            "templateDeploy": { "templateId": "tpl_1", "revision": 4 },
+            "templateDrift": {
+                "detected": true,
+                "deployedRevision": 4,
+                "currentRevision": 5,
+                "staleServerCount": 1,
+                "rolloutActive": false
+            },
+            "createdAt": "2026-05-01T10:00:00Z"
+        },
+        {
+            "id": "grp_other",
+            "name": "Other",
+            "type": "game",
+            "templateId": "tpl_other",
+            "status": "active",
+            "mode": "dynamic",
+            "servers": [],
+            "createdAt": "2026-05-01T10:00:00Z"
+        }
+    ]))
+    .unwrap();
+    let servers: Vec<Server> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "srv_1",
+            "name": "Lobby-1",
+            "groupId": "grp_1",
+            "nodeId": "node_1",
+            "type": "paper",
+            "status": "running",
+            "templateId": "tpl_1",
+            "templateRevision": 5,
+            "createdAt": "2026-05-01T10:00:00Z"
+        },
+        {
+            "id": "srv_2",
+            "name": "Lobby-2",
+            "groupId": "grp_1",
+            "nodeId": "node_1",
+            "type": "paper",
+            "status": "running",
+            "templateId": "tpl_1",
+            "templateRevision": 4,
+            "createdAt": "2026-05-01T10:00:00Z"
+        }
+    ]))
+    .unwrap();
+
+    let report = super::compute_fleet_drift(&tpl, &groups, &servers);
+    assert!(report.has_drift);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.total_servers, 2);
+    assert_eq!(report.up_to_date_servers, 1);
+    assert_eq!(report.stale_servers.len(), 1);
+    assert_eq!(report.stale_servers[0].server_id, "srv_2");
+}
+
+#[tokio::test]
+async fn template_diff_local_and_fleet_modes_work_via_rest() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    let work = tempdir().unwrap();
+    let local_dir = work.path().join("tpl");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(local_dir.join("server.properties"), "motd=v2").unwrap();
+    std::fs::write(local_dir.join("added.txt"), "new").unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/templates/tpl_1/manifest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "templateId": "tpl_1",
+                "templateName": "Lobby",
+                "version": "1.21.4",
+                "revision": 3,
+                "files": [
+                    { "path": "server.properties", "size": 7, "checksum": "badhash" },
+                    { "path": "old.txt", "size": 3, "checksum": "aaa" }
+                ],
+                "totalSize": 10
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/templates/tpl_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "id": "tpl_1",
+                "name": "Lobby",
+                "type": "lobby",
+                "revision": 3,
+                "fileCount": 2,
+                "totalSize": 10,
+                "createdAt": "2026-05-01T10:00:00Z"
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/groups"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!([
+                {
+                    "id": "grp_1",
+                    "name": "Lobbies",
+                    "type": "lobby",
+                    "templateId": "tpl_1",
+                    "status": "active",
+                    "mode": "dynamic",
+                    "servers": ["srv_1"],
+                    "templateDrift": {
+                        "detected": true,
+                        "deployedRevision": 2,
+                        "currentRevision": 3,
+                        "staleServerCount": 1,
+                        "rolloutActive": false
+                    },
+                    "createdAt": "2026-05-01T10:00:00Z"
+                }
+            ]),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/servers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!([
+                {
+                    "id": "srv_1",
+                    "name": "Lobby-1",
+                    "groupId": "grp_1",
+                    "nodeId": "node_1",
+                    "type": "paper",
+                    "status": "running",
+                    "templateId": "tpl_1",
+                    "templateRevision": 2,
+                    "createdAt": "2026-05-01T10:00:00Z"
+                }
+            ]),
+        )))
+        .mount(&server)
+        .await;
+
+    let config_path = work.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_diff");
+
+    for ctx in [
+        test_context(server.uri(), config_path.clone()),
+        human_context(server.uri(), config_path.clone()),
+    ] {
+        super::diff(&ctx, "tpl_1", Some(local_dir.as_path()))
+            .await
+            .unwrap();
+        super::diff(&ctx, "tpl_1", None).await.unwrap();
+    }
+
+    cleanup_config(config_path.as_path());
+}

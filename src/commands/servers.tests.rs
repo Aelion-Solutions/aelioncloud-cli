@@ -916,3 +916,125 @@ async fn servers_list_forwards_pagination_params_and_validates_limit() {
     assert!(matches!(err, CliError::Config(_)));
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn server_stop_and_restart_graceful_drain_validation_and_rest() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/stop"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "gracefulDrain": true,
+            "countdownSeconds": 45,
+            "transferGroupId": "grp_lobby",
+            "message": "Server restarting"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(serde_json::json!({ "accepted": true }))),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/restart"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "gracefulDrain": true,
+            "countdownSeconds": 30
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(serde_json::json!({ "accepted": true }))),
+        )
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_drain_srv");
+
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+
+    // Reject --transfer-group without --drain
+    let err = super::stop_with_options(
+        &dry_ctx,
+        &crate::cli::ServerPowerDrainArgs {
+            id: "srv_1".to_string(),
+            drain: false,
+            countdown: 30,
+            transfer_group: Some("grp_lobby".to_string()),
+            message: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+
+    // Reject zero countdown with --drain
+    let err = super::restart_with_options(
+        &dry_ctx,
+        &crate::cli::ServerPowerDrainArgs {
+            id: "srv_1".to_string(),
+            drain: true,
+            countdown: 0,
+            transfer_group: None,
+            message: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+
+    // Dry-run with drain
+    super::stop_with_options(
+        &dry_ctx,
+        &crate::cli::ServerPowerDrainArgs {
+            id: "srv_1".to_string(),
+            drain: true,
+            countdown: 45,
+            transfer_group: Some("grp_lobby".to_string()),
+            message: Some("Server restarting".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Live calls (JSON + human)
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    super::stop_with_options(
+        &json_ctx,
+        &crate::cli::ServerPowerDrainArgs {
+            id: "srv_1".to_string(),
+            drain: true,
+            countdown: 45,
+            transfer_group: Some("grp_lobby".to_string()),
+            message: Some("Server restarting".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let human_ctx = crate::cli::CommandContext::new(crate::cli::GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(config_path.clone()),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    super::restart_with_options(
+        &human_ctx,
+        &crate::cli::ServerPowerDrainArgs {
+            id: "srv_1".to_string(),
+            drain: true,
+            countdown: 30,
+            transfer_group: None,
+            message: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    cleanup_config(config_path.as_path());
+}

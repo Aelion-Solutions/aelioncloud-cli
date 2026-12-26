@@ -1,17 +1,18 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs, PaginationArgs};
+use crate::cli::{CommandContext, NodeCreateArgs, NodeDrainArgs, NodeUpdateArgs, PaginationArgs};
 use crate::error::{CliError, Result};
 use crate::types::{
     CreateNodeRequest, CreateNodeResources, DaemonHealthResult, Node, NodeConnectionsStatus,
-    NodeRegistrationToken,
+    NodeDrainStatus, NodeRegistrationToken,
 };
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_bytes,
     format_date, format_status, print_dry_run, print_info, print_json, print_pagination_footer,
-    print_section, print_success,
+    print_section, print_success, print_warn,
 };
 use colored::Colorize;
 use prettytable::row;
+use std::time::{Duration, Instant};
 
 fn format_mb_resource(value: f64) -> String {
     if value.is_finite() && value >= 0.0 {
@@ -612,6 +613,269 @@ pub async fn connections(context: &CommandContext) -> Result<()> {
         table.add_row(row![entry.node_id, format_date(&entry.last_heartbeat)]);
     }
     table.printstd();
+    Ok(())
+}
+
+pub async fn cordon(context: &CommandContext, id: &str, reason: Option<String>) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    let trimmed_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let body = match &trimmed_reason {
+        Some(r) => serde_json::json!({ "reason": r }),
+        None => serde_json::json!({}),
+    };
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would cordon node {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.cordon",
+                "id": id,
+                "payload": body,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Cordoning node {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<serde_json::Value, _>(&format!("/api/nodes/{}/cordon", encoded_id), &body)
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+    } else {
+        print_success(&format!("Node {} cordoned (new placements blocked)", id));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_terminal_drain_phase(status: &NodeDrainStatus) -> bool {
+    let phase = status.phase.trim().to_ascii_lowercase();
+    matches!(
+        phase.as_str(),
+        "drained" | "completed" | "complete" | "blocked" | "failed" | "cancelled" | "idle"
+    ) || (!phase.is_empty()
+        && !matches!(
+            phase.as_str(),
+            "draining" | "evacuating" | "starting" | "pending"
+        )
+        && status.remaining_servers <= 0)
+}
+
+pub async fn drain(context: &CommandContext, args: &NodeDrainArgs) -> Result<()> {
+    drain_with_poll_interval(context, args, Duration::from_secs(2)).await
+}
+
+pub(crate) async fn drain_with_poll_interval(
+    context: &CommandContext,
+    args: &NodeDrainArgs,
+    poll_interval: Duration,
+) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    if args.timeout == 0 {
+        return Err(CliError::Config(
+            "--timeout must be at least 1 second".to_string(),
+        ));
+    }
+
+    let trimmed_reason = args
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let mut payload = serde_json::Map::new();
+    if let Some(reason) = &trimmed_reason {
+        payload.insert("reason".to_string(), serde_json::json!(reason));
+    }
+    payload.insert(
+        "stopStandalone".to_string(),
+        serde_json::json!(args.stop_standalone),
+    );
+    payload.insert(
+        "graceTimeoutSeconds".to_string(),
+        serde_json::json!(args.timeout),
+    );
+    let body = serde_json::Value::Object(payload);
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would drain node {}", args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.drain",
+                "id": args.id,
+                "watch": args.watch,
+                "payload": body,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Starting drain on node {}...", args.id),
+    );
+    let client = ApiClient::new(config);
+    let initial = client
+        .post::<NodeDrainStatus, _>(&format!("/api/nodes/{}/drain", encoded_id), &body)
+        .await;
+    spinner.finish_and_clear();
+    let mut status = initial?;
+
+    if args.watch && !is_terminal_drain_phase(&status) {
+        let deadline = Instant::now() + Duration::from_secs(args.timeout);
+        let watch_spinner = create_spinner(
+            context.spinner_enabled(),
+            format!(
+                "Draining node {} (phase: {}, remaining servers: {}, players: {})...",
+                args.id, status.phase, status.remaining_servers, status.remaining_players
+            ),
+        );
+        loop {
+            if Instant::now() >= deadline {
+                watch_spinner.finish_and_clear();
+                return Err(CliError::Api(format!(
+                    "Timed out after {}s waiting for node {} to finish draining (phase: {}, remaining servers: {})",
+                    args.timeout, args.id, status.phase, status.remaining_servers
+                )));
+            }
+            tokio::time::sleep(poll_interval).await;
+            let polled = client
+                .get::<NodeDrainStatus>(&format!("/api/nodes/{}/drain-status", encoded_id))
+                .await;
+            match polled {
+                Ok(next) => {
+                    status = next;
+                    watch_spinner.set_message(format!(
+                        "Draining node {} (phase: {}, remaining servers: {}, players: {})...",
+                        args.id, status.phase, status.remaining_servers, status.remaining_players
+                    ));
+                    if is_terminal_drain_phase(&status) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    watch_spinner.finish_and_clear();
+                    return Err(err);
+                }
+            }
+        }
+        watch_spinner.finish_and_clear();
+    }
+
+    if context.json_output() {
+        print_json(&status);
+        return Ok(());
+    }
+
+    render_drain_status(&args.id, &status);
+    Ok(())
+}
+
+fn render_drain_status(node_id: &str, status: &NodeDrainStatus) {
+    let phase = if status.phase.is_empty() {
+        "draining"
+    } else {
+        status.phase.as_str()
+    };
+    let label = if status.node_name.is_empty() {
+        node_id
+    } else {
+        status.node_name.as_str()
+    };
+    if phase.eq_ignore_ascii_case("failed") {
+        print_warn(&format!(
+            "Node '{}' drain failed: {}",
+            label,
+            status.error.as_deref().unwrap_or("unknown error")
+        ));
+    } else if !status.blocking_standalone.is_empty() {
+        print_warn(&format!(
+            "Node '{}' drain phase: {} ({} remaining server(s), {} player(s), {} blocking standalone)",
+            label,
+            phase,
+            status.remaining_servers,
+            status.remaining_players,
+            status.blocking_standalone.len()
+        ));
+        let mut table = create_table();
+        table.set_titles(row![
+            "Standalone Server ID".cyan(),
+            "Name".cyan(),
+            "Status".cyan(),
+            "Players".cyan(),
+        ]);
+        for srv in &status.blocking_standalone {
+            table.add_row(row![
+                srv.server_id.bright_black(),
+                srv.server_name,
+                format_status(&srv.status),
+                srv.current_players.to_string(),
+            ]);
+        }
+        table.printstd();
+    } else {
+        print_success(&format!(
+            "Node '{}' drain phase: {} ({} remaining server(s), {} player(s))",
+            label, phase, status.remaining_servers, status.remaining_players
+        ));
+    }
+}
+
+pub async fn undrain(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would undrain node {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "nodes.undrain",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Undraining node {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<serde_json::Value, _>(
+            &format!("/api/nodes/{}/drain/stop", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+    } else {
+        print_success(&format!(
+            "Node {} undrained and returned to active scheduling",
+            id
+        ));
+    }
     Ok(())
 }
 

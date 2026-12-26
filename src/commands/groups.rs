@@ -218,6 +218,8 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
         cooldown_period: Some(args.cooldown),
         scale_up_increment: Some(1),
         scale_down_increment: Some(1),
+        heal_circuit_open: false,
+        capacity_drain: None,
     };
 
     let mut server_config = serde_json::Map::new();
@@ -742,6 +744,178 @@ pub async fn delete(context: &CommandContext, id: &str, force: bool) -> Result<(
         print_json(&serde_json::json!({ "status": "ok", "action": "delete", "id": id }));
     } else {
         print_success(&format!("Server group {} deleted", id));
+    }
+    Ok(())
+}
+
+pub async fn drain(context: &CommandContext, id: &str, kick_message: Option<String>) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    let trimmed_msg = kick_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let body = match &trimmed_msg {
+        Some(msg) => serde_json::json!({ "kickMessage": msg }),
+        None => serde_json::json!({}),
+    };
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would start capacity drain for server group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.drain",
+                "id": id,
+                "payload": body,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Starting capacity drain for group {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<ServerGroup, _>(&format!("/api/groups/{}/drain-capacity", encoded_id), &body)
+        .await;
+    spinner.finish_and_clear();
+    let group = result?;
+
+    if context.json_output() {
+        print_json(&group);
+    } else {
+        print_success(&format!(
+            "Capacity drain started for server group '{}'",
+            group.name
+        ));
+    }
+    Ok(())
+}
+
+pub async fn drain_cancel(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would cancel capacity drain for server group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.drain-cancel",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Cancelling capacity drain for group {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<ServerGroup, _>(
+            &format!("/api/groups/{}/drain-capacity/cancel", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let group = result?;
+
+    if context.json_output() {
+        print_json(&group);
+    } else {
+        print_success(&format!(
+            "Capacity drain cancelled for server group '{}'",
+            group.name
+        ));
+    }
+    Ok(())
+}
+
+pub async fn rollout_cancel(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would cancel template rollout for server group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.rollout-cancel",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Cancelling template rollout for group {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<ServerGroup, _>(
+            &format!("/api/groups/{}/template-rollout/cancel", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let group = result?;
+
+    if context.json_output() {
+        print_json(&group);
+    } else {
+        print_success(&format!(
+            "Template rollout cancelled for server group '{}'",
+            group.name
+        ));
+    }
+    Ok(())
+}
+
+pub async fn heal_reset(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would reset heal circuit breaker for server group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.heal-reset",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Resetting heal circuit breaker for group {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<ServerGroup, _>(
+            &format!("/api/groups/{}/heal-circuit/reset", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let group = result?;
+
+    if context.json_output() {
+        print_json(&group);
+    } else {
+        print_success(&format!(
+            "Heal circuit breaker reset for server group '{}'",
+            group.name
+        ));
     }
     Ok(())
 }

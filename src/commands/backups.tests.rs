@@ -657,3 +657,86 @@ async fn panel_export_streaming_handles_raw_json_all_types_errors_limits_and_uns
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn backup_download_streams_atomically_and_supports_dry_run() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/servers/srv_1/backups/snap_1/download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/gzip")
+                .set_body_bytes(b"fake-tar-gz-payload".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_dl");
+
+    let out_file = temp_dir.path().join("snap_1.tar.gz");
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+    super::download(
+        &dry_ctx,
+        &crate::cli::BackupDownloadArgs {
+            server: "srv_1".to_string(),
+            snapshot_id: "snap_1".to_string(),
+            output: out_file.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!out_file.exists());
+
+    // Directory path rejected
+    let dir_err = super::download(
+        &dry_ctx,
+        &crate::cli::BackupDownloadArgs {
+            server: "srv_1".to_string(),
+            snapshot_id: "snap_1".to_string(),
+            output: temp_dir.path().to_path_buf(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(dir_err, crate::error::CliError::Config(_)));
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    super::download(
+        &json_ctx,
+        &crate::cli::BackupDownloadArgs {
+            server: "srv_1".to_string(),
+            snapshot_id: "snap_1".to_string(),
+            output: out_file.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&out_file).unwrap(), b"fake-tar-gz-payload");
+
+    let human_out = temp_dir.path().join("snap_1_human.tar.gz");
+    let human_ctx = crate::cli::CommandContext::new(crate::cli::GlobalArgs {
+        host: Some(server.uri()),
+        config: Some(config_path.clone()),
+        json: false,
+        quiet: true,
+        no_color: true,
+        ..Default::default()
+    });
+    super::download(
+        &human_ctx,
+        &crate::cli::BackupDownloadArgs {
+            server: "srv_1".to_string(),
+            snapshot_id: "snap_1".to_string(),
+            output: human_out.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&human_out).unwrap(), b"fake-tar-gz-payload");
+
+    cleanup_config(config_path.as_path());
+}

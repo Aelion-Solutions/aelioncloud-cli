@@ -1,16 +1,18 @@
 use crate::api::ApiClient;
 use crate::cli::{
     CommandContext, CustomPluginAddArgs, CustomPluginProvider, CustomPluginUpdateArgs,
+    PluginRollbackArgs, PluginScopeArgs,
 };
 use crate::error::{CliError, Result};
 use crate::types::{
     AelionPluginsResponse, CustomPluginInstallResponse, CustomPluginPrefetchResponse,
     CustomPluginSource, CustomPluginSourceResponse, CustomPluginSourceUpsertRequest,
-    CustomPluginSourcesResponse, PluginPrefetchResponse,
+    CustomPluginSourcesResponse, PluginInventoryResponse, PluginPinRequest, PluginPrefetchResponse,
+    PluginRollbackRequest, PluginScope,
 };
 use crate::utils::{
-    confirm_destructive, create_spinner, create_table, print_dry_run, print_info, print_json,
-    print_section, print_success, truncate,
+    confirm_destructive, create_spinner, create_table, format_bytes, print_dry_run, print_info,
+    print_json, print_section, print_success, print_warn, truncate,
 };
 use colored::Colorize;
 use prettytable::row;
@@ -840,6 +842,340 @@ pub async fn custom_install(
         print_info(&format!(
             "Skipped {} on {} (not applicable or already up to date)",
             result.source_id, result.server_id
+        ));
+    }
+    Ok(())
+}
+
+pub async fn pin(context: &CommandContext, id: &str, version: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Config(
+            "Version cannot be empty (pass 'latest' to unpin)".to_string(),
+        ));
+    }
+    let effective_version = if trimmed.eq_ignore_ascii_case("latest") {
+        String::new()
+    } else {
+        trimmed.to_string()
+    };
+    let req = PluginPinRequest {
+        version: effective_version.clone(),
+    };
+
+    if context.dry_run() {
+        let action_desc = if effective_version.is_empty() {
+            format!("Would unpin plugin '{}' to track latest", id)
+        } else {
+            format!("Would pin plugin '{}' to version {}", id, effective_version)
+        };
+        print_dry_run(
+            context,
+            &action_desc,
+            &json!({
+                "dryRun": true,
+                "command": "plugins.pin",
+                "packageId": id,
+                "payload": req,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating version pin for plugin {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result: Result<Value> = client
+        .put(&format!("/api/plugins/aelion/{}/pin", encoded_id), &req)
+        .await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+    } else if effective_version.is_empty() {
+        print_success(&format!("Plugin '{}' unpinned (tracking latest)", id));
+    } else {
+        print_success(&format!(
+            "Plugin '{}' pinned to version {}",
+            id, effective_version
+        ));
+    }
+    Ok(())
+}
+
+fn clean_list(items: &[String], uppercase: bool) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| {
+            let t = s.trim();
+            if uppercase {
+                t.to_ascii_uppercase()
+            } else {
+                t.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub async fn scope(context: &CommandContext, args: &PluginScopeArgs) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    let mode = args.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "global" | "scoped" | "manual") {
+        return Err(CliError::Config(
+            "--mode must be one of: global, scoped, manual".to_string(),
+        ));
+    }
+
+    let payload = PluginScope {
+        mode: mode.clone(),
+        group_types: clean_list(&args.group_types, true),
+        group_ids: clean_list(&args.group_ids, false),
+        tags: clean_list(&args.tags, false),
+        server_ids: clean_list(&args.server_ids, false),
+        exclude_group_ids: clean_list(&args.exclude_group_ids, false),
+        exclude_tags: clean_list(&args.exclude_tags, false),
+    };
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!(
+                "Would set scope for plugin '{}' to mode '{}'",
+                args.id, mode
+            ),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.scope",
+                "packageId": args.id,
+                "payload": payload,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating scope for plugin {}...", args.id),
+    );
+    let client = ApiClient::new(config);
+    let result: Result<Value> = client
+        .put(
+            &format!("/api/plugins/aelion/{}/scope", encoded_id),
+            &payload,
+        )
+        .await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+    } else {
+        print_success(&format!(
+            "Updated scope for plugin '{}' (mode: {})",
+            args.id, mode
+        ));
+    }
+    Ok(())
+}
+
+pub async fn rollback(context: &CommandContext, args: &PluginRollbackArgs) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    let target_version = args
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let req = PluginRollbackRequest {
+        target_version: target_version.clone(),
+        rollout_affected_groups: args.rollout,
+    };
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would roll back plugin '{}'", args.id),
+            &json!({
+                "dryRun": true,
+                "command": "plugins.rollback",
+                "id": args.id,
+                "payload": req,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Rolling back plugin {}...", args.id),
+    );
+    let client = ApiClient::new(config);
+    let result: Result<Value> = client
+        .post(&format!("/api/plugins/{}/rollback", encoded_id), &req)
+        .await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+    } else {
+        let rolled_ver = res
+            .get("version")
+            .or_else(|| res.get("targetVersion"))
+            .and_then(|v| v.as_str())
+            .or(target_version.as_deref())
+            .unwrap_or("previous cached version");
+        let rollout_note = if args.rollout {
+            " (gradual rollout requested for affected groups)"
+        } else {
+            ""
+        };
+        print_success(&format!(
+            "Rolled back plugin '{}' to {}{}",
+            args.id, rolled_ver, rollout_note
+        ));
+    }
+    Ok(())
+}
+
+pub async fn check_updates(context: &CommandContext) -> Result<()> {
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            "Would check for plugin updates across built-in and custom sources",
+            &json!({
+                "dryRun": true,
+                "command": "plugins.check-updates",
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        "Checking upstream plugin releases...",
+    );
+    let client = ApiClient::new(config);
+    let result: Result<Value> = client.post("/api/plugins/check-updates", &json!({})).await;
+    spinner.finish_and_clear();
+    let res = result?;
+
+    if context.json_output() {
+        print_json(&res);
+        return Ok(());
+    }
+
+    let updates_available = res
+        .get("updatesAvailable")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            res.get("results").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter(|item| {
+                        item.get("updateAvailable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    })
+                    .count() as u64
+            })
+        });
+
+    if let Some(count) = updates_available {
+        print_success(&format!(
+            "Plugin update check complete ({} update(s) available)",
+            count
+        ));
+    } else {
+        print_success("Plugin update check complete");
+    }
+    Ok(())
+}
+
+pub async fn audit(context: &CommandContext) -> Result<()> {
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        "Auditing installed plugin JARs across fleet...",
+    );
+    let client = ApiClient::new(config);
+    let result: Result<PluginInventoryResponse> = client.get("/api/plugins/inventory").await;
+    spinner.finish_and_clear();
+    let inventory = result?;
+
+    if context.json_output() {
+        print_json(&inventory);
+        return Ok(());
+    }
+
+    let total_plugins: usize = inventory.servers.iter().map(|s| s.plugins.len()).sum();
+    if inventory.servers.is_empty() || total_plugins == 0 {
+        print_info("No installed plugin JARs reported across the fleet");
+        return Ok(());
+    }
+
+    let drifted_count: usize = inventory
+        .servers
+        .iter()
+        .flat_map(|s| s.plugins.iter())
+        .filter(|p| p.drifted)
+        .count();
+
+    print_section(&format!(
+        "Plugin Inventory Audit ({} servers, {} JARs, {} drifted)",
+        inventory.servers.len(),
+        total_plugins,
+        drifted_count
+    ));
+
+    let mut table = create_table();
+    table.set_titles(row![
+        "Server".cyan(),
+        "Node".cyan(),
+        "Plugin".cyan(),
+        "Version".cyan(),
+        "Expected".cyan(),
+        "Status".cyan(),
+        "Size".cyan(),
+    ]);
+
+    for server in &inventory.servers {
+        let srv_label = if server.server_name.is_empty() {
+            server.server_id.as_str()
+        } else {
+            server.server_name.as_str()
+        };
+        for plugin in &server.plugins {
+            let name = plugin.name.as_deref().unwrap_or(&plugin.filename);
+            let status_cell = if plugin.drifted {
+                "DRIFT".yellow().bold().to_string()
+            } else {
+                "OK".green().to_string()
+            };
+            table.add_row(row![
+                srv_label,
+                server.node_id.bright_black(),
+                truncate(name, 30),
+                plugin.version.as_deref().unwrap_or("-"),
+                plugin.expected_version.as_deref().unwrap_or("-"),
+                status_cell,
+                format_bytes(plugin.size_bytes),
+            ]);
+        }
+    }
+    table.printstd();
+    if drifted_count > 0 {
+        print_warn(&format!(
+            "{} plugin installation(s) have version drift across the fleet",
+            drifted_count
         ));
     }
     Ok(())

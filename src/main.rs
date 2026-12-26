@@ -11,11 +11,12 @@ mod utils;
 
 use clap::Parser;
 use cli::{
-    AeroCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli, CommandContext, Commands,
-    ConsoleCommands, ContextCommands, CustomPluginsCommands, FilesCommands, GroupsCommands,
-    LogsCommands, MaintenanceCommands, NodesCommands, PluginCacheCommands, PluginsCommands,
-    ProxyChildrenCommands, ServersCommands, SessionsCommands, SettingsCommands, SetupCommands,
-    TemplatesCommands, UsersCommands,
+    AeroCommands, AlertsCommands, ApiKeyCommands, AuditCommands, BackupsCommands, Cli,
+    CommandContext, Commands, ConsoleCommands, ContextCommands, CustomPluginsCommands,
+    FilesCommands, GroupsCommands, LogsCommands, MaintenanceCommands, NodesCommands,
+    PluginCacheCommands, PluginsCommands, ProxyChildrenCommands, SchedulesCommands,
+    ServersCommands, SessionsCommands, SettingsCommands, SetupCommands, TemplatesCommands,
+    UsersCommands,
 };
 use commands::*;
 use error::{CliError, Result};
@@ -88,8 +89,8 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ServersCommands::List(args) => servers::list_filtered(context, &args).await,
             ServersCommands::Get { id } => servers::get(context, &id).await,
             ServersCommands::Start { id } => servers::start(context, &id).await,
-            ServersCommands::Stop { id } => servers::stop(context, &id).await,
-            ServersCommands::Restart { id } => servers::restart(context, &id).await,
+            ServersCommands::Stop(args) => servers::stop_with_options(context, &args).await,
+            ServersCommands::Restart(args) => servers::restart_with_options(context, &args).await,
             ServersCommands::Kill { id } => servers::kill(context, &id).await,
             ServersCommands::Command { id, command } => {
                 servers::command(context, &id, &command).await
@@ -136,6 +137,9 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             TemplatesCommands::Sync { id, all, nodes } => {
                 templates::sync(context, &id, all, &nodes).await
             }
+            TemplatesCommands::Diff { id, dir } => {
+                templates::diff(context, &id, dir.as_deref()).await
+            }
         },
         Commands::Groups(cmd) => match cmd {
             GroupsCommands::List(pagination) => groups::list_paginated(context, &pagination).await,
@@ -144,6 +148,12 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             GroupsCommands::Update(args) => groups::update(context, &args).await,
             GroupsCommands::Scale(args) => groups::scale(context, &args).await,
             GroupsCommands::Rollout(args) => groups::rollout(context, &args).await,
+            GroupsCommands::RolloutCancel { id } => groups::rollout_cancel(context, &id).await,
+            GroupsCommands::Drain { id, kick_message } => {
+                groups::drain(context, &id, kick_message).await
+            }
+            GroupsCommands::DrainCancel { id } => groups::drain_cancel(context, &id).await,
+            GroupsCommands::HealReset { id } => groups::heal_reset(context, &id).await,
             GroupsCommands::Delete { id, force } => groups::delete(context, &id, force).await,
         },
         Commands::Files(cmd) => match cmd {
@@ -176,6 +186,11 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
         Commands::Plugins(cmd) => match cmd {
             PluginsCommands::List => plugins::list(context).await,
             PluginsCommands::Prefetch { package } => plugins::prefetch(context, &package).await,
+            PluginsCommands::Pin { id, version } => plugins::pin(context, &id, &version).await,
+            PluginsCommands::Scope(args) => plugins::scope(context, &args).await,
+            PluginsCommands::Rollback(args) => plugins::rollback(context, &args).await,
+            PluginsCommands::CheckUpdates => plugins::check_updates(context).await,
+            PluginsCommands::Audit => plugins::audit(context).await,
             PluginsCommands::Cache(sub) => match sub {
                 PluginCacheCommands::Delete { package, version } => {
                     plugins::cache_delete(context, &package, &version).await
@@ -225,6 +240,9 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             NodesCommands::Create(args) => nodes::create(context, &args).await,
             NodesCommands::Update(args) => nodes::update(context, &args).await,
             NodesCommands::Delete { id, force } => nodes::delete(context, &id, force).await,
+            NodesCommands::Cordon { id, reason } => nodes::cordon(context, &id, reason).await,
+            NodesCommands::Drain(args) => nodes::drain(context, &args).await,
+            NodesCommands::Undrain { id } => nodes::undrain(context, &id).await,
             NodesCommands::Token { id } => nodes::token(context, &id).await,
             NodesCommands::Health { id, deep } => nodes::health(context, &id, deep).await,
             NodesCommands::Connections => nodes::connections(context).await,
@@ -247,6 +265,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             BackupsCommands::List { server } => backups::list(context, &server).await,
             BackupsCommands::Create(args) => backups::create(context, &args).await,
             BackupsCommands::Restore(args) => backups::restore(context, &args).await,
+            BackupsCommands::Download(args) => backups::download(context, &args).await,
             BackupsCommands::Delete {
                 server,
                 snapshot_id,
@@ -277,6 +296,22 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
                 maintenance::jobs_paginated(context, &pagination).await
             }
             MaintenanceCommands::Cleanup { force } => maintenance::cleanup(context, force).await,
+        },
+        Commands::Top(args) => top::run(context, &args).await,
+        Commands::Deploy(args) => deploy::run(context, &args).await,
+        Commands::Alerts(cmd) => match cmd {
+            AlertsCommands::List => alerts::list(context).await,
+            AlertsCommands::Create(args) => alerts::create(context, &args).await,
+            AlertsCommands::Delete { id, force } => alerts::delete(context, &id, force).await,
+            AlertsCommands::Test { id } => alerts::test_channel(context, &id).await,
+            AlertsCommands::Deliveries { limit } => alerts::deliveries(context, limit).await,
+        },
+        Commands::Schedules(cmd) => match cmd {
+            SchedulesCommands::List => schedules::list(context).await,
+            SchedulesCommands::Create(args) => schedules::create(context, &args).await,
+            SchedulesCommands::Delete { id, force } => schedules::delete(context, &id, force).await,
+            SchedulesCommands::Run { id } => schedules::run_now(context, &id).await,
+            SchedulesCommands::Runs { id, limit } => schedules::runs(context, &id, limit).await,
         },
         Commands::Status => system::status(context).await,
         Commands::Health => system::health(context).await,
@@ -469,6 +504,7 @@ mod tests {
             vec!["aecli", "templates", "upload-zip", "tpl_1", "bundle.zip"],
             vec!["aecli", "templates", "entrypoint", "tpl_1", "server.jar"],
             vec!["aecli", "templates", "sync", "tpl_1", "--all"],
+            vec!["aecli", "templates", "diff", "tpl_1"],
             vec!["aecli", "groups", "list"],
             vec!["aecli", "groups", "get", "grp_1"],
             vec![
@@ -485,6 +521,10 @@ mod tests {
                 "aecli", "groups", "scale", "grp_1", "--min", "1", "--max", "2",
             ],
             vec!["aecli", "groups", "rollout", "grp_1"],
+            vec!["aecli", "groups", "rollout-cancel", "grp_1"],
+            vec!["aecli", "groups", "drain", "grp_1"],
+            vec!["aecli", "groups", "drain-cancel", "grp_1"],
+            vec!["aecli", "groups", "heal-reset", "grp_1"],
             vec!["aecli", "groups", "delete", "grp_1", "--force"],
             vec!["aecli", "files", "list", "--server", "srv_1"],
             vec![
@@ -520,6 +560,20 @@ mod tests {
             vec!["aecli", "files", "mkdir", "--server", "srv_1", "plugins"],
             vec!["aecli", "plugins", "list"],
             vec!["aecli", "plugins", "prefetch", "aero"],
+            vec!["aecli", "plugins", "pin", "aero", "v1.2.3"],
+            vec![
+                "aecli",
+                "plugins",
+                "scope",
+                "signs",
+                "--mode",
+                "scoped",
+                "--group-types",
+                "LOBBY",
+            ],
+            vec!["aecli", "plugins", "rollback", "aero"],
+            vec!["aecli", "plugins", "check-updates"],
+            vec!["aecli", "plugins", "audit"],
             vec!["aecli", "plugins", "cache", "delete", "aero", "v1.0.0"],
             vec!["aecli", "plugins", "cache", "clear", "aero"],
             vec!["aecli", "plugins", "custom", "list"],
@@ -569,6 +623,9 @@ mod tests {
             ],
             vec!["aecli", "nodes", "update", "node_1", "--name", "n2"],
             vec!["aecli", "nodes", "delete", "node_1", "--force"],
+            vec!["aecli", "nodes", "cordon", "node_1"],
+            vec!["aecli", "nodes", "drain", "node_1"],
+            vec!["aecli", "nodes", "undrain", "node_1"],
             vec!["aecli", "nodes", "token", "node_1"],
             vec!["aecli", "nodes", "health", "node_1"],
             vec!["aecli", "nodes", "connections"],
@@ -584,7 +641,53 @@ mod tests {
             vec![
                 "aecli", "backups", "delete", "--server", "srv_1", "snap_1", "--force",
             ],
+            vec![
+                "aecli",
+                "backups",
+                "download",
+                "--server",
+                "srv_1",
+                "snap_1",
+                "-o",
+                "out.tar.gz",
+            ],
             vec!["aecli", "backups", "panel-export"],
+            vec!["aecli", "top", "--once"],
+            vec!["aecli", "deploy", "grp_1", "--dir", "."],
+            vec!["aecli", "alerts", "list"],
+            vec![
+                "aecli",
+                "alerts",
+                "create",
+                "--name",
+                "ops",
+                "--type",
+                "discord",
+                "--url",
+                "https://discord.com/api/webhooks/1/tok",
+                "--event",
+                "node.offline",
+            ],
+            vec!["aecli", "alerts", "delete", "ch_1", "--force"],
+            vec!["aecli", "alerts", "test", "ch_1"],
+            vec!["aecli", "alerts", "deliveries"],
+            vec!["aecli", "schedules", "list"],
+            vec![
+                "aecli",
+                "schedules",
+                "create",
+                "--name",
+                "nightly",
+                "--cron",
+                "0 4 * * *",
+                "--target-type",
+                "fleet",
+                "--action",
+                "plugin_update_check",
+            ],
+            vec!["aecli", "schedules", "delete", "sch_1", "--force"],
+            vec!["aecli", "schedules", "run", "sch_1"],
+            vec!["aecli", "schedules", "runs", "sch_1"],
             vec!["aecli", "console", "attach", "srv_1"],
             vec!["aecli", "logs", "server", "srv_1"],
             vec!["aecli", "logs", "system"],

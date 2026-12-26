@@ -1,5 +1,5 @@
-use crate::api::{ApiClient, MAX_PANEL_EXPORT_BYTES};
-use crate::cli::{BackupCreateArgs, BackupRestoreArgs, CommandContext};
+use crate::api::{ApiClient, DEFAULT_MAX_DOWNLOAD_BYTES, MAX_PANEL_EXPORT_BYTES};
+use crate::cli::{BackupCreateArgs, BackupDownloadArgs, BackupRestoreArgs, CommandContext};
 use crate::error::{CliError, Result};
 use crate::types::ServerBackup;
 use crate::utils::{
@@ -480,6 +480,78 @@ pub async fn restore(context: &CommandContext, args: &BackupRestoreArgs) -> Resu
         print_success(&format!(
             "Snapshot {} restored onto server {}",
             args.snapshot_id, args.server
+        ));
+    }
+    Ok(())
+}
+
+pub async fn download(context: &CommandContext, args: &BackupDownloadArgs) -> Result<()> {
+    download_with_limit(context, args, DEFAULT_MAX_DOWNLOAD_BYTES).await
+}
+
+pub(crate) async fn download_with_limit(
+    context: &CommandContext,
+    args: &BackupDownloadArgs,
+    max_bytes: u64,
+) -> Result<()> {
+    let encoded_server = ApiClient::encode_path_segment(&args.server)?;
+    let encoded_snapshot = ApiClient::encode_path_segment(&args.snapshot_id)?;
+    validate_export_destination(&args.output)?;
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!(
+                "Would download snapshot {} from server {} to {}",
+                args.snapshot_id,
+                args.server,
+                args.output.display()
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "backups.download",
+                "serverId": args.server,
+                "snapshotId": args.snapshot_id,
+                "output": args.output.display().to_string(),
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!(
+            "Downloading snapshot {} from server {}...",
+            args.snapshot_id, args.server
+        ),
+    );
+    let client = ApiClient::new(config);
+    let endpoint = format!(
+        "/api/servers/{}/backups/{}/download",
+        encoded_server, encoded_snapshot
+    );
+    let result = client
+        .download_to_path(&endpoint, &args.output, max_bytes)
+        .await;
+    spinner.finish_and_clear();
+    let bytes = result?;
+
+    if context.json_output() {
+        print_json(&serde_json::json!({
+            "status": "ok",
+            "action": "download",
+            "serverId": args.server,
+            "snapshotId": args.snapshot_id,
+            "output": args.output.display().to_string(),
+            "bytes": bytes,
+        }));
+    } else {
+        print_success(&format!(
+            "Downloaded snapshot {} ({}) to {}",
+            args.snapshot_id,
+            format_bytes(bytes as i64),
+            args.output.display()
         ));
     }
     Ok(())

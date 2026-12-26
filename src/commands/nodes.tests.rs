@@ -699,3 +699,165 @@ async fn nodes_list_paginated_forwards_query_params_and_renders_footer() {
     .unwrap();
     cleanup_config(config_path.as_path());
 }
+
+#[test]
+fn is_terminal_drain_phase_recognizes_terminal_and_active_states() {
+    use crate::types::NodeDrainStatus;
+    let active = NodeDrainStatus {
+        phase: "evacuating".to_string(),
+        remaining_servers: 2,
+        ..Default::default()
+    };
+    assert!(!super::is_terminal_drain_phase(&active));
+
+    for done_phase in [
+        "drained",
+        "completed",
+        "blocked",
+        "failed",
+        "cancelled",
+        "idle",
+    ] {
+        let s = NodeDrainStatus {
+            phase: done_phase.to_string(),
+            remaining_servers: 0,
+            ..Default::default()
+        };
+        assert!(super::is_terminal_drain_phase(&s));
+    }
+}
+
+#[tokio::test]
+async fn node_cordon_drain_watch_and_undrain_work_end_to_end() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/cordon"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(serde_json::json!({ "isDraining": true }))),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/drain"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "nodeId": "node_1",
+                "nodeName": "Node Alpha",
+                "isDraining": true,
+                "phase": "evacuating",
+                "remainingServers": 1,
+                "remainingPlayers": 4,
+                "blockingStandalone": []
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/node_1/drain-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "nodeId": "node_1",
+                "nodeName": "Node Alpha",
+                "isDraining": true,
+                "phase": "blocked",
+                "remainingServers": 1,
+                "remainingPlayers": 0,
+                "blockingStandalone": [
+                    { "serverId": "srv_s1", "serverName": "Survival", "status": "running", "currentPlayers": 0 }
+                ]
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/drain/stop"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(serde_json::json!({ "isDraining": false }))),
+        )
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_drain");
+
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+    super::cordon(&dry_ctx, "node_1", Some("kernel patch".to_string()))
+        .await
+        .unwrap();
+    super::drain_with_poll_interval(
+        &dry_ctx,
+        &crate::cli::NodeDrainArgs {
+            id: "node_1".to_string(),
+            reason: Some("maintenance".to_string()),
+            stop_standalone: true,
+            watch: true,
+            timeout: 300,
+        },
+        std::time::Duration::from_millis(5),
+    )
+    .await
+    .unwrap();
+    super::undrain(&dry_ctx, "node_1").await.unwrap();
+
+    // Zero timeout rejected
+    let bad = super::drain_with_poll_interval(
+        &dry_ctx,
+        &crate::cli::NodeDrainArgs {
+            id: "node_1".to_string(),
+            reason: None,
+            stop_standalone: false,
+            watch: false,
+            timeout: 0,
+        },
+        std::time::Duration::from_millis(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad, crate::error::CliError::Config(_)));
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    super::cordon(&json_ctx, "node_1", Some("maintenance".to_string()))
+        .await
+        .unwrap();
+    super::drain_with_poll_interval(
+        &json_ctx,
+        &crate::cli::NodeDrainArgs {
+            id: "node_1".to_string(),
+            reason: Some("maintenance".to_string()),
+            stop_standalone: false,
+            watch: true,
+            timeout: 10,
+        },
+        std::time::Duration::from_millis(5),
+    )
+    .await
+    .unwrap();
+    super::undrain(&json_ctx, "node_1").await.unwrap();
+
+    let hctx = human_context(server.uri(), config_path.clone());
+    super::cordon(&hctx, "node_1", None).await.unwrap();
+    super::drain_with_poll_interval(
+        &hctx,
+        &crate::cli::NodeDrainArgs {
+            id: "node_1".to_string(),
+            reason: None,
+            stop_standalone: false,
+            watch: true,
+            timeout: 10,
+        },
+        std::time::Duration::from_millis(5),
+    )
+    .await
+    .unwrap();
+    super::undrain(&hctx, "node_1").await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}

@@ -1,15 +1,24 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, PaginationArgs, TemplateCreateArgs};
+use crate::commands::ignore::collect_local_files;
 use crate::error::{CliError, Result};
-use crate::types::{Template, TemplateFilesResult, TemplateSyncResult};
+use crate::types::{
+    Server, ServerGroup, Template, TemplateFilesResult, TemplateManifestResponse,
+    TemplateSyncResult,
+};
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_bytes,
     format_date, format_status, print_dry_run, print_info, print_json, print_pagination_footer,
-    print_section, print_success, truncate,
+    print_section, print_success, print_warn, truncate,
 };
 use colored::Colorize;
 use prettytable::row;
 use reqwest::multipart::{Form, Part};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 #[cfg(test)]
@@ -527,6 +536,474 @@ pub async fn sync(context: &CommandContext, id: &str, all: bool, nodes: &[String
         "Template {} sync queued (Job ID: {})",
         id, sync_result.job_id
     ));
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalFileDiffEntry {
+    pub path: String,
+    pub local_size: Option<u64>,
+    pub remote_size: Option<i64>,
+    pub local_sha256: Option<String>,
+    pub remote_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDiffSummary {
+    pub added: usize,
+    pub modified: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalTemplateDiffReport {
+    pub mode: &'static str,
+    pub template_id: String,
+    pub template_name: String,
+    pub revision: i64,
+    pub dir: String,
+    pub summary: LocalDiffSummary,
+    pub added: Vec<LocalFileDiffEntry>,
+    pub modified: Vec<LocalFileDiffEntry>,
+    pub removed: Vec<LocalFileDiffEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FleetGroupDriftEntry {
+    pub group_id: String,
+    pub group_name: String,
+    pub deployed_revision: Option<i64>,
+    pub target_revision: i64,
+    pub stale_server_count: i64,
+    pub rollout_active: bool,
+    pub rollout_mode: Option<String>,
+    pub drifted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FleetStaleServerEntry {
+    pub server_id: String,
+    pub server_name: String,
+    pub group_id: Option<String>,
+    pub node_id: Option<String>,
+    pub status: String,
+    pub server_revision: Option<i64>,
+    pub target_revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FleetTemplateDriftReport {
+    pub mode: &'static str,
+    pub template_id: String,
+    pub template_name: String,
+    pub template_revision: i64,
+    pub groups: Vec<FleetGroupDriftEntry>,
+    pub stale_servers: Vec<FleetStaleServerEntry>,
+    pub up_to_date_servers: usize,
+    pub total_servers: usize,
+    pub has_drift: bool,
+}
+
+pub(crate) fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn normalize_checksum(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn compute_local_diff(
+    dir: &Path,
+    manifest: &TemplateManifestResponse,
+) -> Result<LocalTemplateDiffReport> {
+    let local_entries = collect_local_files(dir)?;
+    let mut local_map: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for entry in local_entries {
+        let hash = compute_file_sha256(&entry.full_path)?;
+        local_map.insert(entry.rel_path, (entry.size, hash));
+    }
+
+    let mut remote_map: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    for file in &manifest.files {
+        if file.is_directory {
+            continue;
+        }
+        let normalized_path = file.path.trim_start_matches('/').to_string();
+        if normalized_path.is_empty() {
+            continue;
+        }
+        remote_map.insert(
+            normalized_path,
+            (file.size, normalize_checksum(&file.checksum)),
+        );
+    }
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    let mut unchanged = 0usize;
+
+    for (path, (local_size, local_hash)) in &local_map {
+        match remote_map.get(path) {
+            None => added.push(LocalFileDiffEntry {
+                path: path.clone(),
+                local_size: Some(*local_size),
+                remote_size: None,
+                local_sha256: Some(local_hash.clone()),
+                remote_sha256: None,
+            }),
+            Some((remote_size, remote_hash)) => {
+                let same_size = *remote_size >= 0 && (*remote_size as u64) == *local_size;
+                let same_hash = !remote_hash.is_empty() && remote_hash == local_hash;
+                if same_size && (same_hash || remote_hash.is_empty()) {
+                    unchanged += 1;
+                } else {
+                    modified.push(LocalFileDiffEntry {
+                        path: path.clone(),
+                        local_size: Some(*local_size),
+                        remote_size: Some(*remote_size),
+                        local_sha256: Some(local_hash.clone()),
+                        remote_sha256: Some(remote_hash.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    for (path, (remote_size, remote_hash)) in &remote_map {
+        if !local_map.contains_key(path) {
+            removed.push(LocalFileDiffEntry {
+                path: path.clone(),
+                local_size: None,
+                remote_size: Some(*remote_size),
+                local_sha256: None,
+                remote_sha256: Some(remote_hash.clone()),
+            });
+        }
+    }
+
+    let summary = LocalDiffSummary {
+        added: added.len(),
+        modified: modified.len(),
+        removed: removed.len(),
+        unchanged,
+    };
+
+    Ok(LocalTemplateDiffReport {
+        mode: "local",
+        template_id: manifest.template_id.clone(),
+        template_name: manifest.template_name.clone(),
+        revision: manifest.revision,
+        dir: dir.display().to_string(),
+        summary,
+        added,
+        modified,
+        removed,
+    })
+}
+
+pub(crate) fn compute_fleet_drift(
+    template: &Template,
+    groups: &[ServerGroup],
+    servers: &[Server],
+) -> FleetTemplateDriftReport {
+    let target_rev = template.revision;
+    let mut matching_group_ids: HashSet<&str> = HashSet::new();
+    let mut group_entries = Vec::new();
+
+    for group in groups {
+        if group.template_id != template.id {
+            continue;
+        }
+        matching_group_ids.insert(group.id.as_str());
+        let deployed_rev = group
+            .template_drift
+            .as_ref()
+            .map(|d| d.deployed_revision)
+            .or_else(|| group.template_deploy.as_ref().map(|d| d.revision));
+        let stale_count = group
+            .template_drift
+            .as_ref()
+            .map(|d| d.stale_server_count)
+            .unwrap_or(0);
+        let rollout_active = group
+            .template_drift
+            .as_ref()
+            .map(|d| d.rollout_active)
+            .unwrap_or_else(|| {
+                group
+                    .template_deploy
+                    .as_ref()
+                    .and_then(|d| d.rollout.as_ref())
+                    .is_some()
+            });
+        let rollout_mode = group
+            .template_drift
+            .as_ref()
+            .and_then(|d| d.rollout_mode.clone())
+            .or_else(|| {
+                group
+                    .template_deploy
+                    .as_ref()
+                    .and_then(|d| d.rollout.as_ref())
+                    .map(|r| r.mode.clone())
+            });
+        let drifted = group
+            .template_drift
+            .as_ref()
+            .map(|d| d.detected)
+            .unwrap_or_else(|| deployed_rev != Some(target_rev) || stale_count > 0);
+        group_entries.push(FleetGroupDriftEntry {
+            group_id: group.id.clone(),
+            group_name: group.name.clone(),
+            deployed_revision: deployed_rev,
+            target_revision: target_rev,
+            stale_server_count: stale_count,
+            rollout_active,
+            rollout_mode,
+            drifted,
+        });
+    }
+
+    let mut stale_servers = Vec::new();
+    let mut up_to_date_servers = 0usize;
+    let mut total_servers = 0usize;
+
+    for server in servers {
+        let uses_template = server.template_id.as_deref() == Some(template.id.as_str())
+            || server
+                .group_id
+                .as_deref()
+                .is_some_and(|gid| matching_group_ids.contains(gid));
+        if !uses_template {
+            continue;
+        }
+        total_servers += 1;
+        if server.template_revision == Some(target_rev) {
+            up_to_date_servers += 1;
+        } else {
+            stale_servers.push(FleetStaleServerEntry {
+                server_id: server.id.clone(),
+                server_name: server.name.clone(),
+                group_id: server.group_id.clone(),
+                node_id: server.node_id.clone(),
+                status: server.effective_status().to_string(),
+                server_revision: server.template_revision,
+                target_revision: target_rev,
+            });
+        }
+    }
+
+    let has_drift = group_entries.iter().any(|g| g.drifted) || !stale_servers.is_empty();
+
+    FleetTemplateDriftReport {
+        mode: "fleet",
+        template_id: template.id.clone(),
+        template_name: template.name.clone(),
+        template_revision: target_rev,
+        groups: group_entries,
+        stale_servers,
+        up_to_date_servers,
+        total_servers,
+        has_drift,
+    }
+}
+
+pub async fn diff(context: &CommandContext, id: &str, dir: Option<&Path>) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    let config = context.require_auth()?;
+    let client = ApiClient::new(config);
+
+    if let Some(local_dir) = dir {
+        let spinner = create_spinner(
+            context.spinner_enabled(),
+            format!("Fetching manifest for template {}...", id),
+        );
+        let manifest_res = client
+            .get::<TemplateManifestResponse>(&format!("/api/templates/{}/manifest", encoded_id))
+            .await;
+        spinner.finish_and_clear();
+        let manifest = manifest_res?;
+
+        let report = compute_local_diff(local_dir, &manifest)?;
+        if context.json_output() {
+            print_json(&report);
+            return Ok(());
+        }
+
+        print_section(&format!(
+            "Template Diff: {} (rev {}) vs {}",
+            report.template_name, report.revision, report.dir
+        ));
+        println!(
+            "  {} added  {} modified  {} removed  {} unchanged",
+            format!("+{}", report.summary.added).green().bold(),
+            format!("~{}", report.summary.modified).yellow().bold(),
+            format!("-{}", report.summary.removed).red().bold(),
+            format!("={}", report.summary.unchanged).bright_black(),
+        );
+        if report.added.is_empty() && report.modified.is_empty() && report.removed.is_empty() {
+            print_success("Local directory matches remote template manifest");
+            return Ok(());
+        }
+        println!();
+        for item in &report.added {
+            println!(
+                "  {} {} ({})",
+                "+".green().bold(),
+                item.path.green(),
+                format_bytes(item.local_size.unwrap_or(0) as i64)
+            );
+        }
+        for item in &report.modified {
+            println!(
+                "  {} {} ({} -> {})",
+                "~".yellow().bold(),
+                item.path.yellow(),
+                format_bytes(item.remote_size.unwrap_or(0)),
+                format_bytes(item.local_size.unwrap_or(0) as i64)
+            );
+        }
+        for item in &report.removed {
+            println!(
+                "  {} {} ({})",
+                "-".red().bold(),
+                item.path.red(),
+                format_bytes(item.remote_size.unwrap_or(0))
+            );
+        }
+        println!();
+        return Ok(());
+    }
+
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Computing fleet drift for template {}...", id),
+    );
+    let tpl_res = client
+        .get::<Template>(&format!("/api/templates/{}", encoded_id))
+        .await;
+    let groups_res = client.get::<Vec<ServerGroup>>("/api/groups").await;
+    let servers_res = client.get::<Vec<Server>>("/api/servers").await;
+    spinner.finish_and_clear();
+
+    let template = tpl_res?;
+    let groups = groups_res?;
+    let servers = servers_res?;
+
+    let report = compute_fleet_drift(&template, &groups, &servers);
+    if context.json_output() {
+        print_json(&report);
+        return Ok(());
+    }
+
+    print_section(&format!(
+        "Template Fleet Drift: {} (rev {})",
+        report.template_name, report.template_revision
+    ));
+
+    if report.groups.is_empty() && report.total_servers == 0 {
+        print_info("No groups or servers currently reference this template");
+        return Ok(());
+    }
+
+    if !report.groups.is_empty() {
+        let mut gtable = create_table();
+        gtable.set_titles(row![
+            "Group ID".cyan(),
+            "Group Name".cyan(),
+            "Deployed Rev".cyan(),
+            "Target Rev".cyan(),
+            "Stale".cyan(),
+            "Rollout".cyan(),
+            "Drift".cyan(),
+        ]);
+        for g in &report.groups {
+            let rollout_label = if g.rollout_active {
+                g.rollout_mode.as_deref().unwrap_or("active").to_string()
+            } else {
+                "-".to_string()
+            };
+            gtable.add_row(row![
+                g.group_id.bright_black(),
+                g.group_name,
+                g.deployed_revision
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                g.target_revision.to_string(),
+                g.stale_server_count.to_string(),
+                rollout_label,
+                if g.drifted {
+                    "DRIFT".yellow().bold().to_string()
+                } else {
+                    "IN SYNC".green().to_string()
+                },
+            ]);
+        }
+        gtable.printstd();
+    }
+
+    if !report.stale_servers.is_empty() {
+        println!();
+        print_warn(&format!(
+            "{} stale server(s) out of {} total ({} up to date):",
+            report.stale_servers.len(),
+            report.total_servers,
+            report.up_to_date_servers
+        ));
+        let mut stable = create_table();
+        stable.set_titles(row![
+            "Server ID".cyan(),
+            "Name".cyan(),
+            "Group".cyan(),
+            "Node".cyan(),
+            "Status".cyan(),
+            "Server Rev".cyan(),
+            "Target Rev".cyan(),
+        ]);
+        for srv in &report.stale_servers {
+            stable.add_row(row![
+                srv.server_id.bright_black(),
+                srv.server_name,
+                srv.group_id.as_deref().unwrap_or("-"),
+                srv.node_id.as_deref().unwrap_or("-"),
+                format_status(&srv.status),
+                srv.server_revision
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                srv.target_revision.to_string(),
+            ]);
+        }
+        stable.printstd();
+    } else if !report.has_drift {
+        print_success(&format!(
+            "All {} server(s) using template '{}' are up to date at revision {}",
+            report.total_servers, report.template_name, report.template_revision
+        ));
+    }
+
     Ok(())
 }
 

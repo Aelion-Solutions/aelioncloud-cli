@@ -941,3 +941,167 @@ async fn plugins_block_path_traversal_and_handle_errors() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn plugin_pin_scope_rollback_check_updates_and_audit_work_end_to_end() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/plugins/aelion/aero/pin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({ "pinnedVersion": "1.2.3" }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/plugins/aelion/signs/scope"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(success_envelope(serde_json::json!({ "mode": "scoped" }))),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/plugins/aero/rollback"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({ "version": "1.2.2", "rolloutTriggered": true }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/plugins/check-updates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({ "updatesAvailable": 2 }),
+        )))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/plugins/inventory"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "servers": [
+                    {
+                        "serverId": "srv_1",
+                        "serverName": "Lobby-1",
+                        "nodeId": "node_1",
+                        "plugins": [
+                            {
+                                "filename": "aelion-aero-1.2.0.jar",
+                                "name": "AelionAero",
+                                "version": "1.2.0",
+                                "sha256": "abc123",
+                                "sizeBytes": 102400,
+                                "expectedVersion": "1.2.3",
+                                "drifted": true
+                            }
+                        ]
+                    }
+                ]
+            }),
+        )))
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_plug_ops");
+
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+    assert!(matches!(
+        super::pin(&dry_ctx, "aero", "   ").await.unwrap_err(),
+        crate::error::CliError::Config(_)
+    ));
+    super::pin(&dry_ctx, "aero", "1.2.3").await.unwrap();
+    super::pin(&dry_ctx, "aero", "latest").await.unwrap();
+    assert!(matches!(
+        super::scope(
+            &dry_ctx,
+            &crate::cli::PluginScopeArgs {
+                id: "signs".to_string(),
+                mode: "bogus".to_string(),
+                group_types: vec![],
+                group_ids: vec![],
+                tags: vec![],
+                server_ids: vec![],
+                exclude_group_ids: vec![],
+                exclude_tags: vec![],
+            },
+        )
+        .await
+        .unwrap_err(),
+        crate::error::CliError::Config(_)
+    ));
+    super::scope(
+        &dry_ctx,
+        &crate::cli::PluginScopeArgs {
+            id: "signs".to_string(),
+            mode: "scoped".to_string(),
+            group_types: vec!["lobby".to_string()],
+            group_ids: vec!["grp_1".to_string()],
+            tags: vec!["hub".to_string()],
+            server_ids: vec![],
+            exclude_group_ids: vec![],
+            exclude_tags: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    super::rollback(
+        &dry_ctx,
+        &crate::cli::PluginRollbackArgs {
+            id: "aero".to_string(),
+            version: Some("1.2.2".to_string()),
+            rollout: true,
+        },
+    )
+    .await
+    .unwrap();
+    super::check_updates(&dry_ctx).await.unwrap();
+
+    for is_json in [true, false] {
+        let ctx = crate::cli::CommandContext::new(crate::cli::GlobalArgs {
+            host: Some(server.uri()),
+            config: Some(config_path.clone()),
+            json: is_json,
+            quiet: true,
+            no_color: true,
+            ..Default::default()
+        });
+        super::pin(&ctx, "aero", "1.2.3").await.unwrap();
+        super::pin(&ctx, "aero", "latest").await.unwrap();
+        super::scope(
+            &ctx,
+            &crate::cli::PluginScopeArgs {
+                id: "signs".to_string(),
+                mode: "scoped".to_string(),
+                group_types: vec!["LOBBY".to_string()],
+                group_ids: vec![],
+                tags: vec!["hub".to_string()],
+                server_ids: vec![],
+                exclude_group_ids: vec![],
+                exclude_tags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        super::rollback(
+            &ctx,
+            &crate::cli::PluginRollbackArgs {
+                id: "aero".to_string(),
+                version: Some("1.2.2".to_string()),
+                rollout: true,
+            },
+        )
+        .await
+        .unwrap();
+        super::check_updates(&ctx).await.unwrap();
+        super::audit(&ctx).await.unwrap();
+    }
+
+    cleanup_config(config_path.as_path());
+}

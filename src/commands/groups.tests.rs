@@ -846,3 +846,61 @@ async fn groups_list_paginated_forwards_query_params() {
     .unwrap();
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn group_drain_rollout_cancel_and_heal_reset_work_end_to_end() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    let grp = serde_json::json!({
+        "id": "grp_1",
+        "name": "Lobby",
+        "type": "lobby",
+        "templateId": "tpl_1",
+        "status": "active",
+        "mode": "dynamic",
+        "servers": [],
+        "createdAt": "2026-05-01T10:00:00Z"
+    });
+
+    for ep in [
+        "/api/groups/grp_1/drain-capacity",
+        "/api/groups/grp_1/drain-capacity/cancel",
+        "/api/groups/grp_1/template-rollout/cancel",
+        "/api/groups/grp_1/heal-circuit/reset",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(ep))
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(grp.clone())))
+            .mount(&server)
+            .await;
+    }
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_grp_ops");
+
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+    super::drain(&dry_ctx, "grp_1", Some("Restarting soon".to_string()))
+        .await
+        .unwrap();
+    super::drain_cancel(&dry_ctx, "grp_1").await.unwrap();
+    super::rollout_cancel(&dry_ctx, "grp_1").await.unwrap();
+    super::heal_reset(&dry_ctx, "grp_1").await.unwrap();
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    super::drain(&json_ctx, "grp_1", Some("Maintenance".to_string()))
+        .await
+        .unwrap();
+    super::drain_cancel(&json_ctx, "grp_1").await.unwrap();
+    super::rollout_cancel(&json_ctx, "grp_1").await.unwrap();
+    super::heal_reset(&json_ctx, "grp_1").await.unwrap();
+
+    let hctx = human_context(server.uri(), config_path.clone());
+    super::drain(&hctx, "grp_1", None).await.unwrap();
+    super::drain_cancel(&hctx, "grp_1").await.unwrap();
+    super::rollout_cancel(&hctx, "grp_1").await.unwrap();
+    super::heal_reset(&hctx, "grp_1").await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
