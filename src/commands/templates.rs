@@ -1,24 +1,40 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, TemplateCreateArgs};
+use crate::cli::{CommandContext, PaginationArgs, TemplateCreateArgs};
 use crate::error::{CliError, Result};
 use crate::types::{Template, TemplateFilesResult, TemplateSyncResult};
 use crate::utils::{
-    confirm_destructive, create_spinner, create_table, format_bytes, format_date, format_status,
-    print_dry_run, print_info, print_json, print_section, print_success, truncate,
+    append_pagination_params, confirm_destructive, create_spinner, create_table, format_bytes,
+    format_date, format_status, print_dry_run, print_info, print_json, print_pagination_footer,
+    print_section, print_success, truncate,
 };
 use colored::Colorize;
 use prettytable::row;
 use reqwest::multipart::{Form, Part};
 use std::path::Path;
 
+#[cfg(test)]
 pub async fn list(context: &CommandContext) -> Result<()> {
+    list_paginated(context, &PaginationArgs::default()).await
+}
+
+pub async fn list_paginated(context: &CommandContext, pagination: &PaginationArgs) -> Result<()> {
+    let mut params = Vec::new();
+    append_pagination_params(&mut params, pagination)?;
+    let endpoint = if params.is_empty() {
+        "/api/templates".to_string()
+    } else {
+        ApiClient::build_query_path("/api/templates", &params)?
+    };
+
     let config = context.require_auth()?;
     let spinner = create_spinner(context.spinner_enabled(), "Fetching templates...");
 
     let client = ApiClient::new(config);
-    let result = client.get::<Vec<Template>>("/api/templates").await;
+    let result = client.get_paginated::<Vec<Template>>(&endpoint).await;
     spinner.finish_and_clear();
-    let templates = result?;
+    let paginated = result?;
+    let templates = paginated.data;
+    let page_meta = paginated.pagination;
 
     if context.json_output() {
         print_json(&templates);
@@ -27,10 +43,12 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     if templates.is_empty() {
         print_info("No templates found");
+        print_pagination_footer(0, page_meta.as_ref());
         return Ok(());
     }
 
-    print_section(&format!("Templates ({})", templates.len()));
+    let count = templates.len();
+    print_section(&format!("Templates ({})", count));
 
     let mut table = create_table();
     table.set_titles(row![
@@ -63,6 +81,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     }
 
     table.printstd();
+    print_pagination_footer(count, page_meta.as_ref());
     Ok(())
 }
 

@@ -1,13 +1,14 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs};
+use crate::cli::{CommandContext, NodeCreateArgs, NodeUpdateArgs, PaginationArgs};
 use crate::error::{CliError, Result};
 use crate::types::{
     CreateNodeRequest, CreateNodeResources, DaemonHealthResult, Node, NodeConnectionsStatus,
     NodeRegistrationToken,
 };
 use crate::utils::{
-    confirm_destructive, create_spinner, create_table, format_bytes, format_date, format_status,
-    print_dry_run, print_info, print_json, print_section, print_success,
+    append_pagination_params, confirm_destructive, create_spinner, create_table, format_bytes,
+    format_date, format_status, print_dry_run, print_info, print_json, print_pagination_footer,
+    print_section, print_success,
 };
 use colored::Colorize;
 use prettytable::row;
@@ -20,15 +21,30 @@ fn format_mb_resource(value: f64) -> String {
     }
 }
 
+#[cfg(test)]
 pub async fn list(context: &CommandContext) -> Result<()> {
+    list_paginated(context, &PaginationArgs::default()).await
+}
+
+pub async fn list_paginated(context: &CommandContext, pagination: &PaginationArgs) -> Result<()> {
+    let mut params = Vec::new();
+    append_pagination_params(&mut params, pagination)?;
+    let endpoint = if params.is_empty() {
+        "/api/nodes".to_string()
+    } else {
+        ApiClient::build_query_path("/api/nodes", &params)?
+    };
+
     let config = context.require_auth()?;
 
     let spinner = create_spinner(context.spinner_enabled(), "Fetching nodes...");
 
     let client = ApiClient::new(config);
-    let result = client.get::<Vec<Node>>("/api/nodes").await;
+    let result = client.get_paginated::<Vec<Node>>(&endpoint).await;
     spinner.finish_and_clear();
-    let nodes = result?;
+    let paginated = result?;
+    let nodes = paginated.data;
+    let page_meta = paginated.pagination;
 
     if context.json_output() {
         print_json(&nodes);
@@ -37,10 +53,12 @@ pub async fn list(context: &CommandContext) -> Result<()> {
 
     if nodes.is_empty() {
         print_info("No nodes found");
+        print_pagination_footer(0, page_meta.as_ref());
         return Ok(());
     }
 
-    print_section(&format!("Nodes ({})", nodes.len()));
+    let count = nodes.len();
+    print_section(&format!("Nodes ({})", count));
 
     let mut table = create_table();
     table.set_titles(row![
@@ -80,6 +98,7 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     }
 
     table.printstd();
+    print_pagination_footer(count, page_meta.as_ref());
     Ok(())
 }
 

@@ -80,7 +80,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
         },
         Commands::Users(cmd) => match cmd {
-            UsersCommands::List => users::list(context).await,
+            UsersCommands::List(pagination) => users::list_paginated(context, &pagination).await,
             UsersCommands::Get { id } => users::get(context, &id).await,
         },
         Commands::Servers(cmd) => match cmd {
@@ -119,7 +119,9 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ServersCommands::Delete { id, force } => servers::delete(context, &id, force).await,
         },
         Commands::Templates(cmd) => match cmd {
-            TemplatesCommands::List => templates::list(context).await,
+            TemplatesCommands::List(pagination) => {
+                templates::list_paginated(context, &pagination).await
+            }
             TemplatesCommands::Get { id } => templates::get(context, &id).await,
             TemplatesCommands::Create(args) => templates::create(context, &args).await,
             TemplatesCommands::Delete { id, force } => templates::delete(context, &id, force).await,
@@ -136,7 +138,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
         },
         Commands::Groups(cmd) => match cmd {
-            GroupsCommands::List => groups::list(context).await,
+            GroupsCommands::List(pagination) => groups::list_paginated(context, &pagination).await,
             GroupsCommands::Get { id } => groups::get(context, &id).await,
             GroupsCommands::Create(args) => groups::create(context, &args).await,
             GroupsCommands::Update(args) => groups::update(context, &args).await,
@@ -184,6 +186,11 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             },
             PluginsCommands::Custom(sub) => match sub {
                 CustomPluginsCommands::List => plugins::custom_list(context).await,
+                CustomPluginsCommands::Add(args) => plugins::custom_add(context, &args).await,
+                CustomPluginsCommands::Update(args) => plugins::custom_update(context, &args).await,
+                CustomPluginsCommands::Delete { source_id, force } => {
+                    plugins::custom_delete(context, &source_id, force).await
+                }
                 CustomPluginsCommands::Prefetch { source_id } => {
                     plugins::custom_prefetch(context, &source_id).await
                 }
@@ -213,7 +220,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ApiKeyCommands::Revoke { id, force } => api_keys::revoke(context, &id, force).await,
         },
         Commands::Nodes(cmd) => match cmd {
-            NodesCommands::List => nodes::list(context).await,
+            NodesCommands::List(pagination) => nodes::list_paginated(context, &pagination).await,
             NodesCommands::Get { id } => nodes::get(context, &id).await,
             NodesCommands::Create(args) => nodes::create(context, &args).await,
             NodesCommands::Update(args) => nodes::update(context, &args).await,
@@ -250,16 +257,25 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
         },
         Commands::Console(cmd) => match cmd {
-            ConsoleCommands::Attach { id } => console::attach(context, &id).await,
+            ConsoleCommands::Attach(args) => console::attach(context, &args).await,
         },
         Commands::Logs(cmd) => match cmd {
-            LogsCommands::Server { id, lines, follow } => {
-                logs::server(context, &id, lines, follow).await
-            }
-            LogsCommands::System { lines, follow } => logs::system(context, lines, follow).await,
+            LogsCommands::Server {
+                id,
+                lines,
+                offset,
+                follow,
+            } => logs::server_paginated(context, &id, lines, offset, follow).await,
+            LogsCommands::System {
+                lines,
+                offset,
+                follow,
+            } => logs::system_paginated(context, lines, offset, follow).await,
         },
         Commands::Maintenance(cmd) => match cmd {
-            MaintenanceCommands::Jobs => maintenance::jobs(context).await,
+            MaintenanceCommands::Jobs(pagination) => {
+                maintenance::jobs_paginated(context, &pagination).await
+            }
             MaintenanceCommands::Cleanup { force } => maintenance::cleanup(context, force).await,
         },
         Commands::Status => system::status(context).await,
@@ -507,6 +523,22 @@ mod tests {
             vec!["aecli", "plugins", "cache", "delete", "aero", "v1.0.0"],
             vec!["aecli", "plugins", "cache", "clear", "aero"],
             vec!["aecli", "plugins", "custom", "list"],
+            vec![
+                "aecli",
+                "plugins",
+                "custom",
+                "add",
+                "--id",
+                "src_2",
+                "--provider",
+                "github",
+                "--repo",
+                "org/repo",
+                "--asset-prefix",
+                "PAPER=plug-",
+            ],
+            vec!["aecli", "plugins", "custom", "update", "src_1"],
+            vec!["aecli", "plugins", "custom", "delete", "src_1", "--force"],
             vec!["aecli", "plugins", "custom", "prefetch", "src_1"],
             vec!["aecli", "plugins", "custom", "install", "src_1", "srv_1"],
             vec!["aecli", "aero", "players", "srv_1"],

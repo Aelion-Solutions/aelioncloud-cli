@@ -604,6 +604,7 @@ async fn list_filtered_and_get_cover_query_filters_empty_and_human_tables() {
             group: Some("grp_1".to_string()),
             server_type: Some("paper".to_string()),
             status: Some("online".to_string()),
+            pagination: Default::default(),
         },
     )
     .await
@@ -859,4 +860,59 @@ async fn servers_url_encode_special_ids_validate_inputs_and_propagate_errors() {
 
     cleanup_config(jwt_path.as_path());
     cleanup_config(api_path.as_path());
+}
+
+#[tokio::test]
+async fn servers_list_forwards_pagination_params_and_validates_limit() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/servers"))
+        .and(wiremock::matchers::query_param("limit", "25"))
+        .and(wiremock::matchers::query_param("offset", "50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [server_fixture("srv_p1")],
+            "pagination": { "total": 100, "limit": 25, "offset": 50, "hasMore": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = human_context(server.uri(), config_path.clone());
+    list_filtered(
+        &ctx,
+        &ServerListArgs {
+            pagination: crate::cli::PaginationArgs {
+                limit: Some(25),
+                offset: Some(50),
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let err = list_filtered(
+        &ctx,
+        &ServerListArgs {
+            pagination: crate::cli::PaginationArgs {
+                limit: Some(0),
+                offset: None,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+    cleanup_config(config_path.as_path());
 }

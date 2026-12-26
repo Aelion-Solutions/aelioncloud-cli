@@ -1,10 +1,11 @@
 use super::{
     AelionPluginsResponse, AeroRotateTokensResponse, AeroTransferRequest, ApiErrorEnvelope,
-    AuditLogList, ConsoleCommandResult, CreateNodeRequest, CreateNodeResources,
-    CreateServerRequest, CreatedApiKeyInfo, CustomPluginSourcesResponse, DaemonHealthResult,
-    DetailedHealth, FileContentResponse, GroupNodeSelector, GroupScalingConfig, JobCleanupResult,
-    LoginRequest, LoginResponse, Node, NodeRegistrationToken, ProxyChildrenResponse, PublicHealth,
-    Server, ServerBackup, ServerFileEntry, ServerGroup, SetupStatus, SystemLogEntry, Template,
+    AuditLogList, ConsoleCommandResult, ConsoleLine, CreateNodeRequest, CreateNodeResources,
+    CreateServerRequest, CreatedApiKeyInfo, CustomPluginSource, CustomPluginSourceUpsertRequest,
+    CustomPluginSourcesResponse, DaemonHealthResult, DetailedHealth, FileContentResponse,
+    GroupNodeSelector, GroupScalingConfig, JobCleanupResult, LoginRequest, LoginResponse, Node,
+    NodeRegistrationToken, ProxyChildrenResponse, PublicHealth, Server, ServerBackup,
+    ServerFileEntry, ServerGroup, SetupStatus, StreamLogEntry, SystemLogEntry, Template,
     TemplateFilesResult,
 };
 use serde_json::json;
@@ -247,4 +248,172 @@ fn serde_aliases_defaults_and_flattened_fields_deserialize_cleanly() {
     let _: AelionPluginsResponse = serde_json::from_value(json!({})).unwrap();
     let _: CustomPluginSourcesResponse = serde_json::from_value(json!({})).unwrap();
     let _: AeroRotateTokensResponse = serde_json::from_value(json!({})).unwrap();
+}
+
+#[test]
+fn streaming_and_custom_plugin_types_normalize_enums_and_redact_secrets() {
+    for (raw, expected) in [
+        (json!("CONSOLE_LINE_STDOUT"), "stdout"),
+        (json!("CONSOLE_LINE_STDERR"), "stderr"),
+        (json!("CONSOLE_LINE_SYSTEM"), "system"),
+        (json!("CONSOLE_LINE_COMMAND"), "command"),
+        (json!(1), "stdout"),
+        (json!(2), "stderr"),
+        (json!(3), "system"),
+        (json!(4), "command"),
+        (json!(null), "stdout"),
+    ] {
+        let line: ConsoleLine = serde_json::from_value(json!({
+            "serverId": "srv_1",
+            "type": raw,
+            "content": "hello"
+        }))
+        .unwrap();
+        assert_eq!(line.normalized_type(), expected);
+    }
+
+    let str_log: StreamLogEntry = serde_json::from_value(json!({
+        "id": "l1",
+        "source": "LOG_SOURCE_DAEMON",
+        "level": "LOG_LEVEL_ERROR",
+        "message": "oops",
+        "timestamp": "2026-05-01T12:00:00Z"
+    }))
+    .unwrap();
+    let converted = str_log.into_system_log_entry();
+    assert_eq!(converted.source, "daemon");
+    assert_eq!(converted.level, "error");
+
+    for (num, expected_level) in [
+        (1, "debug"),
+        (2, "info"),
+        (3, "warn"),
+        (4, "error"),
+        (5, "fatal"),
+        (99, "info"),
+    ] {
+        let entry: StreamLogEntry = serde_json::from_value(json!({
+            "level": num,
+            "source": num
+        }))
+        .unwrap();
+        assert_eq!(entry.normalized_level(), expected_level);
+    }
+    for (num, expected_src) in [
+        (1, "backend"),
+        (2, "daemon"),
+        (3, "database"),
+        (4, "api"),
+        (5, "rpc"),
+        (6, "client"),
+        (7, "node"),
+        (8, "server"),
+        (9, "jobs"),
+        (10, "system"),
+        (0, "system"),
+    ] {
+        let entry: StreamLogEntry = serde_json::from_value(json!({ "source": num })).unwrap();
+        assert_eq!(entry.normalized_source(), expected_src);
+    }
+    let default_log: StreamLogEntry = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default_log.normalized_level(), "info");
+    assert_eq!(default_log.normalized_source(), "system");
+
+    let gh_src: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p1",
+        "provider": "",
+        "githubRepo": "org/repo"
+    }))
+    .unwrap();
+    assert_eq!(gh_src.effective_provider(), "github");
+    assert_eq!(gh_src.display_target(), "org/repo");
+
+    let fj_src: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p2",
+        "provider": "forgejo",
+        "baseUrl": "https://git.example.com/",
+        "repo": "team/plug"
+    }))
+    .unwrap();
+    assert_eq!(fj_src.display_target(), "https://git.example.com/team/plug");
+
+    let fj_base_only: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p2b",
+        "provider": "forgejo",
+        "baseUrl": "https://git.example.com"
+    }))
+    .unwrap();
+    assert_eq!(fj_base_only.display_target(), "https://git.example.com");
+
+    let fj_repo_only: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p2c",
+        "provider": "forgejo",
+        "repo": "team/plug"
+    }))
+    .unwrap();
+    assert_eq!(fj_repo_only.display_target(), "team/plug");
+
+    let mvn_src: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p3",
+        "provider": "maven",
+        "mavenRepoUrl": "https://maven.example.com/releases",
+        "groupId": "com.example"
+    }))
+    .unwrap();
+    assert_eq!(
+        mvn_src.display_target(),
+        "com.example (https://maven.example.com/releases)"
+    );
+
+    let mvn_url_only: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p3b",
+        "provider": "maven",
+        "mavenRepoUrl": "https://maven.example.com/releases"
+    }))
+    .unwrap();
+    assert_eq!(
+        mvn_url_only.display_target(),
+        "https://maven.example.com/releases"
+    );
+
+    let mvn_group_only: CustomPluginSource = serde_json::from_value(json!({
+        "id": "p3c",
+        "provider": "maven",
+        "groupId": "com.example"
+    }))
+    .unwrap();
+    assert_eq!(mvn_group_only.display_target(), "com.example");
+
+    let upsert = CustomPluginSourceUpsertRequest {
+        id: "mvn-1".to_string(),
+        display_name: "Maven 1".to_string(),
+        provider: "maven".to_string(),
+        github_repo: None,
+        base_url: None,
+        repo: None,
+        maven_repo_url: Some("https://maven.example.com/private".to_string()),
+        group_id: Some("com.example".to_string()),
+        artifacts: std::collections::BTreeMap::new(),
+        classifier: None,
+        pinned_version: None,
+        username_env: None,
+        username: Some("secret-maven-user".to_string()),
+        token_env: None,
+        token: Some("secret-maven-pat".to_string()),
+        clear_token: None,
+        clear_username: None,
+        softwares: vec!["PAPER".to_string()],
+        asset_prefixes: std::collections::BTreeMap::new(),
+        cleanup_prefix: std::collections::BTreeMap::new(),
+        enabled: true,
+        auto_install: false,
+    };
+    let dbg = format!("{:?}", upsert);
+    assert!(!dbg.contains("secret-maven-user"));
+    assert!(!dbg.contains("secret-maven-pat"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let display = upsert.redacted_for_display();
+    assert_eq!(display["username"], "[REDACTED]");
+    assert_eq!(display["token"], "[REDACTED]");
 }

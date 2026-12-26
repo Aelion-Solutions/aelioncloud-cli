@@ -7,8 +7,9 @@ use crate::types::{
     Server,
 };
 use crate::utils::{
-    confirm_destructive, create_spinner, create_table, format_date, format_status, print_dry_run,
-    print_error, print_info, print_json, print_section, print_success,
+    append_pagination_params, confirm_destructive, create_spinner, create_table, format_date,
+    format_status, print_dry_run, print_error, print_info, print_json, print_pagination_footer,
+    print_section, print_success,
 };
 use colored::Colorize;
 use prettytable::row;
@@ -103,6 +104,10 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
     if let Some(status) = &filters.status {
         params.push(("status", status.clone()));
     }
+    if let Err(err) = append_pagination_params(&mut params, &filters.pagination) {
+        spinner.finish_and_clear();
+        return Err(err);
+    }
 
     let endpoint = if params.is_empty() {
         "/api/servers".to_string()
@@ -117,9 +122,11 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
     };
 
     let client = ApiClient::new(config);
-    let result = client.get::<Vec<Server>>(&endpoint).await;
+    let result = client.get_paginated::<Vec<Server>>(&endpoint).await;
     spinner.finish_and_clear();
-    let servers = result?;
+    let paginated = result?;
+    let servers = paginated.data;
+    let pagination = paginated.pagination;
 
     if context.json_output() {
         print_json(&servers);
@@ -128,10 +135,12 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
 
     if servers.is_empty() {
         print_info("No servers found");
+        print_pagination_footer(0, pagination.as_ref());
         return Ok(());
     }
 
-    print_section(&format!("Servers ({})", servers.len()));
+    let count = servers.len();
+    print_section(&format!("Servers ({})", count));
 
     let mut table = create_table();
     table.set_titles(row![
@@ -172,6 +181,7 @@ pub async fn list_filtered(context: &CommandContext, filters: &ServerListArgs) -
     }
 
     table.printstd();
+    print_pagination_footer(count, pagination.as_ref());
     Ok(())
 }
 

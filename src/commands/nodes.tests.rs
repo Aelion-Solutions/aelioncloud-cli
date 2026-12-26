@@ -661,3 +661,41 @@ fn format_mb_resource_guards_negative_and_non_finite_values() {
     assert_eq!(format_mb_resource(f64::NAN), "N/A");
     assert_eq!(format_mb_resource(f64::INFINITY), "N/A");
 }
+
+#[tokio::test]
+async fn nodes_list_paginated_forwards_query_params_and_renders_footer() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/nodes"))
+        .and(wiremock::matchers::query_param("limit", "10"))
+        .and(wiremock::matchers::query_param("offset", "20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "data": [node_fixture("node_p1")],
+            "pagination": { "total": 40, "limit": 10, "offset": 20, "hasMore": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+    let ctx = human_context(server.uri(), config_path.clone());
+    super::list_paginated(
+        &ctx,
+        &crate::cli::PaginationArgs {
+            limit: Some(10),
+            offset: Some(20),
+        },
+    )
+    .await
+    .unwrap();
+    cleanup_config(config_path.as_path());
+}

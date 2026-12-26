@@ -131,7 +131,7 @@ aecli users list
 ### Servers & Proxy Topology
 
 ```bash
-aecli servers list [--node <id>] [--group <id>] [--type <type>] [--status <status>]
+aecli servers list [--node <id>] [--group <id>] [--type <type>] [--status <status>] [--limit <N>] [--offset <N>]
 aecli servers get <id>
 aecli servers create --name lobby-1 --node <node-id> --software paper --version 1.21.4 \
   --port 25565 --memory 4096 --max-players 100 --template <tpl-id> \
@@ -141,11 +141,27 @@ aecli servers stop <id>
 aecli servers restart <id>
 aecli servers kill <id>
 aecli servers command <id> say Server restarting soon
+aecli console attach <id> [--read-only] [--lines <N>] [--json]
 aecli servers proxy-children list <proxy-id>
 aecli servers proxy-children attach <proxy-id> <backend-id> --role lobby --config-name lobby
 aecli servers proxy-children detach <proxy-id> <backend-id>
 aecli servers proxy-children resync <proxy-id>
 aecli servers delete <id> --force
+```
+
+`aecli console attach <id>` streams live server console output over Connect-RPC (`application/connect+json`, supporting both JWT and scoped `X-API-Key` auth) while forwarding commands typed on stdin (omit stdin with `--read-only`, emit NDJSON with `--json`, type `:detach` to exit `0` or press `Ctrl+C` to exit `130` without stopping the server).
+
+### Custom Plugin Sources (`github` | `forgejo` | `maven`)
+
+```bash
+aecli plugins custom list
+aecli plugins custom add --id my-gh --provider github --repo org/my-plugin --asset-prefix PAPER=my-plugin- --token-env MY_PLUGIN_TOKEN
+aecli plugins custom add --id my-fj --provider forgejo --base-url https://git.example.com --repo team/my-plugin --asset-prefix PAPER=my-plugin- --token-env FORGEJO_TOKEN
+aecli plugins custom add --id my-mvn --provider maven --maven-repo-url https://maven.example.com/private --group-id com.example.plugins --artifact PAPER=my-plugin --classifier shaded --username-env MAVEN_USER --token-env MAVEN_TOKEN
+aecli plugins custom update my-mvn --pinned-version 1.4.0 --auto-install true
+aecli plugins custom prefetch my-mvn
+aecli plugins custom install my-mvn <server-id>
+aecli plugins custom delete my-mvn --force
 ```
 
 ### Templates
@@ -228,10 +244,13 @@ aecli status
 aecli doctor
 aecli update --check
 aecli version
-aecli logs system --lines 100
-aecli maintenance jobs
+aecli logs server <id> --lines 100 [--offset <N>] [--follow] [--json]
+aecli logs system --lines 100 [--offset <N>] [--follow] [--json]
+aecli maintenance jobs [--limit <N>] [--offset <N>]
 aecli maintenance cleanup
 ```
+
+List commands (`servers list`, `nodes list`, `groups list`, `templates list`, `users list`, `maintenance jobs`, `audit list`, `logs server`, `logs system`) support `--limit` and `--offset` pagination and display a concise page footer in human table mode while preserving clean JSON output under `--json`.
 
 ## Built-in MCP Server (`aecli mcp`)
 
