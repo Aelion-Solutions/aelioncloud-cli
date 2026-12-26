@@ -140,6 +140,7 @@ fn template_fixture(id: &str) -> Value {
 fn options_validation_and_clamping() {
     let default_opts = McpServerOptions::default();
     assert!(!default_opts.allow_mutations);
+    assert!(!default_opts.proxy_remote);
     assert_eq!(default_opts.max_log_lines, DEFAULT_MAX_LOG_LINES);
     assert_eq!(default_opts.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
 
@@ -147,11 +148,13 @@ fn options_validation_and_clamping() {
     let sub = McpServeArgs {
         allow_mutations: true,
         read_only: false,
+        proxy_remote: true,
         max_log_lines: Some(9_999),
         max_file_bytes: Some(9_999_999),
     };
     let merged = McpServerOptions::from_serve_args(&parent, Some(&sub)).unwrap();
     assert!(merged.allow_mutations);
+    assert!(merged.proxy_remote);
     assert_eq!(merged.max_log_lines, MAX_LOG_LINES_CAP);
     assert_eq!(merged.max_file_bytes, MAX_FILE_BYTES_CAP);
 
@@ -180,7 +183,7 @@ fn options_validation_and_clamping() {
 
 #[test]
 fn config_snippet_generation_for_all_clients() {
-    let generic = build_client_config(McpConfigClient::Generic, "aecli", false, None, None);
+    let generic = build_client_config(McpConfigClient::Generic, "aecli", false, false, None, None);
     assert_eq!(generic["mcpServers"]["aelion-cloud"]["command"], "aecli");
     assert_eq!(
         generic["mcpServers"]["aelion-cloud"]["args"],
@@ -192,6 +195,7 @@ fn config_snippet_generation_for_all_clients() {
         McpConfigClient::Claude,
         "/usr/local/bin/aecli",
         true,
+        false,
         Some("prod"),
         Some("https://panel.example.com"),
     );
@@ -212,9 +216,23 @@ fn config_snippet_generation_for_all_clients() {
         ])
     );
 
+    let remote_proxy = build_client_config(
+        McpConfigClient::Generic,
+        "aecli",
+        false,
+        true,
+        Some("prod"),
+        None,
+    );
+    assert_eq!(
+        remote_proxy["mcpServers"]["aelion-cloud"]["args"],
+        json!(["--profile", "prod", "mcp", "serve", "--proxy-remote"])
+    );
+
     let cursor = build_client_config(
         McpConfigClient::Cursor,
         "aecli",
+        false,
         false,
         Some("staging"),
         None,
@@ -250,9 +268,89 @@ async fn run_dispatches_config_subcommand_cleanly() {
         command: Some(McpCommands::Config(McpConfigArgs {
             client: McpConfigClient::Generic,
             allow_mutations: false,
+            proxy_remote: false,
         })),
     };
     run(&ctx, &args).await.unwrap();
+}
+
+#[test]
+fn sse_event_parser_handles_chunks_multiline_comments_and_limits() {
+    let mut parser = SseEventParser::new(1024);
+    let mut all = Vec::new();
+    all.extend(
+        parser
+            .push_bytes(b": keepalive\r\nevent: message\r\nid: 1\r\n")
+            .unwrap(),
+    );
+    all.extend(parser.push_bytes(b"data: {\"jsonrpc\":\"2.0\",").unwrap());
+    all.extend(
+        parser
+            .push_bytes(b"\"id\":1,\"result\":{}}\r\n\r\n")
+            .unwrap(),
+    );
+    all.extend(parser.push_bytes(b"data: {\"a\":\n").unwrap());
+    all.extend(parser.push_bytes(b"data: 2}\n\n").unwrap());
+    all.extend(parser.push_bytes(b"data: {\"tail\":true}").unwrap());
+    all.extend(parser.finish().unwrap());
+
+    assert_eq!(all.len(), 3);
+    assert_eq!(serde_json::from_str::<Value>(&all[0]).unwrap()["id"], 1);
+    assert_eq!(serde_json::from_str::<Value>(&all[1]).unwrap()["a"], 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&all[2]).unwrap()["tail"],
+        json!(true)
+    );
+
+    // Oversized line rejected
+    let mut small = SseEventParser::new(16);
+    assert!(small
+        .push_bytes(b"data: 0123456789abcdef0123456789\n")
+        .is_err());
+
+    // Oversized multi-line event rejected
+    let mut small_ev = SseEventParser::new(16);
+    assert!(small_ev.push_bytes(b"data: 1234567890\n").is_ok());
+    assert!(small_ev.push_bytes(b"data: 1234567890\n").is_err());
+
+    // Invalid UTF-8 rejected
+    let mut bad_utf8 = SseEventParser::new(64);
+    assert!(bad_utf8.push_bytes(&[0xff, 0xfe, b'\n']).is_err());
+    let mut bad_utf8_eof = SseEventParser::new(64);
+    assert!(bad_utf8_eof.push_bytes(&[0xff, 0xfe]).is_ok());
+    assert!(bad_utf8_eof.finish().is_err());
+}
+
+#[test]
+fn helper_arg_aliases_and_metrics_range_validation() {
+    assert_eq!(validate_metrics_range(None).unwrap(), None);
+    assert_eq!(
+        validate_metrics_range(Some("24H".to_string())).unwrap(),
+        Some("24h".to_string())
+    );
+    assert!(validate_metrics_range(Some("90d".to_string())).is_err());
+
+    let mut m = Map::new();
+    m.insert("serverId".to_string(), json!("srv_camel"));
+    m.insert("stopStandalone".to_string(), json!(true));
+    m.insert("graceTimeoutSeconds".to_string(), json!(45));
+    assert_eq!(
+        required_string_arg_any(&m, &["server_id", "serverId"]).unwrap(),
+        "srv_camel"
+    );
+    assert!(required_string_arg_any(&m, &["missing_a", "missing_b"]).is_err());
+    assert_eq!(
+        optional_string_arg_any(&m, &["server_id", "serverId"]).unwrap(),
+        Some("srv_camel".to_string())
+    );
+    assert_eq!(
+        optional_bool_arg_any(&m, &["stop_standalone", "stopStandalone"]).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        optional_i64_arg_any(&m, &["grace_timeout_seconds", "graceTimeoutSeconds"]).unwrap(),
+        Some(45)
+    );
 }
 
 #[test]
@@ -337,12 +435,12 @@ async fn protocol_framing_negotiation_errors_and_shutdown() {
         rpc_request(
             17,
             "prompts/get",
-            Some(json!({ "name": "inspect-server", "arguments": {} })),
+            Some(json!({ "name": "diagnose-server", "arguments": {} })),
         ),
         rpc_request(
             18,
             "prompts/get",
-            Some(json!({ "name": "inspect-server", "arguments": { "server_id": "../bad" } })),
+            Some(json!({ "name": "diagnose-server", "arguments": { "server_id": "../bad" } })),
         ),
     ];
     let req_refs: Vec<&str> = reqs.iter().map(String::as_str).collect();
@@ -512,7 +610,7 @@ async fn read_only_mode_hides_and_blocks_mutating_tools() {
     let responses = run_session(&ctx, McpServerOptions::default(), &refs).await;
 
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 26);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(!is_mutating_tool(name), "mutating tool leaked: {}", name);
@@ -836,6 +934,7 @@ async fn all_read_only_tools_resources_and_prompts_via_wiremock() {
 
     let options = McpServerOptions {
         allow_mutations: false,
+        proxy_remote: false,
         max_log_lines: 50,
         max_file_bytes: 128,
     };
@@ -933,30 +1032,42 @@ async fn all_read_only_tools_resources_and_prompts_via_wiremock() {
         rpc_request(
             31,
             "resources/read",
+            Some(json!({ "uri": "aelion://plugins" })),
+        ),
+        rpc_request(
+            32,
+            "resources/read",
             Some(json!({ "uri": "aelion://audit/recent" })),
         ),
-        // Prompts
-        rpc_request(32, "prompts/list", None),
-        rpc_request(33, "prompts/get", Some(json!({ "name": "triage-fleet" }))),
+        // Canonical Prompts (all 6)
+        rpc_request(33, "prompts/list", None),
         rpc_request(
             34,
             "prompts/get",
-            Some(json!({ "name": "inspect-server", "arguments": { "server_id": "srv_1" } })),
+            Some(json!({ "name": "diagnose-server", "arguments": { "server_id": "srv_1" } })),
         ),
-        rpc_request(
-            35,
-            "prompts/get",
-            Some(json!({ "name": "capacity-review" })),
-        ),
+        rpc_request(35, "prompts/get", Some(json!({ "name": "fleet-overview" }))),
         rpc_request(
             36,
             "prompts/get",
-            Some(json!({ "name": "proxy-sync-check" })),
+            Some(json!({ "name": "audit-review", "arguments": { "action": "command" } })),
         ),
+        rpc_request(
+            37,
+            "prompts/get",
+            Some(json!({ "name": "backup-readiness", "arguments": { "serverId": "srv_1" } })),
+        ),
+        rpc_request(38, "prompts/get", Some(json!({ "name": "triage-fleet" }))),
+        rpc_request(
+            39,
+            "prompts/get",
+            Some(json!({ "name": "capacity-review" })),
+        ),
+        rpc_request(40, "prompts/get", Some(json!({ "name": "audit-review" }))),
     ];
     let refs: Vec<&str> = reqs.iter().map(String::as_str).collect();
     let resps = run_session(&ctx, options, &refs).await;
-    assert_eq!(resps.len(), 36);
+    assert_eq!(resps.len(), 40);
 
     let health = parse_tool_json(&resps[0]);
     assert_eq!(health["health"]["status"], "ok");
@@ -1018,27 +1129,31 @@ async fn all_read_only_tools_resources_and_prompts_via_wiremock() {
     assert_eq!(parse_tool_json(&resps[22])["logs"][0]["id"], "aud_1");
     assert_eq!(parse_tool_json(&resps[23])[0]["id"], "job_1");
 
-    // Resources
+    // Resources (all 7 including aelion://plugins)
     assert_eq!(
         resps[24]["result"]["resources"].as_array().unwrap().len(),
-        6
+        7
     );
-    for resp in &resps[25..=30] {
+    for resp in &resps[25..=31] {
         let content = &resp["result"]["contents"][0];
         assert_eq!(content["mimeType"], "application/json");
         let parsed: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
         assert!(!parsed.is_null());
     }
 
-    // Prompts
-    assert_eq!(resps[31]["result"]["prompts"].as_array().unwrap().len(), 4);
-    for resp in &resps[32..=35] {
+    // Prompts (canonical 6)
+    assert_eq!(resps[32]["result"]["prompts"].as_array().unwrap().len(), 6);
+    for resp in &resps[33..=39] {
         let text = resp["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap();
         assert!(!text.is_empty());
     }
     assert!(resps[33]["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("srv_1"));
+    assert!(resps[36]["result"]["messages"][0]["content"]["text"]
         .as_str()
         .unwrap()
         .contains("srv_1"));
@@ -1223,7 +1338,7 @@ async fn mutating_tools_and_validations_via_wiremock() {
         .as_str()
         .unwrap()
         .contains("--allow-mutations"));
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
 
     assert_eq!(parse_tool_json(&resps[2])["action"], "restart");
     assert_eq!(resps[3]["result"]["isError"], json!(true));
@@ -1428,6 +1543,570 @@ async fn secret_redaction_and_edge_cases() {
     let mut bad_bool = Map::new();
     bad_bool.insert("enabled".to_string(), json!("yes"));
     assert!(optional_bool_arg(&bad_bool, "enabled").is_err());
+
+    cleanup_config(&cfg_path);
+}
+
+#[tokio::test]
+async fn wave_e_new_read_and_mutating_tools_via_wiremock() {
+    init_test_output();
+    let server = MockServer::start().await;
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("wave_e_mcp.json");
+    save_authenticated_config(&cfg_path, &server.uri(), AuthKind::ApiKey, "ak_wave_e_mcp");
+    let ctx = test_context(server.uri(), cfg_path.clone());
+
+    // Read tool mocks
+    Mock::given(method("GET"))
+        .and(path("/api/nodes/node_1/inventory"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "nodeId": "node_1",
+                "runningServers": [{ "serverId": "srv_1", "serverName": "Lobby-1", "port": 25565 }]
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/players"))
+        .and(query_param("serverId", "srv_1"))
+        .and(query_param("groupId", "grp_1"))
+        .and(query_param("search", "Steve"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "total": 1,
+                "players": [{
+                    "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                    "username": "Steve",
+                    "serverId": "srv_1",
+                    "pingMs": 18
+                }]
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/templates/tpl_1/files"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "uploadedCount": 2,
+                "totalSize": 128,
+                "fileCount": 2,
+                "files": [
+                    { "path": "server.properties", "size": 64, "checksum": "abc", "isDirectory": false },
+                    { "path": "plugins/config.yml", "size": 64, "checksum": "def", "isDirectory": false }
+                ]
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/templates/tpl_1/files/plugins/config.yml/content",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "path": "plugins/config.yml",
+                "content": "enabled: true\n",
+                "size": 14
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/templates/tpl_1/files/huge.txt/content"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "path": "huge.txt",
+                "content": "z".repeat(256),
+                "size": 256
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/servers/srv_1/metrics"))
+        .and(query_param("range", "24h"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "serverId": "srv_1",
+                "range": "24h",
+                "samples": [{ "tps": 20.0, "cpu": 12.5 }]
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/metrics/fleet"))
+        .and(query_param("range", "7d"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "range": "7d",
+                "totalPlayers": 42
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/system/update-status"))
+        .and(query_param("channel", "stable"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "currentVersion": "0.9.0",
+                "latestVersion": "0.9.1",
+                "updateAvailable": true
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/notifications/channels"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!([{
+                "id": "ch_1",
+                "name": "Ops Discord",
+                "type": "discord",
+                "enabled": true,
+                "events": ["node.offline"]
+            }]))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/schedules"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!([{
+                "id": "sch_1",
+                "name": "Nightly Restart",
+                "cronExpr": "0 4 * * *",
+                "timezone": "UTC",
+                "targetType": "fleet",
+                "action": "graceful_restart",
+                "enabled": true
+            }]))),
+        )
+        .mount(&server)
+        .await;
+
+    // Mutation tool mocks
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_1/template-rollout"))
+        .and(body_json(json!({ "mode": "gradual" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "rolloutActive": true
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/drain"))
+        .and(body_json(json!({
+            "reason": "kernel patch",
+            "stopStandalone": true,
+            "graceTimeoutSeconds": 120
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "nodeId": "node_1",
+                "phase": "draining"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/nodes/node_1/drain/stop"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "nodeId": "node_1",
+                "isDraining": false
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_1/drain-capacity"))
+        .and(body_json(json!({ "kickMessage": "Server closing" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "id": "grp_1",
+                "status": "draining"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/players/550e8400-e29b-41d4-a716-446655440000/transfer",
+        ))
+        .and(body_json(json!({ "targetGroupId": "grp_lobby" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "transferred": true,
+                "target": "grp_lobby"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/plugins/aelion/aero/prefetch"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "jobId": "job_pref_1"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/plugins/custom/my_src/prefetch"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "sourceId": "my_src"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/backups/snap_1/restore"))
+        .and(body_json(json!({
+            "options": {
+                "createSnapshot": true,
+                "autoStart": false
+            }
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "restored": true
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    let opts = McpServerOptions {
+        allow_mutations: true,
+        proxy_remote: false,
+        max_log_lines: 50,
+        max_file_bytes: 128,
+    };
+
+    let reqs = vec![
+        tool_call_request(1, "get_node_inventory", json!({ "node_id": "node_1" })),
+        tool_call_request(
+            2,
+            "list_aero_players",
+            json!({ "server_id": "srv_1", "group_id": "grp_1", "search": "Steve" }),
+        ),
+        tool_call_request(3, "list_template_files", json!({ "template_id": "tpl_1" })),
+        tool_call_request(
+            4,
+            "list_template_files",
+            json!({ "template_id": "tpl_1", "path": "plugins" }),
+        ),
+        tool_call_request(
+            5,
+            "read_template_file",
+            json!({ "template_id": "tpl_1", "path": "plugins/config.yml" }),
+        ),
+        tool_call_request(
+            6,
+            "read_template_file",
+            json!({ "template_id": "tpl_1", "path": ".aelion-secret.ae" }),
+        ),
+        tool_call_request(
+            7,
+            "read_template_file",
+            json!({ "template_id": "tpl_1", "path": "huge.txt" }),
+        ),
+        tool_call_request(
+            8,
+            "get_server_metrics",
+            json!({ "server_id": "srv_1", "range": "24h" }),
+        ),
+        tool_call_request(9, "get_fleet_metrics", json!({ "range": "7d" })),
+        tool_call_request(10, "get_update_status", json!({ "channel": "stable" })),
+        tool_call_request(11, "get_update_status", json!({ "channel": "beta" })),
+        tool_call_request(12, "list_alerts", json!({})),
+        tool_call_request(13, "list_schedules", json!({})),
+        // Mutations
+        tool_call_request(
+            14,
+            "trigger_template_rollout",
+            json!({ "group_id": "grp_1", "mode": "gradual" }),
+        ),
+        tool_call_request(
+            15,
+            "trigger_template_rollout",
+            json!({ "group_id": "grp_1", "mode": "invalid" }),
+        ),
+        tool_call_request(
+            16,
+            "drain_node",
+            json!({
+                "node_id": "node_1",
+                "reason": "kernel patch",
+                "stop_standalone": true,
+                "grace_timeout_seconds": 120
+            }),
+        ),
+        tool_call_request(
+            17,
+            "drain_node",
+            json!({ "node_id": "node_1", "grace_timeout_seconds": 0 }),
+        ),
+        tool_call_request(18, "undrain_node", json!({ "node_id": "node_1" })),
+        tool_call_request(
+            19,
+            "drain_group_capacity",
+            json!({ "group_id": "grp_1", "kick_message": "Server closing" }),
+        ),
+        tool_call_request(
+            20,
+            "transfer_aero_player",
+            json!({
+                "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                "target_group_id": "grp_lobby"
+            }),
+        ),
+        tool_call_request(
+            21,
+            "transfer_aero_player",
+            json!({ "uuid": "550e8400-e29b-41d4-a716-446655440000" }),
+        ),
+        tool_call_request(
+            22,
+            "transfer_aero_player",
+            json!({
+                "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                "target_server_id": "srv_1",
+                "target_group_id": "grp_1"
+            }),
+        ),
+        tool_call_request(23, "prefetch_plugin", json!({ "package_id": "aero" })),
+        tool_call_request(
+            24,
+            "prefetch_plugin",
+            json!({ "package_id": "my_src", "custom": true }),
+        ),
+        // restore_server_backup requires explicit confirm: true
+        tool_call_request(
+            25,
+            "restore_server_backup",
+            json!({ "server_id": "srv_1", "snapshot_id": "snap_1" }),
+        ),
+        tool_call_request(
+            26,
+            "restore_server_backup",
+            json!({ "server_id": "srv_1", "snapshot_id": "snap_1", "confirm": false }),
+        ),
+        tool_call_request(
+            27,
+            "restore_server_backup",
+            json!({
+                "server_id": "srv_1",
+                "snapshot_id": "snap_1",
+                "confirm": true,
+                "auto_start": false
+            }),
+        ),
+    ];
+
+    let refs: Vec<&str> = reqs.iter().map(String::as_str).collect();
+    let resps = run_session(&ctx, opts, &refs).await;
+    assert_eq!(resps.len(), 27);
+
+    assert_eq!(parse_tool_json(&resps[0])["nodeId"], "node_1");
+    assert_eq!(parse_tool_json(&resps[1])["total"], 1);
+    assert_eq!(parse_tool_json(&resps[2])["fileCount"], 2);
+    assert_eq!(parse_tool_json(&resps[3])["fileCount"], 1);
+    assert!(parse_tool_json(&resps[4])["content"]
+        .as_str()
+        .unwrap()
+        .contains("enabled: true"));
+    assert_eq!(resps[5]["result"]["isError"], json!(true));
+    assert_eq!(resps[6]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[7])["range"], "24h");
+    assert_eq!(parse_tool_json(&resps[8])["totalPlayers"], 42);
+    assert_eq!(parse_tool_json(&resps[9])["latestVersion"], "0.9.1");
+    assert_eq!(resps[10]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[11])[0]["id"], "ch_1");
+    assert_eq!(parse_tool_json(&resps[12])[0]["id"], "sch_1");
+
+    assert_eq!(parse_tool_json(&resps[13])["mode"], "gradual");
+    assert_eq!(resps[14]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[15])["phase"], "draining");
+    assert_eq!(resps[16]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[17])["isDraining"], false);
+    assert_eq!(parse_tool_json(&resps[18])["status"], "draining");
+    assert_eq!(parse_tool_json(&resps[19])["transferred"], true);
+    assert_eq!(resps[20]["result"]["isError"], json!(true));
+    assert_eq!(resps[21]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[22])["jobId"], "job_pref_1");
+    assert_eq!(parse_tool_json(&resps[23])["sourceId"], "my_src");
+    assert_eq!(resps[24]["result"]["isError"], json!(true));
+    assert_eq!(resps[25]["result"]["isError"], json!(true));
+    assert_eq!(parse_tool_json(&resps[26])["snapshotId"], "snap_1");
+
+    cleanup_config(&cfg_path);
+}
+
+#[tokio::test]
+async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
+    init_test_output();
+    let server = MockServer::start().await;
+    let dir = tempdir().unwrap();
+    let secret_key = "ak_remote_proxy_secret_777";
+    let cfg_path = dir.path().join("proxy_remote.json");
+    save_authenticated_config(&cfg_path, &server.uri(), AuthKind::ApiKey, secret_key);
+    let ctx = test_context(server.uri(), cfg_path.clone());
+
+    // 1. initialize returns application/json + Mcp-Session-Id
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("x-api-key", secret_key))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/json")
+                .insert_header("Mcp-Session-Id", "sess-remote-42")
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "protocolVersion": "2025-03-26", "serverInfo": { "name": "aelion-cloud" } }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Notification forwards Mcp-Session-Id and gets 202 Accepted (emits nothing)
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "sess-remote-42"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3. SSE text/event-stream response with Mcp-Session-Id forwarded
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "sess-remote-42"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream; charset=utf-8")
+                .set_body_string(
+                    ": heartbeat\n\
+                     event: message\n\
+                     data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n\
+                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"health_check\"}]}}\n\n",
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 4. Non-2xx error echoes secret -> redacted into JSON-RPC error frame
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "sess-remote-42"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "ping"
+        })))
+        .respond_with(ResponseTemplate::new(502).set_body_json(json!({
+            "error": { "message": format!("upstream rejected {}", secret_key) }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let input_lines = [
+        "   ".to_string(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }).to_string(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string(),
+        "{invalid-json".to_string(),
+    ];
+    let raw_in = format!("{}\n", input_lines.join("\n"));
+    let mut output = Vec::new();
+    serve_proxy_remote_with_io_and_shutdown(
+        Cursor::new(raw_in.into_bytes()),
+        &mut output,
+        &ctx,
+        MAX_RPC_LINE_BYTES,
+        std::future::pending::<()>(),
+    )
+    .await
+    .unwrap();
+
+    let frames: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Expect: initialize result (1) + 2 SSE frames (progress + tools/list) + 502 error frame + parse error = 5 frames
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[0]["id"], 1);
+    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "aelion-cloud");
+    assert_eq!(frames[1]["method"], "notifications/progress");
+    assert_eq!(frames[2]["id"], 2);
+    assert_eq!(frames[2]["result"]["tools"][0]["name"], "health_check");
+    assert_eq!(frames[3]["id"], 3);
+    assert_eq!(frames[3]["error"]["code"], JSONRPC_INTERNAL_ERROR);
+    let err_msg = frames[3]["error"]["message"].as_str().unwrap();
+    assert!(!err_msg.contains(secret_key));
+    assert!(err_msg.contains("[REDACTED]"));
+    assert_eq!(frames[4]["error"]["code"], JSONRPC_PARSE_ERROR);
+
+    // Unauthenticated context fails immediately
+    let unauth_ctx = test_context(server.uri(), dir.path().join("unauth_proxy.json"));
+    let mut out_unauth = Vec::new();
+    assert!(matches!(
+        serve_proxy_remote_with_io_and_shutdown(
+            Cursor::new(Vec::new()),
+            &mut out_unauth,
+            &unauth_ctx,
+            MAX_RPC_LINE_BYTES,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err(),
+        CliError::Auth(_)
+    ));
+
+    // Oversized line & invalid UTF-8 + clean signal shutdown
+    let (tx, rx) = oneshot::channel::<()>();
+    let _ = tx.send(());
+    let mut out_sig = Vec::new();
+    let (client_io, _server_io) = tokio::io::duplex(64);
+    serve_proxy_remote_with_io_and_shutdown(
+        BufReader::new(client_io),
+        &mut out_sig,
+        &ctx,
+        64,
+        async {
+            let _ = rx.await;
+        },
+    )
+    .await
+    .unwrap();
+    assert!(out_sig.is_empty());
 
     cleanup_config(&cfg_path);
 }

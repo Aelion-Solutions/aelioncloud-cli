@@ -1214,6 +1214,30 @@ impl ApiClient {
 
         Ok(ConnectStream::new(response, gzip_allowed))
     }
+
+    pub async fn post_mcp_raw(&self, body: &str, session_id: Option<&str>) -> Result<Response> {
+        let client =
+            Self::build_streaming_client(self.connect_timeout).map_err(CliError::Config)?;
+        let mut req = self
+            .request_with_client(&client, Method::POST, "/mcp")?
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if sid.contains('\r') || sid.contains('\n') {
+                return Err(CliError::Config(
+                    "Mcp-Session-Id header contains invalid control characters".to_string(),
+                ));
+            }
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        let response = req.body(body.to_string()).send().await?;
+        tracing::debug!(
+            path = "/mcp",
+            status = %response.status(),
+            "received remote mcp response"
+        );
+        Ok(response)
+    }
 }
 
 pub(crate) fn is_retryable_method(method: &Method) -> bool {

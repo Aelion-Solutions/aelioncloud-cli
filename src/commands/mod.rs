@@ -15,6 +15,7 @@ pub mod logs;
 pub mod maintenance;
 pub mod mcp;
 pub mod nodes;
+pub mod players;
 pub mod plugins;
 pub mod schedules;
 pub mod servers;

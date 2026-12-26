@@ -7,9 +7,10 @@ use crate::error::{redact_secrets, CliError, Result};
 use crate::signal::global_shield;
 use crate::types::{
     AelionPluginsResponse, AuditLogList, ConsoleCommandRequest, ConsoleCommandResult,
-    DetailedHealth, FileContentResponse, JobInfo, Node, ProxyChildrenResponse, ProxyRelationEdge,
-    PublicHealth, RestConsoleCommandRequest, RestConsoleCommandResponse, Server, ServerBackup,
-    ServerFileEntry, ServerGroup, SystemLogList, Template, User,
+    DetailedHealth, FileContentResponse, JobInfo, NetworkPlayersResponse, Node,
+    NotificationChannel, PlayerTransferRequest, ProxyChildrenResponse, ProxyRelationEdge,
+    PublicHealth, RestConsoleCommandRequest, RestConsoleCommandResponse, ScheduledTask, Server,
+    ServerBackup, ServerFileEntry, ServerGroup, SystemLogList, Template, TemplateFilesResult, User,
 };
 use serde_json::{json, Map, Value};
 use std::future::Future;
@@ -40,6 +41,7 @@ pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpServerOptions {
     pub allow_mutations: bool,
+    pub proxy_remote: bool,
     pub max_log_lines: usize,
     pub max_file_bytes: usize,
 }
@@ -48,6 +50,7 @@ impl Default for McpServerOptions {
     fn default() -> Self {
         Self {
             allow_mutations: false,
+            proxy_remote: false,
             max_log_lines: DEFAULT_MAX_LOG_LINES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
@@ -58,6 +61,7 @@ impl McpServerOptions {
     pub fn from_serve_args(parent: &McpServeArgs, sub: Option<&McpServeArgs>) -> Result<Self> {
         let allow_mutations = parent.allow_mutations || sub.is_some_and(|s| s.allow_mutations);
         let read_only = parent.read_only || sub.is_some_and(|s| s.read_only);
+        let proxy_remote = parent.proxy_remote || sub.is_some_and(|s| s.proxy_remote);
         if allow_mutations && read_only {
             return Err(CliError::Config(
                 "Cannot combine --allow-mutations with --read-only".to_string(),
@@ -86,6 +90,7 @@ impl McpServerOptions {
 
         Ok(Self {
             allow_mutations,
+            proxy_remote,
             max_log_lines: raw_log_lines.min(MAX_LOG_LINES_CAP),
             max_file_bytes: raw_file_bytes.min(MAX_FILE_BYTES_CAP),
         })
@@ -102,7 +107,12 @@ pub async fn run(context: &CommandContext, args: &McpArgs) -> Result<()> {
             let options = McpServerOptions::from_serve_args(&args.serve, Some(sub))?;
             serve_stdio(context, options).await
         }
-        Some(McpCommands::Config(cfg)) => print_config(context, cfg, args.serve.allow_mutations),
+        Some(McpCommands::Config(cfg)) => print_config(
+            context,
+            cfg,
+            args.serve.allow_mutations,
+            args.serve.proxy_remote,
+        ),
     }
 }
 
@@ -115,20 +125,29 @@ async fn serve_stdio(context: &CommandContext, options: McpServerOptions) -> Res
             std::future::pending::<()>().await;
         }
     };
-    serve_with_io_and_shutdown(stdin, stdout, context, options, MAX_RPC_LINE_BYTES, ctrl_c).await
+    if options.proxy_remote {
+        serve_proxy_remote_with_io_and_shutdown(stdin, stdout, context, MAX_RPC_LINE_BYTES, ctrl_c)
+            .await
+    } else {
+        serve_with_io_and_shutdown(stdin, stdout, context, options, MAX_RPC_LINE_BYTES, ctrl_c)
+            .await
+    }
 }
 
 pub fn print_config(
     context: &CommandContext,
     args: &McpConfigArgs,
     parent_allow_mutations: bool,
+    parent_proxy_remote: bool,
 ) -> Result<()> {
     let allow_mutations = args.allow_mutations || parent_allow_mutations;
+    let proxy_remote = args.proxy_remote || parent_proxy_remote;
     let command = resolve_client_command(args.client);
     let snippet = build_client_config(
         args.client,
         &command,
         allow_mutations,
+        proxy_remote,
         context.global().profile.as_deref(),
         context.global().host.as_deref(),
     );
@@ -151,6 +170,7 @@ pub(crate) fn build_client_config(
     client: McpConfigClient,
     command: &str,
     allow_mutations: bool,
+    proxy_remote: bool,
     profile: Option<&str>,
     host: Option<&str>,
 ) -> Value {
@@ -165,7 +185,9 @@ pub(crate) fn build_client_config(
     }
     args.push("mcp".to_string());
     args.push("serve".to_string());
-    if allow_mutations {
+    if proxy_remote {
+        args.push("--proxy-remote".to_string());
+    } else if allow_mutations {
         args.push("--allow-mutations".to_string());
     }
 
@@ -328,6 +350,352 @@ where
     Ok(())
 }
 
+/// Incremental Server-Sent Events (SSE) parser for MCP Streamable HTTP (`text/event-stream`).
+#[derive(Debug, Default)]
+pub(crate) struct SseEventParser {
+    line_buf: Vec<u8>,
+    data_lines: Vec<String>,
+    buffered_data_bytes: usize,
+    max_event_bytes: usize,
+}
+
+impl SseEventParser {
+    pub(crate) fn new(max_event_bytes: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            data_lines: Vec::new(),
+            buffered_data_bytes: 0,
+            max_event_bytes,
+        }
+    }
+
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<String>> {
+        let mut events = Vec::new();
+        for &byte in chunk {
+            if byte == b'\n' {
+                if self.line_buf.last() == Some(&b'\r') {
+                    self.line_buf.pop();
+                }
+                let line = String::from_utf8(std::mem::take(&mut self.line_buf)).map_err(|_| {
+                    CliError::Api("Remote MCP SSE stream contained invalid UTF-8".to_string())
+                })?;
+                if let Some(event) = self.process_line(&line)? {
+                    events.push(event);
+                }
+            } else {
+                if self.line_buf.len() >= self.max_event_bytes {
+                    return Err(CliError::Api(format!(
+                        "Remote MCP SSE line exceeds maximum allowed size ({} bytes)",
+                        self.max_event_bytes
+                    )));
+                }
+                self.line_buf.push(byte);
+            }
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<Vec<String>> {
+        let mut events = Vec::new();
+        if !self.line_buf.is_empty() {
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let line = String::from_utf8(std::mem::take(&mut self.line_buf)).map_err(|_| {
+                CliError::Api("Remote MCP SSE stream contained invalid UTF-8".to_string())
+            })?;
+            if let Some(event) = self.process_line(&line)? {
+                events.push(event);
+            }
+        }
+        if let Some(event) = self.flush_event() {
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    fn process_line(&mut self, line: &str) -> Result<Option<String>> {
+        if line.is_empty() {
+            return Ok(self.flush_event());
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            let next_bytes = self
+                .buffered_data_bytes
+                .saturating_add(value.len())
+                .saturating_add(1);
+            if next_bytes > self.max_event_bytes {
+                return Err(CliError::Api(format!(
+                    "Remote MCP SSE event exceeds maximum allowed size ({} bytes)",
+                    self.max_event_bytes
+                )));
+            }
+            self.buffered_data_bytes = next_bytes;
+            self.data_lines.push(value.to_string());
+        }
+        Ok(None)
+    }
+
+    fn flush_event(&mut self) -> Option<String> {
+        self.buffered_data_bytes = 0;
+        if self.data_lines.is_empty() {
+            return None;
+        }
+        let joined = std::mem::take(&mut self.data_lines).join("\n");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn sanitize_proxy_error(raw: &str, config: &Config) -> String {
+    let mut text = redact_secrets(raw);
+    for secret in [config.token.as_deref(), config.refresh_token.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() && text.contains(trimmed) {
+            text = text.replace(trimmed, "[REDACTED]");
+        }
+    }
+    text
+}
+
+pub(crate) async fn serve_proxy_remote_with_io_and_shutdown<R, W, S>(
+    mut reader: R,
+    mut writer: W,
+    context: &CommandContext,
+    max_line_bytes: usize,
+    shutdown: S,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: Future<Output = ()>,
+{
+    let config = context.require_auth()?;
+    let client = ApiClient::new(config.clone());
+    let mut session_id: Option<String> = None;
+
+    tracing::info!(host = %config.host, "mcp remote proxy stdio bridge started");
+    tokio::pin!(shutdown);
+
+    loop {
+        let next_line = tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                tracing::info!("mcp remote proxy shutting down cleanly on signal");
+                break;
+            }
+            line = read_bounded_line(&mut reader, max_line_bytes) => line?,
+        };
+
+        let raw = match next_line {
+            BoundedLine::Eof => {
+                tracing::info!("mcp remote proxy shutting down cleanly on stdin eof");
+                break;
+            }
+            BoundedLine::TooLarge => {
+                let err_frame = jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    &format!(
+                        "JSON-RPC request line exceeds maximum allowed size of {} bytes",
+                        max_line_bytes
+                    ),
+                );
+                write_rpc_frame(&mut writer, &err_frame).await?;
+                continue;
+            }
+            BoundedLine::InvalidUtf8 => {
+                let err_frame = jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    "Invalid UTF-8 in JSON-RPC request frame",
+                );
+                write_rpc_frame(&mut writer, &err_frame).await?;
+                continue;
+            }
+            BoundedLine::Line(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                trimmed.to_string()
+            }
+        };
+
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(val) => val,
+            Err(err) => {
+                let err_frame = jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    &format!("Parse error: {}", err),
+                );
+                write_rpc_frame(&mut writer, &err_frame).await?;
+                continue;
+            }
+        };
+
+        let request_id = parsed.as_object().and_then(|obj| obj.get("id")).cloned();
+
+        let response = match client.post_mcp_raw(&raw, session_id.as_deref()).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(id) = request_id {
+                    let msg = sanitize_cli_error(&err, Some(&config));
+                    let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &msg);
+                    write_rpc_frame(&mut writer, &err_frame).await?;
+                }
+                continue;
+            }
+        };
+
+        if let Some(next_sid) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.contains('\r') && !v.contains('\n'))
+        {
+            session_id = Some(next_sid.to_string());
+        }
+
+        let status = response.status();
+        if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
+            continue;
+        }
+
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&body_text)
+                .ok()
+                .and_then(|val| {
+                    val.get("error")
+                        .and_then(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())
+                        })
+                        .or_else(|| val.get("message").and_then(Value::as_str))
+                        .map(str::to_string)
+                })
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| body_text.trim().to_string());
+            if let Some(id) = request_id {
+                let message = if detail.is_empty() {
+                    format!("Remote MCP endpoint returned HTTP {}", status)
+                } else {
+                    format!("Remote MCP endpoint returned HTTP {}: {}", status, detail)
+                };
+                let sanitized = sanitize_proxy_error(&message, &config);
+                let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &sanitized);
+                write_rpc_frame(&mut writer, &err_frame).await?;
+            }
+            continue;
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if content_type.starts_with("text/event-stream") {
+            let mut parser = SseEventParser::new(max_line_bytes);
+            let mut resp = response;
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => match parser.push_bytes(&chunk) {
+                        Ok(events) => {
+                            for event_data in events {
+                                if let Ok(frame) = serde_json::from_str::<Value>(&event_data) {
+                                    write_rpc_frame(&mut writer, &frame).await?;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            stream_err = Some(sanitize_cli_error(&err, Some(&config)));
+                            break;
+                        }
+                    },
+                    Ok(None) => match parser.finish() {
+                        Ok(events) => {
+                            for event_data in events {
+                                if let Ok(frame) = serde_json::from_str::<Value>(&event_data) {
+                                    write_rpc_frame(&mut writer, &frame).await?;
+                                }
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            stream_err = Some(sanitize_cli_error(&err, Some(&config)));
+                            break;
+                        }
+                    },
+                    Err(err) => {
+                        stream_err = Some(sanitize_proxy_error(&err.to_string(), &config));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(msg) = stream_err {
+                if let Some(id) = request_id {
+                    let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &msg);
+                    write_rpc_frame(&mut writer, &err_frame).await?;
+                }
+            }
+        } else {
+            let body_text = match response.text().await {
+                Ok(text) => text,
+                Err(err) => {
+                    if let Some(id) = request_id {
+                        let msg = sanitize_proxy_error(&err.to_string(), &config);
+                        let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &msg);
+                        write_rpc_frame(&mut writer, &err_frame).await?;
+                    }
+                    continue;
+                }
+            };
+            let trimmed = body_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(frame) => {
+                    write_rpc_frame(&mut writer, &frame).await?;
+                }
+                Err(err) => {
+                    if let Some(id) = request_id {
+                        let msg = format!("Invalid JSON returned by remote MCP endpoint: {}", err);
+                        let err_frame = jsonrpc_error(
+                            id,
+                            JSONRPC_INTERNAL_ERROR,
+                            &sanitize_proxy_error(&msg, &config),
+                        );
+                        write_rpc_frame(&mut writer, &err_frame).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    writer.flush().await?;
+    Ok(())
+}
+
 struct McpServer<'a> {
     context: &'a CommandContext,
     options: McpServerOptions,
@@ -450,7 +818,7 @@ impl<'a> McpServer<'a> {
             .and_then(Value::as_str);
         let protocol_version = negotiate_protocol_version(requested);
         let instructions = if self.options.allow_mutations {
-            "Aelion Cloud MCP server running with --allow-mutations enabled. Read-only fleet inspection tools plus guarded operational tools (server_power start/stop/restart, server_command, group_scale, create_server_backup) are available. Destructive delete/wipe/revoke operations are disabled."
+            "Aelion Cloud MCP server running with --allow-mutations enabled. Read-only fleet inspection tools plus guarded operational tools (server_power, server_command, group_scale, create_server_backup, trigger_template_rollout, drain_node, undrain_node, drain_group_capacity, transfer_aero_player, prefetch_plugin, and confirmed restore_server_backup) are available. Destructive delete/wipe/revoke operations are disabled."
         } else {
             "Aelion Cloud MCP server running in read-only mode (default). Only non-mutating fleet inspection tools, resources, and prompts are enabled. Restart with --allow-mutations to opt into guarded operational tools."
         };
@@ -604,10 +972,35 @@ impl<'a> McpServer<'a> {
                 let jobs: Vec<JobInfo> = client.get("/api/jobs").await?;
                 Ok(serde_json::to_value(jobs)?)
             }
+            "get_node_inventory" => self.tool_get_node_inventory(args).await,
+            "list_aero_players" => self.tool_list_aero_players(args).await,
+            "list_template_files" => self.tool_list_template_files(args).await,
+            "read_template_file" => self.tool_read_template_file(args).await,
+            "get_server_metrics" => self.tool_get_server_metrics(args).await,
+            "get_fleet_metrics" => self.tool_get_fleet_metrics(args).await,
+            "get_update_status" => self.tool_get_update_status(args).await,
+            "list_alerts" => {
+                let client = self.authed_client()?;
+                let alerts: Vec<NotificationChannel> =
+                    client.get("/api/notifications/channels").await?;
+                Ok(serde_json::to_value(alerts)?)
+            }
+            "list_schedules" => {
+                let client = self.authed_client()?;
+                let schedules: Vec<ScheduledTask> = client.get("/api/schedules").await?;
+                Ok(serde_json::to_value(schedules)?)
+            }
             "server_power" => self.tool_server_power(args).await,
             "server_command" => self.tool_server_command(args).await,
             "group_scale" => self.tool_group_scale(args).await,
             "create_server_backup" => self.tool_create_server_backup(args).await,
+            "trigger_template_rollout" => self.tool_trigger_template_rollout(args).await,
+            "drain_node" => self.tool_drain_node(args).await,
+            "undrain_node" => self.tool_undrain_node(args).await,
+            "drain_group_capacity" => self.tool_drain_group_capacity(args).await,
+            "transfer_aero_player" => self.tool_transfer_aero_player(args).await,
+            "prefetch_plugin" => self.tool_prefetch_plugin(args).await,
+            "restore_server_backup" => self.tool_restore_server_backup(args).await,
             _ => Err(CliError::Config(format!("Unknown tool: {}", name))),
         }
     }
@@ -1016,6 +1409,324 @@ impl<'a> McpServer<'a> {
         }))
     }
 
+    async fn tool_get_node_inventory(&self, args: &Map<String, Value>) -> Result<Value> {
+        let node_id = required_string_arg_any(args, &["node_id", "nodeId"])?;
+        let encoded = ApiClient::encode_path_segment(&node_id)?;
+        let client = self.authed_client()?;
+        let inventory: Value = client
+            .get(&format!("/api/nodes/{}/inventory", encoded))
+            .await?;
+        Ok(inventory)
+    }
+
+    async fn tool_list_aero_players(&self, args: &Map<String, Value>) -> Result<Value> {
+        let mut params = Vec::new();
+        if let Some(server_id) = optional_string_arg_any(args, &["server_id", "serverId"])? {
+            params.push(("serverId", server_id));
+        }
+        if let Some(group_id) = optional_string_arg_any(args, &["group_id", "groupId"])? {
+            params.push(("groupId", group_id));
+        }
+        if let Some(search) = optional_string_arg(args, "search")? {
+            params.push(("search", search));
+        }
+        let endpoint = if params.is_empty() {
+            "/api/players".to_string()
+        } else {
+            ApiClient::build_query_path("/api/players", &params)?
+        };
+        let client = self.authed_client()?;
+        let players: NetworkPlayersResponse = client.get(&endpoint).await?;
+        Ok(serde_json::to_value(players)?)
+    }
+
+    async fn tool_list_template_files(&self, args: &Map<String, Value>) -> Result<Value> {
+        let template_id = required_string_arg_any(args, &["template_id", "templateId"])?;
+        let encoded_id = ApiClient::encode_path_segment(&template_id)?;
+        let raw_path = optional_string_arg(args, "path")?.unwrap_or_default();
+        let normalized = validate_server_file_path(&raw_path, true)?;
+
+        let client = self.authed_client()?;
+        let listing: TemplateFilesResult = client
+            .get(&format!("/api/templates/{}/files", encoded_id))
+            .await?;
+        let filtered: Vec<_> = if normalized.is_empty() {
+            listing.files
+        } else {
+            let prefix = format!("{}/", normalized);
+            listing
+                .files
+                .into_iter()
+                .filter(|item| item.path == normalized || item.path.starts_with(&prefix))
+                .collect()
+        };
+        Ok(json!({
+            "templateId": template_id.trim(),
+            "path": if normalized.is_empty() { "/" } else { &normalized },
+            "fileCount": filtered.len(),
+            "totalSize": listing.total_size,
+            "files": filtered,
+        }))
+    }
+
+    async fn tool_read_template_file(&self, args: &Map<String, Value>) -> Result<Value> {
+        let template_id = required_string_arg_any(args, &["template_id", "templateId"])?;
+        let encoded_id = ApiClient::encode_path_segment(&template_id)?;
+        let raw_path = required_string_arg(args, "path")?;
+        let normalized = validate_server_file_path(&raw_path, false)?;
+
+        if is_blocked_secret_file(&normalized) {
+            return Err(CliError::Forbidden(format!(
+                "Reading protected Aelion credential file '{}' is blocked by MCP security policy",
+                normalized
+            )));
+        }
+
+        let encoded_path = ApiClient::encode_path_segments(&normalized);
+        let client = self.authed_client()?;
+        let file: FileContentResponse = client
+            .get(&format!(
+                "/api/templates/{}/files/{}/content",
+                encoded_id, encoded_path
+            ))
+            .await?;
+        let reported_bytes = file
+            .size
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(0);
+        let actual_bytes = file.content.len().max(reported_bytes);
+        if actual_bytes > self.options.max_file_bytes {
+            return Err(CliError::Config(format!(
+                "File '{}' exceeds max_file_bytes limit ({} bytes > {} bytes)",
+                normalized, actual_bytes, self.options.max_file_bytes
+            )));
+        }
+        Ok(serde_json::to_value(file)?)
+    }
+
+    async fn tool_get_server_metrics(&self, args: &Map<String, Value>) -> Result<Value> {
+        let server_id = required_string_arg_any(args, &["server_id", "serverId"])?;
+        let encoded = ApiClient::encode_path_segment(&server_id)?;
+        let range = validate_metrics_range(optional_string_arg(args, "range")?)?;
+        let endpoint = match range {
+            Some(r) => ApiClient::build_query_path(
+                &format!("/api/servers/{}/metrics", encoded),
+                &[("range", r)],
+            )?,
+            None => format!("/api/servers/{}/metrics", encoded),
+        };
+        let client = self.authed_client()?;
+        client.get(&endpoint).await
+    }
+
+    async fn tool_get_fleet_metrics(&self, args: &Map<String, Value>) -> Result<Value> {
+        let range = validate_metrics_range(optional_string_arg(args, "range")?)?;
+        let endpoint = match range {
+            Some(r) => ApiClient::build_query_path("/api/metrics/fleet", &[("range", r)])?,
+            None => "/api/metrics/fleet".to_string(),
+        };
+        let client = self.authed_client()?;
+        client.get(&endpoint).await
+    }
+
+    async fn tool_get_update_status(&self, args: &Map<String, Value>) -> Result<Value> {
+        let channel = optional_string_arg(args, "channel")?.map(|v| v.to_ascii_lowercase());
+        if let Some(ref ch) = channel {
+            if !matches!(ch.as_str(), "stable" | "rc" | "nightly") {
+                return Err(CliError::Config(
+                    "Invalid update channel. Allowed values: stable, rc, nightly".to_string(),
+                ));
+            }
+        }
+        let endpoint = match channel {
+            Some(ch) => {
+                ApiClient::build_query_path("/api/system/update-status", &[("channel", ch)])?
+            }
+            None => "/api/system/update-status".to_string(),
+        };
+        let client = self.authed_client()?;
+        client.get(&endpoint).await
+    }
+
+    async fn tool_trigger_template_rollout(&self, args: &Map<String, Value>) -> Result<Value> {
+        let group_id = required_string_arg_any(args, &["group_id", "groupId"])?;
+        let encoded = ApiClient::encode_path_segment(&group_id)?;
+        let mode = optional_string_arg(args, "mode")?
+            .unwrap_or_else(|| "gradual".to_string())
+            .to_ascii_lowercase();
+        if mode != "gradual" && mode != "full" {
+            return Err(CliError::Config(
+                "Invalid rollout mode. Allowed values: gradual, full".to_string(),
+            ));
+        }
+        let client = self.authed_client()?;
+        let response: Value = client
+            .post(
+                &format!("/api/groups/{}/template-rollout", encoded),
+                &json!({ "mode": mode }),
+            )
+            .await?;
+        Ok(json!({
+            "status": "ok",
+            "groupId": group_id.trim(),
+            "mode": mode,
+            "response": response,
+        }))
+    }
+
+    async fn tool_drain_node(&self, args: &Map<String, Value>) -> Result<Value> {
+        let node_id = required_string_arg_any(args, &["node_id", "nodeId"])?;
+        let encoded = ApiClient::encode_path_segment(&node_id)?;
+        let reason = optional_string_arg(args, "reason")?;
+        let stop_standalone = optional_bool_arg_any(args, &["stop_standalone", "stopStandalone"])?;
+        let grace_timeout =
+            optional_i64_arg_any(args, &["grace_timeout_seconds", "graceTimeoutSeconds"])?;
+        if let Some(secs) = grace_timeout {
+            if secs < 1 {
+                return Err(CliError::Config(
+                    "grace_timeout_seconds must be at least 1".to_string(),
+                ));
+            }
+        }
+
+        let mut payload = Map::new();
+        if let Some(r) = reason {
+            payload.insert("reason".to_string(), json!(r));
+        }
+        if let Some(stop) = stop_standalone {
+            payload.insert("stopStandalone".to_string(), json!(stop));
+        }
+        if let Some(secs) = grace_timeout {
+            payload.insert("graceTimeoutSeconds".to_string(), json!(secs));
+        }
+
+        let client = self.authed_client()?;
+        client
+            .post(
+                &format!("/api/nodes/{}/drain", encoded),
+                &Value::Object(payload),
+            )
+            .await
+    }
+
+    async fn tool_undrain_node(&self, args: &Map<String, Value>) -> Result<Value> {
+        let node_id = required_string_arg_any(args, &["node_id", "nodeId"])?;
+        let encoded = ApiClient::encode_path_segment(&node_id)?;
+        let client = self.authed_client()?;
+        client
+            .post(&format!("/api/nodes/{}/drain/stop", encoded), &json!({}))
+            .await
+    }
+
+    async fn tool_drain_group_capacity(&self, args: &Map<String, Value>) -> Result<Value> {
+        let group_id = required_string_arg_any(args, &["group_id", "groupId"])?;
+        let encoded = ApiClient::encode_path_segment(&group_id)?;
+        let kick_message = optional_string_arg_any(args, &["kick_message", "kickMessage"])?;
+        let body = match kick_message {
+            Some(msg) => json!({ "kickMessage": msg }),
+            None => json!({}),
+        };
+        let client = self.authed_client()?;
+        client
+            .post(&format!("/api/groups/{}/drain-capacity", encoded), &body)
+            .await
+    }
+
+    async fn tool_transfer_aero_player(&self, args: &Map<String, Value>) -> Result<Value> {
+        let uuid = required_string_arg(args, "uuid")?;
+        let encoded = ApiClient::encode_path_segment(&uuid)?;
+        let target_server_id =
+            optional_string_arg_any(args, &["target_server_id", "targetServerId", "server_id"])?;
+        let target_group_id =
+            optional_string_arg_any(args, &["target_group_id", "targetGroupId", "group_id"])?;
+        match (&target_server_id, &target_group_id) {
+            (None, None) => {
+                return Err(CliError::Config(
+                    "Specify either target_server_id or target_group_id".to_string(),
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(CliError::Config(
+                    "Specify only one of target_server_id or target_group_id".to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let body = PlayerTransferRequest {
+            target_server_id,
+            target_group_id,
+        };
+        let client = self.authed_client()?;
+        client
+            .post(&format!("/api/players/{}/transfer", encoded), &body)
+            .await
+    }
+
+    async fn tool_prefetch_plugin(&self, args: &Map<String, Value>) -> Result<Value> {
+        let package_id = required_string_arg_any(
+            args,
+            &[
+                "package_id",
+                "packageId",
+                "package",
+                "source_id",
+                "sourceId",
+            ],
+        )?;
+        let encoded = ApiClient::encode_path_segment(&package_id)?;
+        let custom = optional_bool_arg(args, "custom")?.unwrap_or(false);
+        let endpoint = if custom {
+            format!("/api/plugins/custom/{}/prefetch", encoded)
+        } else {
+            format!("/api/plugins/aelion/{}/prefetch", encoded)
+        };
+        let client = self.authed_client()?;
+        client.post(&endpoint, &json!({})).await
+    }
+
+    async fn tool_restore_server_backup(&self, args: &Map<String, Value>) -> Result<Value> {
+        let server_id = required_string_arg_any(args, &["server_id", "serverId"])?;
+        let snapshot_id = required_string_arg_any(args, &["snapshot_id", "snapshotId"])?;
+        let encoded_server = ApiClient::encode_path_segment(&server_id)?;
+        let encoded_snapshot = ApiClient::encode_path_segment(&snapshot_id)?;
+
+        let confirmed = optional_bool_arg(args, "confirm")?;
+        if confirmed != Some(true) {
+            return Err(CliError::Config(
+                "restore_server_backup overwrites server data and requires explicit confirm: true"
+                    .to_string(),
+            ));
+        }
+
+        let create_snapshot =
+            optional_bool_arg_any(args, &["create_snapshot", "createSnapshot"])?.unwrap_or(true);
+        let auto_start = optional_bool_arg_any(args, &["auto_start", "autoStart"])?.unwrap_or(true);
+
+        let body = json!({
+            "options": {
+                "createSnapshot": create_snapshot,
+                "autoStart": auto_start,
+            }
+        });
+        let client = self.authed_client()?;
+        let response: Value = client
+            .post(
+                &format!(
+                    "/api/servers/{}/backups/{}/restore",
+                    encoded_server, encoded_snapshot
+                ),
+                &body,
+            )
+            .await?;
+        Ok(json!({
+            "status": "ok",
+            "serverId": server_id.trim(),
+            "snapshotId": snapshot_id.trim(),
+            "response": response,
+        }))
+    }
+
     fn handle_resources_list(&self) -> Value {
         json!({
             "resources": [
@@ -1047,6 +1758,12 @@ impl<'a> McpServer<'a> {
                     "uri": "aelion://templates",
                     "name": "Templates",
                     "description": "Server templates, revisions, and node sync state",
+                    "mimeType": "application/json",
+                },
+                {
+                    "uri": "aelion://plugins",
+                    "name": "Plugins",
+                    "description": "Built-in Aelion plugin packages and cache versions",
                     "mimeType": "application/json",
                 },
                 {
@@ -1083,6 +1800,7 @@ impl<'a> McpServer<'a> {
             "aelion://servers" => self.execute_tool("list_servers", &Map::new()).await,
             "aelion://groups" => self.execute_tool("list_groups", &Map::new()).await,
             "aelion://templates" => self.execute_tool("list_templates", &Map::new()).await,
+            "aelion://plugins" => self.execute_tool("list_plugins", &Map::new()).await,
             "aelion://audit/recent" => {
                 let mut args = Map::new();
                 args.insert("limit".to_string(), json!(DEFAULT_AUDIT_LOG_LIMIT));
@@ -1124,13 +1842,8 @@ impl<'a> McpServer<'a> {
         json!({
             "prompts": [
                 {
-                    "name": "triage-fleet",
-                    "description": "Check panel health, nodes, crashed or errored servers, and recent audit activity",
-                    "arguments": [],
-                },
-                {
-                    "name": "inspect-server",
-                    "description": "Inspect a server's live status, allocated resources, files, and recent logs",
+                    "name": "diagnose-server",
+                    "description": "Inspect a server's live status, metrics, console logs, files, and host node health to identify issues",
                     "arguments": [
                         {
                             "name": "server_id",
@@ -1140,13 +1853,40 @@ impl<'a> McpServer<'a> {
                     ],
                 },
                 {
-                    "name": "capacity-review",
-                    "description": "Compare node RAM, disk, and CPU allocations against host hardware and reserved headroom",
+                    "name": "fleet-overview",
+                    "description": "Summarize panel health, connected nodes, active servers, live players, and scaling groups",
                     "arguments": [],
                 },
                 {
-                    "name": "proxy-sync-check",
-                    "description": "Inspect Aero proxy servers and backend routing relations for drift or missing links",
+                    "name": "audit-review",
+                    "description": "Review recent panel audit logs for operational or security anomalies",
+                    "arguments": [
+                        {
+                            "name": "action",
+                            "description": "Optional action filter (e.g. access_violation, command)",
+                            "required": false,
+                        }
+                    ],
+                },
+                {
+                    "name": "backup-readiness",
+                    "description": "Verify a server's backup history and runtime state before maintenance or upgrades",
+                    "arguments": [
+                        {
+                            "name": "server_id",
+                            "description": "Target Aelion Cloud server ID",
+                            "required": true,
+                        }
+                    ],
+                },
+                {
+                    "name": "triage-fleet",
+                    "description": "Check panel health, nodes, crashed or errored servers, and recent audit activity",
+                    "arguments": [],
+                },
+                {
+                    "name": "capacity-review",
+                    "description": "Compare node RAM, disk, and CPU allocations against host hardware and reserved headroom",
                     "arguments": [],
                 },
             ]
@@ -1183,6 +1923,63 @@ impl<'a> McpServer<'a> {
             .unwrap_or_default();
 
         match name {
+            "diagnose-server" => {
+                let server_id = required_string_arg_any(&args, &["server_id", "serverId"])
+                    .and_then(|id| {
+                        let _ = ApiClient::encode_path_segment(&id)?;
+                        Ok(id.trim().to_string())
+                    })
+                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.raw_message()))?;
+                Ok(prompt_response(
+                    &format!("Diagnose server {}", server_id),
+                    &format!(
+                        "Diagnose Aelion Cloud server `{server_id}`:\n\
+                         1. Call `get_server` with `server_id: \"{server_id}\"` to check live status, node placement, players, memory/disk/CPU, and `lastError`.\n\
+                         2. Call `get_server_logs` and `get_server_metrics` for `{server_id}` to review recent errors, CPU/RAM pressure, and TPS.\n\
+                         3. Call `get_node` and `get_node_inventory` for its host node and `list_server_backups` for `{server_id}`.\n\
+                         4. Summarize root causes and concrete next steps."
+                    ),
+                ))
+            }
+            "fleet-overview" => Ok(prompt_response(
+                "Fleet health, players, and inventory overview",
+                "Summarize the current Aelion Cloud fleet:\n\
+                 1. Call `health_check`, `list_nodes`, `list_servers`, and `list_groups`.\n\
+                 2. Call `list_aero_players` and `get_fleet_metrics` for live player count and fleet resource trends.\n\
+                 3. Highlight offline or draining nodes, stopped/errored servers, and group scaling utilization.",
+            )),
+            "audit-review" => {
+                let action = optional_string_arg(&args, "action")
+                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.raw_message()))?;
+                let text = match action {
+                    Some(act) => format!(
+                        "Call `list_audit_logs` with `action: \"{}\"` and summarize notable events, actors, and operational or security anomalies.",
+                        act
+                    ),
+                    None => "Call `list_audit_logs` (limit 50) and summarize recent administrative actions, failed access attempts, and anomalies.".to_string(),
+                };
+                Ok(prompt_response(
+                    "Security and operations audit log review",
+                    &text,
+                ))
+            }
+            "backup-readiness" => {
+                let server_id = required_string_arg_any(&args, &["server_id", "serverId"])
+                    .and_then(|id| {
+                        let _ = ApiClient::encode_path_segment(&id)?;
+                        Ok(id.trim().to_string())
+                    })
+                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.raw_message()))?;
+                Ok(prompt_response(
+                    &format!("Backup readiness check for {}", server_id),
+                    &format!(
+                        "Verify backup readiness for server `{server_id}`:\n\
+                         1. Call `get_server` and `list_server_backups` with `server_id: \"{server_id}\"`.\n\
+                         2. Report latest snapshot age, size, compression, and offsite status.\n\
+                         3. Recommend whether a fresh snapshot should be created before maintenance or upgrades."
+                    ),
+                ))
+            }
             "triage-fleet" => Ok(prompt_response(
                 "Triage Aelion Cloud fleet health, nodes, errored servers, and recent audit logs",
                 "Perform a structured Aelion Cloud fleet triage:\n\
@@ -1192,39 +1989,13 @@ impl<'a> McpServer<'a> {
                  4. Call `list_audit_logs` (limit 25) and `list_jobs` to correlate recent operator changes or failed jobs.\n\
                  5. Summarize top anomalies by severity with concrete read-only follow-up checks.",
             )),
-            "inspect-server" => {
-                let server_id = required_string_arg(&args, "server_id")
-                    .and_then(|id| {
-                        let _ = ApiClient::encode_path_segment(&id)?;
-                        Ok(id.trim().to_string())
-                    })
-                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.raw_message()))?;
-                Ok(prompt_response(
-                    "Inspect a specific server's status, resources, and recent logs",
-                    &format!(
-                        "Inspect Aelion Cloud server `{server_id}`:\n\
-                         1. Call `get_server` with `server_id: \"{server_id}\"` to check live status, node placement, players, memory/disk/CPU, and `lastError`.\n\
-                         2. Call `get_server_logs` with `server_id: \"{server_id}\"` to review recent startup/runtime errors.\n\
-                         3. Call `list_server_files` and `list_server_backups` for `{server_id}` to verify config files and latest backup state.\n\
-                         4. Summarize root causes and recommended next steps."
-                    ),
-                ))
-            }
             "capacity-review" => Ok(prompt_response(
                 "Review node RAM, disk, and CPU allocation vs host hardware",
                 "Perform an Aelion Cloud node capacity review:\n\
-                 1. Call `list_nodes` and `list_servers` (plus `list_groups` for auto-scaling upper bounds).\n\
+                 1. Call `list_nodes`, `list_servers`, `list_groups`, and `get_fleet_metrics`.\n\
                  2. For each node, compare `allocatedResources` (RAM, disk, CPU) against host `resources`, `maxAllocatable*`, and `reserved*` limits.\n\
                  3. Identify nodes near saturation (>80% allocated), draining nodes, or groups whose `maxInstances` could exceed available headroom.\n\
                  4. Present a clear per-node utilization table and rebalancing recommendations.",
-            )),
-            "proxy-sync-check" => Ok(prompt_response(
-                "Check Aero proxies and backend server routing",
-                "Perform an Aero proxy and backend routing audit:\n\
-                 1. Call `list_aero_proxies` to list all proxy servers and global proxy-to-backend relations.\n\
-                 2. For each proxy server, call `list_aero_proxies` with `proxy_id` to inspect attached children, roles (`lobby`, `backend`, `try`), registry names, and live child statuses.\n\
-                 3. Cross-reference with `list_servers` and `list_groups` to spot unattached backends, offline targets still routed by a proxy, or Aero plugin version drift via `list_plugins`.\n\
-                 4. Summarize any routing drift or unhealthy proxy links.",
             )),
             _ => Err((JSONRPC_INVALID_PARAMS, format!("Unknown prompt: {}", name))),
         }
@@ -1358,6 +2129,60 @@ fn optional_i64_arg(args: &Map<String, Value>, key: &str) -> Result<Option<i64>>
     }
 }
 
+fn required_string_arg_any(args: &Map<String, Value>, keys: &[&str]) -> Result<String> {
+    for &key in keys {
+        if args.contains_key(key) {
+            return required_string_arg(args, key);
+        }
+    }
+    let primary = keys.first().copied().unwrap_or("parameter");
+    Err(CliError::Config(format!(
+        "Missing required string parameter '{}'",
+        primary
+    )))
+}
+
+fn optional_string_arg_any(args: &Map<String, Value>, keys: &[&str]) -> Result<Option<String>> {
+    for &key in keys {
+        if let Some(val) = optional_string_arg(args, key)? {
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn optional_i64_arg_any(args: &Map<String, Value>, keys: &[&str]) -> Result<Option<i64>> {
+    for &key in keys {
+        if let Some(val) = optional_i64_arg(args, key)? {
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn optional_bool_arg_any(args: &Map<String, Value>, keys: &[&str]) -> Result<Option<bool>> {
+    for &key in keys {
+        if let Some(val) = optional_bool_arg(args, key)? {
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn validate_metrics_range(raw: Option<String>) -> Result<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let lower = val.to_ascii_lowercase();
+    if matches!(lower.as_str(), "1h" | "24h" | "7d" | "30d") {
+        Ok(Some(lower))
+    } else {
+        Err(CliError::Config(
+            "Invalid metrics range. Allowed values: 1h, 24h, 7d, 30d".to_string(),
+        ))
+    }
+}
+
 fn optional_bool_arg(args: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1439,7 +2264,17 @@ fn parse_server_file_entries(value: Value) -> Result<Vec<ServerFileEntry>> {
 fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "server_power" | "server_command" | "group_scale" | "create_server_backup"
+        "server_power"
+            | "server_command"
+            | "group_scale"
+            | "create_server_backup"
+            | "trigger_template_rollout"
+            | "drain_node"
+            | "undrain_node"
+            | "drain_group_capacity"
+            | "transfer_aero_player"
+            | "prefetch_plugin"
+            | "restore_server_backup"
     )
 }
 
@@ -1449,24 +2284,40 @@ fn is_known_tool(name: &str) -> bool {
         "health_check"
             | "list_nodes"
             | "get_node"
+            | "get_node_inventory"
             | "list_servers"
             | "get_server"
             | "get_server_logs"
+            | "get_server_metrics"
+            | "get_fleet_metrics"
             | "list_groups"
             | "get_group"
             | "list_templates"
             | "get_template"
+            | "list_template_files"
+            | "read_template_file"
             | "list_server_files"
             | "read_server_file"
             | "list_plugins"
             | "list_aero_proxies"
+            | "list_aero_players"
             | "list_server_backups"
             | "list_audit_logs"
             | "list_jobs"
+            | "get_update_status"
+            | "list_alerts"
+            | "list_schedules"
             | "server_power"
             | "server_command"
             | "group_scale"
             | "create_server_backup"
+            | "trigger_template_rollout"
+            | "drain_node"
+            | "undrain_node"
+            | "drain_group_capacity"
+            | "transfer_aero_player"
+            | "prefetch_plugin"
+            | "restore_server_backup"
     )
 }
 
@@ -1649,6 +2500,88 @@ fn read_only_tool_definitions() -> Vec<Value> {
             "List queued and recent background jobs",
             json!({}),
             &[],
+            ro.clone(),
+        ),
+        tool_def(
+            "get_node_inventory",
+            "Fetch live heartbeat-backed running server inventory and resource utilization for a node",
+            json!({
+                "node_id": { "type": "string", "description": "Node ID" }
+            }),
+            &["node_id"],
+            ro.clone(),
+        ),
+        tool_def(
+            "list_aero_players",
+            "List live online players aggregated across Aero proxies and backends with optional filters",
+            json!({
+                "server_id": { "type": "string", "description": "Optional backend or proxy server ID filter" },
+                "group_id": { "type": "string", "description": "Optional server group ID filter" },
+                "search": { "type": "string", "description": "Optional username or UUID search filter" }
+            }),
+            &[],
+            ro.clone(),
+        ),
+        tool_def(
+            "list_template_files",
+            "List files inside a server template, optionally filtered by relative path prefix",
+            json!({
+                "template_id": { "type": "string", "description": "Template ID" },
+                "path": { "type": "string", "description": "Optional relative directory prefix filter" }
+            }),
+            &["template_id"],
+            ro.clone(),
+        ),
+        tool_def(
+            "read_template_file",
+            "Read a UTF-8 text file from a server template (blocks traversal, protected .ae credential files, and oversized files)",
+            json!({
+                "template_id": { "type": "string", "description": "Template ID" },
+                "path": { "type": "string", "description": "Relative template file path" }
+            }),
+            &["template_id", "path"],
+            ro.clone(),
+        ),
+        tool_def(
+            "get_server_metrics",
+            "Fetch historical CPU, RAM, player, and TPS/MSPT metrics for a server",
+            json!({
+                "server_id": { "type": "string", "description": "Server ID" },
+                "range": { "type": "string", "enum": ["1h", "24h", "7d", "30d"], "description": "Time range (default 1h)" }
+            }),
+            &["server_id"],
+            ro.clone(),
+        ),
+        tool_def(
+            "get_fleet_metrics",
+            "Fetch fleet-wide aggregated historical player, CPU, and RAM metrics",
+            json!({
+                "range": { "type": "string", "enum": ["1h", "24h", "7d", "30d"], "description": "Time range (default 1h)" }
+            }),
+            &[],
+            ro.clone(),
+        ),
+        tool_def(
+            "get_update_status",
+            "Check panel and connected daemon fleet update status for a release channel",
+            json!({
+                "channel": { "type": "string", "enum": ["stable", "rc", "nightly"], "description": "Optional release channel" }
+            }),
+            &[],
+            ro.clone(),
+        ),
+        tool_def(
+            "list_alerts",
+            "List configured alert notification webhook channels",
+            json!({}),
+            &[],
+            ro.clone(),
+        ),
+        tool_def(
+            "list_schedules",
+            "List configured scheduled cron tasks",
+            json!({}),
+            &[],
             ro,
         ),
     ]
@@ -1714,6 +2647,116 @@ fn mutating_tool_definitions() -> Vec<Value> {
             json!({
                 "readOnlyHint": false,
                 "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "trigger_template_rollout",
+            "Trigger a gradual or full template rollout on a server group",
+            json!({
+                "group_id": { "type": "string", "description": "Server group ID" },
+                "mode": { "type": "string", "enum": ["gradual", "full"], "description": "Rollout strategy (default: gradual)" }
+            }),
+            &["group_id"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "drain_node",
+            "Cordon and actively evacuate group servers from a node for maintenance",
+            json!({
+                "node_id": { "type": "string", "description": "Node ID" },
+                "reason": { "type": "string", "description": "Optional maintenance drain reason" },
+                "stop_standalone": { "type": "boolean", "description": "Also gracefully stop standalone servers on this node" },
+                "grace_timeout_seconds": { "type": "integer", "minimum": 1, "description": "Player evacuation grace timeout in seconds" }
+            }),
+            &["node_id"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "undrain_node",
+            "Clear drain/cordon state on a node and return it to active scheduling",
+            json!({
+                "node_id": { "type": "string", "description": "Node ID" }
+            }),
+            &["node_id"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "drain_group_capacity",
+            "Initiate a graceful capacity drain on a server group",
+            json!({
+                "group_id": { "type": "string", "description": "Server group ID" },
+                "kick_message": { "type": "string", "description": "Optional player evacuation or kick message" }
+            }),
+            &["group_id"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "transfer_aero_player",
+            "Transfer an online player by UUID to a target server or group via Aero",
+            json!({
+                "uuid": { "type": "string", "description": "Player UUID" },
+                "target_server_id": { "type": "string", "description": "Target server ID (mutually exclusive with target_group_id)" },
+                "target_group_id": { "type": "string", "description": "Target server group ID (mutually exclusive with target_server_id)" }
+            }),
+            &["uuid"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "prefetch_plugin",
+            "Queue a prefetch job to cache a built-in Aelion plugin package or custom plugin source",
+            json!({
+                "package_id": { "type": "string", "description": "Built-in package ID (e.g. aero, signs) or custom source ID" },
+                "custom": { "type": "boolean", "description": "Set true when prefetching a custom plugin source" }
+            }),
+            &["package_id"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            }),
+        ),
+        tool_def(
+            "restore_server_backup",
+            "Restore a snapshot onto a server (overwrites current server data; requires explicit confirm: true)",
+            json!({
+                "server_id": { "type": "string", "description": "Server ID" },
+                "snapshot_id": { "type": "string", "description": "Snapshot ID to restore" },
+                "confirm": { "type": "boolean", "description": "Must be explicitly set to true to confirm destructive restore" },
+                "create_snapshot": { "type": "boolean", "description": "Create a safety snapshot before restoring (default: true)" },
+                "auto_start": { "type": "boolean", "description": "Automatically start server after restore (default: true)" }
+            }),
+            &["server_id", "snapshot_id", "confirm"],
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
                 "idempotentHint": false,
                 "openWorldHint": true,
             }),

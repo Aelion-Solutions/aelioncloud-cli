@@ -1430,6 +1430,84 @@ pub struct AeroRotateTokensResponse {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NetworkPlayerEntry {
+    pub uuid: String,
+    #[serde(default, alias = "name")]
+    pub username: String,
+    #[serde(default, rename = "serverId")]
+    pub server_id: Option<String>,
+    #[serde(default, rename = "serverName")]
+    pub server_name: Option<String>,
+    #[serde(default, rename = "groupId")]
+    pub group_id: Option<String>,
+    #[serde(default, rename = "groupName")]
+    pub group_name: Option<String>,
+    #[serde(default, rename = "proxyServerId")]
+    pub proxy_server_id: Option<String>,
+    #[serde(default, rename = "proxyServerName")]
+    pub proxy_server_name: Option<String>,
+    #[serde(default, rename = "pingMs")]
+    pub ping_ms: Option<i64>,
+    #[serde(default, rename = "protocolVersion")]
+    pub protocol_version: Option<i64>,
+    #[serde(default, rename = "connectedAt")]
+    pub connected_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NetworkPlayersResponse {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub players: Vec<NetworkPlayerEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerTransferRequest {
+    #[serde(rename = "targetServerId", skip_serializing_if = "Option::is_none")]
+    pub target_server_id: Option<String>,
+    #[serde(rename = "targetGroupId", skip_serializing_if = "Option::is_none")]
+    pub target_group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PlayerTransferResponse {
+    #[serde(default)]
+    pub transferred: bool,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerKickRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PlayerKickResponse {
+    #[serde(default)]
+    pub kicked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerBroadcastRequest {
+    #[serde(rename = "type")]
+    pub broadcast_type: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TemplateRolloutStaleResponse {
+    #[serde(default, rename = "triggeredGroups")]
+    pub triggered_groups: Vec<Value>,
+    #[serde(default, rename = "skippedGroups")]
+    pub skipped_groups: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GroupTemplateRolloutActive {
     #[serde(default)]
     pub mode: String,

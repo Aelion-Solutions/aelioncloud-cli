@@ -884,3 +884,110 @@ async fn template_diff_local_and_fleet_modes_work_via_rest() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[test]
+fn format_rollout_group_entry_supports_strings_and_objects() {
+    assert_eq!(
+        super::format_rollout_group_entry(&serde_json::json!("grp_1")),
+        "grp_1"
+    );
+    assert_eq!(
+        super::format_rollout_group_entry(&serde_json::json!({
+            "groupId": "grp_1",
+            "groupName": "Lobbies"
+        })),
+        "Lobbies (grp_1)"
+    );
+    assert_eq!(
+        super::format_rollout_group_entry(&serde_json::json!({
+            "groupId": "grp_2",
+            "groupName": "Arenas",
+            "reason": "rollout_active"
+        })),
+        "Arenas (grp_2) [rollout_active]"
+    );
+    assert_eq!(
+        super::format_rollout_group_entry(&serde_json::json!({ "id": "grp_3" })),
+        "grp_3"
+    );
+    assert_eq!(
+        super::format_rollout_group_entry(&serde_json::json!(42)),
+        "42"
+    );
+}
+
+#[tokio::test]
+async fn template_rollout_stale_validates_dry_runs_and_renders_outcomes() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/templates/tpl_1/rollout-stale"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "mode": "gradual"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "triggeredGroups": [
+                    { "groupId": "grp_1", "groupName": "Lobbies" }
+                ],
+                "skippedGroups": [
+                    { "groupId": "grp_2", "groupName": "Arenas", "reason": "rollout_active" }
+                ]
+            }),
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/templates/tpl_empty/rollout-stale"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "mode": "full"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "triggeredGroups": [],
+                "skippedGroups": []
+            }),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let work = tempdir().unwrap();
+    let config_path = work.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_roll");
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    let human_ctx = human_context(server.uri(), config_path.clone());
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+
+    assert!(matches!(
+        super::rollout_stale(&json_ctx, "tpl_1", "canary")
+            .await
+            .unwrap_err(),
+        CliError::Config(_)
+    ));
+    assert!(matches!(
+        super::rollout_stale(&json_ctx, "../bad", "gradual")
+            .await
+            .unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    super::rollout_stale(&dry_ctx, "tpl_1", "gradual")
+        .await
+        .unwrap();
+    super::rollout_stale(&json_ctx, "tpl_1", "GRADUAL")
+        .await
+        .unwrap();
+    super::rollout_stale(&human_ctx, "tpl_1", "gradual")
+        .await
+        .unwrap();
+    super::rollout_stale(&human_ctx, "tpl_empty", "full")
+        .await
+        .unwrap();
+
+    cleanup_config(config_path.as_path());
+}

@@ -1038,3 +1038,138 @@ async fn server_stop_and_restart_graceful_drain_validation_and_rest() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn server_broadcast_validates_and_sends_chat_title_actionbar() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/broadcast"))
+        .and(body_json(json!({
+            "type": "title",
+            "message": "Maintenance Soon",
+            "subtitle": "Saving worlds"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "delivered": true,
+                "via": "aero"
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/broadcast"))
+        .and(body_json(json!({
+            "type": "actionbar",
+            "message": "Double XP active"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "delivered": true,
+                "via": "console"
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "tok_bcast",
+    );
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    let human_ctx = human_context(server.uri(), config_path.clone());
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+
+    // Validation errors
+    assert!(matches!(
+        super::broadcast(
+            &json_ctx,
+            &crate::cli::ServerBroadcastArgs {
+                id: "srv_1".to_string(),
+                message: "   ".to_string(),
+                broadcast_type: "chat".to_string(),
+                subtitle: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CliError::Config(_)
+    ));
+    assert!(matches!(
+        super::broadcast(
+            &json_ctx,
+            &crate::cli::ServerBroadcastArgs {
+                id: "srv_1".to_string(),
+                message: "Hello".to_string(),
+                broadcast_type: "bossbar".to_string(),
+                subtitle: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CliError::Config(_)
+    ));
+    assert!(matches!(
+        super::broadcast(
+            &json_ctx,
+            &crate::cli::ServerBroadcastArgs {
+                id: "srv_1".to_string(),
+                message: "Hello".to_string(),
+                broadcast_type: "chat".to_string(),
+                subtitle: Some("Not valid for chat".to_string()),
+            },
+        )
+        .await
+        .unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // Dry run
+    super::broadcast(
+        &dry_ctx,
+        &crate::cli::ServerBroadcastArgs {
+            id: "srv_1".to_string(),
+            message: "Maintenance Soon".to_string(),
+            broadcast_type: "title".to_string(),
+            subtitle: Some("Saving worlds".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Live JSON + human
+    super::broadcast(
+        &json_ctx,
+        &crate::cli::ServerBroadcastArgs {
+            id: "srv_1".to_string(),
+            message: "Maintenance Soon".to_string(),
+            broadcast_type: "TITLE".to_string(),
+            subtitle: Some("Saving worlds".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    super::broadcast(
+        &human_ctx,
+        &crate::cli::ServerBroadcastArgs {
+            id: "srv_1".to_string(),
+            message: "Double XP active".to_string(),
+            broadcast_type: "actionbar".to_string(),
+            subtitle: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    cleanup_config(config_path.as_path());
+}

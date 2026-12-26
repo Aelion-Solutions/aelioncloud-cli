@@ -120,6 +120,10 @@ pub enum Commands {
     #[command(subcommand)]
     Aero(AeroCommands),
 
+    /// Inspect and manage live online players across the network
+    #[command(subcommand, alias = "player")]
+    Players(PlayersCommands),
+
     /// Manage API keys
     #[command(subcommand, alias = "api-key")]
     ApiKeys(ApiKeyCommands),
@@ -441,13 +445,17 @@ pub enum SchedulesCommands {
 
 #[derive(Debug, Clone, Args, Default)]
 pub struct McpServeArgs {
-    /// Enable mutating MCP tools (server power, console commands, group scaling, backups)
+    /// Enable mutating MCP tools (server power, console commands, group scaling, backups, drains, rollouts)
     #[arg(long, conflicts_with = "read_only")]
     pub allow_mutations: bool,
 
     /// Explicitly run in read-only mode (default)
     #[arg(long)]
     pub read_only: bool,
+
+    /// Transparently proxy stdio JSON-RPC 2.0 directly to the remote Panel /mcp Streamable HTTP endpoint
+    #[arg(long)]
+    pub proxy_remote: bool,
 
     /// Maximum log lines returned by get_server_logs (default: 200, max: 1000)
     #[arg(long, value_name = "N")]
@@ -475,6 +483,10 @@ pub struct McpConfigArgs {
     /// Include --allow-mutations in generated MCP server arguments
     #[arg(long)]
     pub allow_mutations: bool,
+
+    /// Include --proxy-remote in generated MCP server arguments
+    #[arg(long)]
+    pub proxy_remote: bool,
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -781,6 +793,24 @@ pub struct ServerPowerDrainArgs {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct ServerBroadcastArgs {
+    /// Target server ID
+    pub id: String,
+
+    /// Broadcast message text (supports MiniMessage and legacy formatting)
+    #[arg(allow_hyphen_values = true)]
+    pub message: String,
+
+    /// Broadcast display type (chat, title, or actionbar)
+    #[arg(long = "type", default_value = "chat", value_name = "TYPE")]
+    pub broadcast_type: String,
+
+    /// Optional subtitle text (valid with --type title)
+    #[arg(long, allow_hyphen_values = true)]
+    pub subtitle: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ServersCommands {
     /// Create a server
@@ -814,6 +844,9 @@ pub enum ServersCommands {
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+
+    /// Broadcast a chat, title, or actionbar message to online players on a server
+    Broadcast(ServerBroadcastArgs),
 
     /// Manage proxy-to-backend server topology
     #[command(subcommand)]
@@ -951,6 +984,16 @@ pub enum TemplatesCommands {
         /// Optional local directory to compare against the remote template manifest
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
+    },
+
+    /// Trigger a rollout across all stale groups using this template
+    RolloutStale {
+        /// Template ID
+        id: String,
+
+        /// Rollout mode (gradual or full)
+        #[arg(long, default_value = "gradual")]
+        mode: String,
     },
 }
 
@@ -2263,6 +2306,55 @@ pub enum AeroCommands {
     RotateTokens {
         /// Server ID
         server_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct PlayersListArgs {
+    /// Filter players by backend or proxy server ID
+    #[arg(long, value_name = "SERVER_ID")]
+    pub server: Option<String>,
+
+    /// Filter players by server group ID
+    #[arg(long, value_name = "GROUP_ID")]
+    pub group: Option<String>,
+
+    /// Filter players by username or UUID search query
+    #[arg(long, value_name = "QUERY")]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PlayersTransferArgs {
+    /// Player UUID or online username
+    pub player: String,
+
+    /// Target server ID
+    #[arg(long, value_name = "SERVER_ID", conflicts_with = "group")]
+    pub server: Option<String>,
+
+    /// Target server group ID
+    #[arg(long, value_name = "GROUP_ID", conflicts_with = "server")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlayersCommands {
+    /// List live online players across the network
+    #[command(alias = "ls")]
+    List(PlayersListArgs),
+
+    /// Transfer an online player (by UUID or username) to a server or group
+    Transfer(PlayersTransferArgs),
+
+    /// Kick an online player (by UUID or username) from the network
+    Kick {
+        /// Player UUID or online username
+        player: String,
+
+        /// Optional kick reason message
+        #[arg(long, allow_hyphen_values = true)]
+        reason: Option<String>,
     },
 }
 
