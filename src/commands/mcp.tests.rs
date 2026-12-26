@@ -2004,16 +2004,13 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
             "id": 2,
             "method": "tools/list"
         })))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Content-Type", "text/event-stream; charset=utf-8")
-                .set_body_string(
-                    ": heartbeat\n\
-                     event: message\n\
-                     data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n\
-                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"health_check\"}]}}\n\n",
-                ),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            ": heartbeat\n\
+             event: message\n\
+             data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n\
+             data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"health_check\"}]}}\n\n",
+            "text/event-stream; charset=utf-8",
+        ))
         .expect(1)
         .mount(&server)
         .await;
@@ -2034,12 +2031,42 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
         .mount(&server)
         .await;
 
+    // 5. Invalid JSON on 200 OK -> JSON-RPC internal error frame
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "sess-remote-42"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "bad_json"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("not-json", "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 6. Empty 200 OK body -> emits no frame
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "sess-remote-42"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "empty_body"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("", "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
     let input_lines = [
         "   ".to_string(),
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }).to_string(),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
         json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "bad_json" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "empty_body" }).to_string(),
         "{invalid-json".to_string(),
     ];
     let raw_in = format!("{}\n", input_lines.join("\n"));
@@ -2060,8 +2087,8 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // Expect: initialize result (1) + 2 SSE frames (progress + tools/list) + 502 error frame + parse error = 5 frames
-    assert_eq!(frames.len(), 5);
+    // Expect: initialize (1) + 2 SSE frames + 502 error + bad_json error + parse error = 6 frames
+    assert_eq!(frames.len(), 6);
     assert_eq!(frames[0]["id"], 1);
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "aelion-cloud");
     assert_eq!(frames[1]["method"], "notifications/progress");
@@ -2072,7 +2099,33 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
     let err_msg = frames[3]["error"]["message"].as_str().unwrap();
     assert!(!err_msg.contains(secret_key));
     assert!(err_msg.contains("[REDACTED]"));
-    assert_eq!(frames[4]["error"]["code"], JSONRPC_PARSE_ERROR);
+    assert_eq!(frames[4]["id"], 4);
+    assert_eq!(frames[4]["error"]["code"], JSONRPC_INTERNAL_ERROR);
+    assert_eq!(frames[5]["error"]["code"], JSONRPC_PARSE_ERROR);
+
+    // Oversized line and invalid UTF-8 frames
+    let mut bad_bytes = Vec::new();
+    bad_bytes.extend_from_slice(&[b'a'; 128]);
+    bad_bytes.push(b'\n');
+    bad_bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    let mut bad_out = Vec::new();
+    serve_proxy_remote_with_io_and_shutdown(
+        Cursor::new(bad_bytes),
+        &mut bad_out,
+        &ctx,
+        64,
+        std::future::pending::<()>(),
+    )
+    .await
+    .unwrap();
+    let bad_frames: Vec<Value> = String::from_utf8(bad_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(bad_frames.len(), 2);
+    assert_eq!(bad_frames[0]["error"]["code"], JSONRPC_INVALID_REQUEST);
+    assert_eq!(bad_frames[1]["error"]["code"], JSONRPC_PARSE_ERROR);
 
     // Unauthenticated context fails immediately
     let unauth_ctx = test_context(server.uri(), dir.path().join("unauth_proxy.json"));
