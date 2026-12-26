@@ -618,8 +618,12 @@ pub struct GroupScalingConfig {
     pub scale_up_increment: Option<i32>,
     #[serde(rename = "scaleDownIncrement", skip_serializing_if = "Option::is_none")]
     pub scale_down_increment: Option<i32>,
-    #[serde(default, rename = "healCircuitOpen")]
-    pub heal_circuit_open: bool,
+    #[serde(
+        default,
+        rename = "healCircuitOpen",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub heal_circuit_open: Option<bool>,
     #[serde(rename = "capacityDrain", skip_serializing_if = "Option::is_none")]
     pub capacity_drain: Option<Value>,
 }

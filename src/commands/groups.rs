@@ -218,7 +218,7 @@ pub async fn create(context: &CommandContext, args: &GroupCreateArgs) -> Result<
         cooldown_period: Some(args.cooldown),
         scale_up_increment: Some(1),
         scale_down_increment: Some(1),
-        heal_circuit_open: false,
+        heal_circuit_open: None,
         capacity_drain: None,
     };
 

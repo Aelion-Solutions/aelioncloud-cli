@@ -653,7 +653,7 @@ mod tests {
             ],
             vec!["aecli", "backups", "panel-export"],
             vec!["aecli", "top", "--once"],
-            vec!["aecli", "deploy", "grp_1", "--dir", "."],
+            vec!["aecli", "deploy", "grp_1", "--dir", "nonexistent-dir"],
             vec!["aecli", "alerts", "list"],
             vec![
                 "aecli",
