@@ -815,10 +815,125 @@ pub struct ServerBroadcastArgs {
     pub subtitle: Option<String>,
 }
 
+#[derive(Clone, Args, Default)]
+pub struct ServerUpdateArgs {
+    /// Server ID
+    pub id: String,
+
+    /// Updated display name for the server
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Memory allocation in MB (>= 512)
+    #[arg(long, value_name = "MB")]
+    pub memory: Option<i32>,
+
+    /// CPU core allocation (> 0, supports fractional values like 2.5)
+    #[arg(long, value_name = "N")]
+    pub cores: Option<f64>,
+
+    /// Disk allocation in MB (> 0)
+    #[arg(long, value_name = "MB")]
+    pub disk: Option<i64>,
+
+    /// Maximum player slots (>= 1)
+    #[arg(long, value_name = "N")]
+    pub max_players: Option<i32>,
+
+    /// Enable or disable backend proxy mode (true or false)
+    #[arg(long)]
+    pub proxy_mode: Option<bool>,
+
+    /// Enable or disable auto-start (true or false)
+    #[arg(long)]
+    pub auto_start: Option<bool>,
+
+    /// Enable or disable starting automatically when the daemon boots (true or false)
+    #[arg(long)]
+    pub auto_start_on_boot: Option<bool>,
+
+    /// Enable or disable automatic restart on crash (true or false)
+    #[arg(long)]
+    pub restart_on_crash: Option<bool>,
+
+    /// Maximum crash restarts (>= 0)
+    #[arg(long, value_name = "N")]
+    pub max_restarts: Option<i32>,
+
+    /// Replace JVM arguments (repeatable)
+    #[arg(long = "jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub jvm_args: Vec<String>,
+
+    /// Replace server arguments (repeatable)
+    #[arg(long = "server-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub server_args: Vec<String>,
+
+    /// Set server process environment variables (repeatable, KEY=VALUE; replaces server environment)
+    #[arg(long = "env", value_name = "KEY=VALUE", allow_hyphen_values = true)]
+    pub env: Vec<String>,
+
+    /// Restart the server immediately after applying updates
+    #[arg(long)]
+    pub restart: bool,
+
+    /// Perform a player-aware graceful drain before restarting (requires --restart)
+    #[arg(long)]
+    pub drain: bool,
+
+    /// Countdown duration in seconds for graceful drain (used with --restart --drain, default: 30)
+    #[arg(long, default_value_t = 30)]
+    pub countdown: u32,
+
+    /// Optional target server group ID to evacuate players to during drain (requires --restart --drain)
+    #[arg(long, value_name = "GROUP_ID")]
+    pub transfer_group: Option<String>,
+
+    /// Optional broadcast/disconnect message for players during drain (requires --restart --drain)
+    #[arg(long)]
+    pub message: Option<String>,
+}
+
+impl fmt::Debug for ServerUpdateArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Vec<String> = self
+            .env
+            .iter()
+            .map(|entry| match entry.split_once('=') {
+                Some((key, _)) => format!("{}=[REDACTED]", key),
+                None => "[REDACTED]".to_string(),
+            })
+            .collect();
+        f.debug_struct("ServerUpdateArgs")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("memory", &self.memory)
+            .field("cores", &self.cores)
+            .field("disk", &self.disk)
+            .field("max_players", &self.max_players)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("auto_start", &self.auto_start)
+            .field("auto_start_on_boot", &self.auto_start_on_boot)
+            .field("restart_on_crash", &self.restart_on_crash)
+            .field("max_restarts", &self.max_restarts)
+            .field("jvm_args", &self.jvm_args)
+            .field("server_args", &self.server_args)
+            .field("env", &redacted_env)
+            .field("restart", &self.restart)
+            .field("drain", &self.drain)
+            .field("countdown", &self.countdown)
+            .field("transfer_group", &self.transfer_group)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ServersCommands {
     /// Create a server
     Create(ServerCreateArgs),
+
+    /// Update a server's resources or configuration
+    Update(Box<ServerUpdateArgs>),
 
     /// List all servers
     #[command(alias = "ls")]

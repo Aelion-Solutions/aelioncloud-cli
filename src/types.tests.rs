@@ -505,3 +505,75 @@ fn normalize_proto_status_helpers_cover_strings_and_numbers() {
     assert!(!dbg.contains("hmac-secret"));
     assert!(!dbg.contains("hooks.example.com"));
 }
+
+#[test]
+fn server_update_unit_request_serialization_and_redaction() {
+    use super::UpdateServerRequest;
+    use std::collections::BTreeMap;
+
+    let empty = UpdateServerRequest::default();
+    assert!(empty.is_empty());
+    assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+    let mut env = BTreeMap::new();
+    env.insert("REGION".to_string(), "eu-west".to_string());
+    env.insert("DB_PASS".to_string(), "top-secret-password".to_string());
+
+    let req = UpdateServerRequest {
+        name: Some("Lobby-2".to_string()),
+        proxy_mode: Some(true),
+        memory: Some(4096),
+        disk: Some(20480),
+        cores: Some(4.0),
+        max_players: Some(150),
+        auto_start: Some(true),
+        auto_start_on_boot: Some(false),
+        restart_on_crash: Some(true),
+        max_restarts: Some(3),
+        jvm_args: Some(vec!["-XX:+UseG1GC".to_string()]),
+        server_args: Some(vec!["nogui".to_string()]),
+        environment: Some(env),
+    };
+    assert!(!req.is_empty());
+
+    let serialized = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        serialized,
+        json!({
+            "name": "Lobby-2",
+            "proxyMode": true,
+            "memory": 4096,
+            "disk": 20480,
+            "cores": 4.0,
+            "maxPlayers": 150,
+            "autoStart": true,
+            "autoStartOnBoot": false,
+            "restartOnCrash": true,
+            "maxRestarts": 3,
+            "jvmArgs": ["-XX:+UseG1GC"],
+            "serverArgs": ["nogui"],
+            "environment": {
+                "DB_PASS": "top-secret-password",
+                "REGION": "eu-west"
+            }
+        })
+    );
+
+    let partial = UpdateServerRequest {
+        memory: Some(4096),
+        cores: Some(2.5),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&partial).unwrap(),
+        json!({
+            "memory": 4096,
+            "cores": 2.5
+        })
+    );
+
+    let dbg = format!("{:?}", req);
+    assert!(dbg.contains("REGION"));
+    assert!(dbg.contains("DB_PASS"));
+    assert!(!dbg.contains("top-secret-password"));
+}

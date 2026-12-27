@@ -1733,3 +1733,100 @@ fn parse_wave_b_expansion_commands_and_flags() {
         }) if cfg.proxy_remote
     ));
 }
+
+#[test]
+fn parse_server_update_flags_and_redact_env_debug() {
+    let cli = Cli::parse_from([
+        "aecli", "servers", "update", "srv-1", "--memory", "4096", "--cores", "4",
+    ]);
+    match cli.command {
+        Commands::Servers(ServersCommands::Update(args)) => {
+            assert_eq!(args.id, "srv-1");
+            assert_eq!(args.memory, Some(4096));
+            assert_eq!(args.cores, Some(4.0));
+            assert_eq!(args.disk, None);
+            assert!(!args.restart);
+            assert!(!args.drain);
+            assert_eq!(args.countdown, 30);
+        }
+        _ => panic!("expected server update command"),
+    }
+
+    let cli_full = Cli::parse_from([
+        "aecli",
+        "server",
+        "update",
+        "srv-2",
+        "--name",
+        "Lobby-2",
+        "--memory",
+        "8192",
+        "--cores",
+        "2.5",
+        "--disk",
+        "20480",
+        "--max-players",
+        "120",
+        "--proxy-mode",
+        "true",
+        "--auto-start",
+        "true",
+        "--auto-start-on-boot",
+        "false",
+        "--restart-on-crash",
+        "true",
+        "--max-restarts",
+        "5",
+        "--jvm-arg",
+        "-XX:+UseG1GC",
+        "--server-arg",
+        "--nogui",
+        "--env",
+        "SERVER_REGION=eu-central",
+        "--env",
+        "API_SECRET=super-secret-value",
+        "--restart",
+        "--drain",
+        "--countdown",
+        "45",
+        "--transfer-group",
+        "grp_lobby",
+        "--message",
+        "Applying resource update",
+    ]);
+    match cli_full.command {
+        Commands::Servers(ServersCommands::Update(args)) => {
+            assert_eq!(args.id, "srv-2");
+            assert_eq!(args.name.as_deref(), Some("Lobby-2"));
+            assert_eq!(args.memory, Some(8192));
+            assert_eq!(args.cores, Some(2.5));
+            assert_eq!(args.disk, Some(20480));
+            assert_eq!(args.max_players, Some(120));
+            assert_eq!(args.proxy_mode, Some(true));
+            assert_eq!(args.auto_start, Some(true));
+            assert_eq!(args.auto_start_on_boot, Some(false));
+            assert_eq!(args.restart_on_crash, Some(true));
+            assert_eq!(args.max_restarts, Some(5));
+            assert_eq!(args.jvm_args, vec!["-XX:+UseG1GC"]);
+            assert_eq!(args.server_args, vec!["--nogui"]);
+            assert_eq!(
+                args.env,
+                vec![
+                    "SERVER_REGION=eu-central".to_string(),
+                    "API_SECRET=super-secret-value".to_string(),
+                ]
+            );
+            assert!(args.restart);
+            assert!(args.drain);
+            assert_eq!(args.countdown, 45);
+            assert_eq!(args.transfer_group.as_deref(), Some("grp_lobby"));
+            assert_eq!(args.message.as_deref(), Some("Applying resource update"));
+
+            let dbg = format!("{:?}", args);
+            assert!(dbg.contains("SERVER_REGION=[REDACTED]"));
+            assert!(dbg.contains("API_SECRET=[REDACTED]"));
+            assert!(!dbg.contains("super-secret-value"));
+        }
+        _ => panic!("expected server update command"),
+    }
+}
