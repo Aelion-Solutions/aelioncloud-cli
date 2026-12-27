@@ -16,6 +16,7 @@ pub use public_health::Root as PublicHealth;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -231,6 +232,78 @@ pub struct CreateServerRequest {
     pub auto_start_on_boot: Option<bool>,
     #[serde(rename = "restartOnCrash", skip_serializing_if = "Option::is_none")]
     pub restart_on_crash: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, PartialEq)]
+pub struct UpdateServerRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "proxyMode", skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cores: Option<f64>,
+    #[serde(rename = "maxPlayers", skip_serializing_if = "Option::is_none")]
+    pub max_players: Option<i32>,
+    #[serde(rename = "autoStart", skip_serializing_if = "Option::is_none")]
+    pub auto_start: Option<bool>,
+    #[serde(rename = "autoStartOnBoot", skip_serializing_if = "Option::is_none")]
+    pub auto_start_on_boot: Option<bool>,
+    #[serde(rename = "restartOnCrash", skip_serializing_if = "Option::is_none")]
+    pub restart_on_crash: Option<bool>,
+    #[serde(rename = "maxRestarts", skip_serializing_if = "Option::is_none")]
+    pub max_restarts: Option<i32>,
+    #[serde(rename = "jvmArgs", skip_serializing_if = "Option::is_none")]
+    pub jvm_args: Option<Vec<String>>,
+    #[serde(rename = "serverArgs", skip_serializing_if = "Option::is_none")]
+    pub server_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<BTreeMap<String, String>>,
+}
+
+impl UpdateServerRequest {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.proxy_mode.is_none()
+            && self.memory.is_none()
+            && self.disk.is_none()
+            && self.cores.is_none()
+            && self.max_players.is_none()
+            && self.auto_start.is_none()
+            && self.auto_start_on_boot.is_none()
+            && self.restart_on_crash.is_none()
+            && self.max_restarts.is_none()
+            && self.jvm_args.is_none()
+            && self.server_args.is_none()
+            && self.environment.is_none()
+    }
+}
+
+impl fmt::Debug for UpdateServerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Option<Vec<&str>> = self
+            .environment
+            .as_ref()
+            .map(|map| map.keys().map(String::as_str).collect());
+        f.debug_struct("UpdateServerRequest")
+            .field("name", &self.name)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("memory", &self.memory)
+            .field("disk", &self.disk)
+            .field("cores", &self.cores)
+            .field("max_players", &self.max_players)
+            .field("auto_start", &self.auto_start)
+            .field("auto_start_on_boot", &self.auto_start_on_boot)
+            .field("restart_on_crash", &self.restart_on_crash)
+            .field("max_restarts", &self.max_restarts)
+            .field("jvm_args", &self.jvm_args)
+            .field("server_args", &self.server_args)
+            .field("environment_keys", &env_keys)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

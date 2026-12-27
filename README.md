@@ -157,6 +157,9 @@ aecli servers get <id>
 aecli servers create --name lobby-1 --node <node-id> --software paper --version 1.21.4 \
   --port 25565 --memory 4096 --max-players 100 --template <tpl-id> \
   --jvm-arg -Xms2G --server-arg nogui --auto-start --auto-start-on-boot --restart-on-crash
+aecli servers update <id> --memory 4096 --cores 4 [--disk 20480] [--env KEY=VALUE] \
+  [--name <name>] [--max-players <N>] [--auto-start true|false] \
+  [--restart [--drain --countdown 30 --transfer-group <group-id>]]
 aecli servers start <id>
 aecli servers stop <id> [--drain --countdown 30 --transfer-group <group-id> --message "Maintenance"]
 aecli servers restart <id> [--drain --countdown 30 --transfer-group <group-id>]
