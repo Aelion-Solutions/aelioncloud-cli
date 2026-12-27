@@ -440,6 +440,7 @@ pub async fn upload(
     target: &FileTargetArgs,
     local_path: &Path,
     remote_dir: Option<String>,
+    remote_name: Option<String>,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
     if !local_path.is_file() {
@@ -449,19 +450,37 @@ pub async fn upload(
         )));
     }
 
-    let file_name = local_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| CliError::Config("Invalid local filename".to_string()))?
-        .to_string();
+    let file_name = match remote_name {
+        Some(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed == "."
+                || trimmed == ".."
+            {
+                return Err(CliError::Config(
+                    "Destination filename must be a plain filename without path separators"
+                        .to_string(),
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => local_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| CliError::Config("Invalid local filename".to_string()))?
+            .to_string(),
+    };
     let target_dir = validate_remote_path(remote_dir.as_deref().unwrap_or(""), true)?;
 
     if context.dry_run() {
         print_dry_run(
             context,
             &format!(
-                "Would upload '{}' to '{}'",
+                "Would upload '{}' as '{}' to '{}'",
                 local_path.display(),
+                file_name,
                 if target_dir.is_empty() {
                     "/"
                 } else {
@@ -472,6 +491,7 @@ pub async fn upload(
                 "dryRun": true,
                 "command": "files.upload",
                 "localPath": local_path.display().to_string(),
+                "fileName": file_name,
                 "targetPath": target_dir,
             }),
         );
@@ -508,6 +528,104 @@ pub async fn upload(
     } else {
         print_success(&format!(
             "Uploaded {} to {}",
+            file_name,
+            if target_dir.is_empty() {
+                "/"
+            } else {
+                &target_dir
+            }
+        ));
+    }
+    Ok(())
+}
+
+pub async fn upload_zip(
+    context: &CommandContext,
+    target: &FileTargetArgs,
+    zip_path: &Path,
+    remote_dir: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    let resolved = resolve_target(target)?;
+    if !zip_path.is_file() {
+        return Err(CliError::Config(format!(
+            "ZIP file not found: {}",
+            zip_path.display()
+        )));
+    }
+    let target_dir = validate_remote_path(remote_dir.as_deref().unwrap_or(""), true)?;
+    let file_name = zip_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("archive.zip")
+        .to_string();
+
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!(
+                "Would upload and extract '{}' to '{}'",
+                zip_path.display(),
+                if target_dir.is_empty() {
+                    "/"
+                } else {
+                    &target_dir
+                }
+            ),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "files.upload-zip",
+                "file": zip_path.display().to_string(),
+                "targetPath": target_dir,
+                "clearExisting": clear,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let file = tokio::fs::File::open(zip_path).await?;
+    let file_size = file.metadata().await?.len();
+    if file_size == 0 {
+        return Err(CliError::Config("ZIP file is empty".to_string()));
+    }
+
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Uploading and extracting {}...", file_name),
+    );
+    let part = Part::stream_with_length(file, file_size)
+        .file_name(file_name.clone())
+        .mime_str("application/zip")
+        .map_err(|err| CliError::Config(format!("Failed to build multipart upload: {}", err)))?;
+    let mut form = Form::new().part("zipFile", part);
+    if !target_dir.is_empty() {
+        form = form.text("targetPath", target_dir.clone());
+    }
+    if clear {
+        form = form.text("clearExisting", "true");
+    }
+
+    let client = ApiClient::new(config);
+    let endpoint = match resolved {
+        FileTarget::Server { encoded_id, .. } => {
+            format!("/api/servers/{}/files/extract-zip", encoded_id)
+        }
+        FileTarget::Template { encoded_id, .. } => {
+            format!("/api/templates/{}/files/extract-zip", encoded_id)
+        }
+    };
+    let result = client
+        .post_multipart::<serde_json::Value>(&endpoint, form)
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+    } else {
+        print_success(&format!(
+            "Extracted {} into {}",
             file_name,
             if target_dir.is_empty() {
                 "/"
