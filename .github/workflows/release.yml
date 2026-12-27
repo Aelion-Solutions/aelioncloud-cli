@@ -38,8 +38,15 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       ref: ${{ steps.tag.outputs.ref }}
     steps:
-      - name: Validate manual release tag input
-        id: validate
+      - name: Check out full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve target tag and version
+        id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
           EVENT_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -50,28 +57,9 @@ jobs:
               echo "::error::Invalid inputs.tag '$INPUT_TAG': expected strict SemVer tag (e.g. v0.1.36 or v0.1.36-rc.1)."
               exit 1
             fi
-            echo "checkout_ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "checkout_ref=$EVENT_REF" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Check out full history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ steps.validate.outputs.checkout_ref }}
-          fetch-depth: 0
-
-      - name: Resolve target tag and version
-        id: tag
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          EVENT_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
             VERSION="${TAG#v}"
-            REF="$INPUT_TAG"
+            REF="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           else
             BASE="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
             VERSION="$(bash scripts/resolve_version.sh "$BASE")"
@@ -130,6 +118,7 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -140,6 +129,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Build release binary
         env:
