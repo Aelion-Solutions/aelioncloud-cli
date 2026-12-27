@@ -38,10 +38,9 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       ref: ${{ steps.tag.outputs.ref }}
     steps:
-      - name: Check out full history
+      - name: Check out trusted repository history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -61,10 +60,17 @@ jobs:
             VERSION="${TAG#v}"
             REF="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           else
-            BASE="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-            VERSION="$(bash scripts/resolve_version.sh "$BASE")"
+            REF="$(git rev-parse --verify "${EVENT_REF}^{commit}")"
+            BASE="$(git show "${REF}:Cargo.toml" | sed -n 's/^version = "\([^"]*\)".*/\1/p' | head -n1)"
+            MAJOR_MINOR="$(printf '%s' "$BASE" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/')"
+            BASE_TAG="v${MAJOR_MINOR}.0"
+            if git rev-parse --verify --quiet "refs/tags/${BASE_TAG}" >/dev/null 2>&1; then
+              PATCH="$(git rev-list --count "refs/tags/${BASE_TAG}..${REF}")"
+            else
+              PATCH="$(git rev-list --count "${REF}")"
+            fi
+            VERSION="${MAJOR_MINOR}.${PATCH}"
             TAG="v${VERSION}"
-            REF="$EVENT_REF"
           fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "::error::Resolved tag '$TAG' failed strict SemVer validation."
