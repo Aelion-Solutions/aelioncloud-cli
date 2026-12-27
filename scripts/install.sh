@@ -108,15 +108,29 @@ need_cmd() {
 
 require_safe_url() {
   url="$1"
+  # Reject control characters, whitespace, or userinfo (@) in the URL authority
+  # (e.g. http://localhost:@evil.com would otherwise bypass naive prefix matching).
   case "$url" in
-    https://*) return 0 ;;
-    http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*|http://\[::1\]:*|http://\[::1\]/*)
-      return 0
-      ;;
-    *)
-      fail "refusing insecure URL '${url}' (HTTPS is required)"
+    *[[:space:]]*)
+      fail "refusing malformed URL '${url}'"
       ;;
   esac
+  authority="${url#*://}"
+  authority="${authority%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  case "$authority" in
+    ""|*@*)
+      fail "refusing URL with missing host or embedded userinfo '${url}'"
+      ;;
+  esac
+  if printf '%s' "$url" | grep -Eq '^https://[^/@[:space:]]+(/.*)?$'; then
+    return 0
+  fi
+  if printf '%s' "$url" | grep -Eq '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$'; then
+    return 0
+  fi
+  fail "refusing insecure URL '${url}' (HTTPS is required)"
 }
 
 fetch_to_stdout() {
@@ -125,19 +139,19 @@ fetch_to_stdout() {
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" -- "$url"
         ;;
       *)
-        curl -fsSL -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        curl -fsSL --proto '=http,https' --proto-redir '=http,https' -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" -- "$url"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        wget --https-only -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        wget --https-only --secure-protocol=TLSv1_2 -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" -- "$url"
         ;;
       *)
-        wget -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        wget -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" -- "$url"
         ;;
     esac
   else
@@ -152,19 +166,19 @@ download_file() {
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -o "$dest" -- "$url"
         ;;
       *)
-        curl -fsSL -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        curl -fsSL --proto '=http,https' --proto-redir '=http,https' -H "User-Agent: aecli-installer" -o "$dest" -- "$url"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        wget --https-only -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" --header="User-Agent: aecli-installer" -- "$url"
         ;;
       *)
-        wget -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        wget -qO "$dest" --header="User-Agent: aecli-installer" -- "$url"
         ;;
     esac
   else
@@ -329,7 +343,8 @@ validate_tar_archive() {
   archive_path="$1"
   work_dir="$2"
 
-  # 1. Inspect detailed tar listing to reject symlinks, hardlinks, devices, FIFOs, and sockets.
+  # 1. Inspect detailed tar listing to reject symlinks, hardlinks (including BSD tar
+  #    hardlinks whose mode starts with '-' and displays ' link to '), devices, FIFOs, and sockets.
   tar -tvzf "$archive_path" > "${work_dir}/entries-verbose.txt"
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -340,13 +355,18 @@ validate_tar_archive() {
         fail "refusing archive with unsafe non-regular entry type '${first_char}' (${line})"
         ;;
     esac
+    case "$line" in
+      *" link to "*|*" -> "*)
+        fail "refusing archive with symlink or hardlink entry (${line})"
+        ;;
+    esac
   done < "${work_dir}/entries-verbose.txt"
 
   # 2. Reject archives containing absolute paths, backslashes, drive prefixes, or path traversal entries.
   tar -tzf "$archive_path" > "${work_dir}/entries.txt"
   while IFS= read -r entry; do
     case "$entry" in
-      /*|*../*|*/..|..|*:*|*\\*)
+      /*|../*|*../*|*/..|..|*:*|*\\*)
         fail "refusing archive with unsafe entry path '${entry}'"
         ;;
     esac
@@ -396,6 +416,10 @@ resolve_tag() {
 main() {
   parse_args "$@"
 
+  if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+    fail "invalid repository slug '${REPO}'"
+  fi
+
   need_cmd tar
   need_cmd awk
   need_cmd sed
@@ -418,7 +442,8 @@ main() {
   fi
 
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' EXIT INT TERM
+  staged=""
+  trap 'rm -rf "$tmpdir"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT INT TERM
 
   archive_url="${DOWNLOAD_BASE}/${tag}/${archive}"
   sums_url="${DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt"
@@ -464,7 +489,12 @@ main() {
   validate_tar_archive "${tmpdir}/${archive}" "$tmpdir"
 
   mkdir -p "${tmpdir}/extract"
-  tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract"
+  umask 022
+  if tar --help 2>&1 | grep -q -- '--no-same-owner' && tar --help 2>&1 | grep -q -- '--no-same-permissions'; then
+    tar --no-same-owner --no-same-permissions -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract"
+  else
+    tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract"
+  fi
 
   if [ -n "$(find "${tmpdir}/extract" -type l 2>/dev/null)" ]; then
     fail "refusing archive containing symlinks after extraction"
@@ -478,10 +508,11 @@ main() {
   fi
 
   mkdir -p "$install_dir"
-  staged="${install_dir}/.aecli.tmp.$$"
+  staged="$(mktemp "${install_dir}/.aecli.tmp.XXXXXX")"
   cp "$bin_src" "$staged"
   chmod 0755 "$staged"
   mv -f "$staged" "${install_dir}/aecli"
+  staged=""
 
   log "Installed aecli to ${install_dir}/aecli"
   if "${install_dir}/aecli" --version >/dev/null 2>&1; then

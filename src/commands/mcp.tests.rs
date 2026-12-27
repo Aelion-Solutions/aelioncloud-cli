@@ -377,6 +377,23 @@ fn path_validation_and_sensitive_file_blocking() {
     assert!(is_blocked_secret_file("plugins/AelionAero/aero.ae"));
     assert!(is_blocked_secret_file("plugins/aero.ae"));
     assert!(is_blocked_secret_file("plugins/deep/sub/AERO.AE"));
+    // Trailing dots/spaces/slashes and sensitive secret files/extensions
+    assert!(is_blocked_secret_file("plugins/aero.ae."));
+    assert!(is_blocked_secret_file("plugins/aero.ae... "));
+    assert!(is_blocked_secret_file(".aelion-bridge.ae "));
+    assert!(is_blocked_secret_file("aero.ae"));
+    assert!(is_blocked_secret_file("custom/secret.ae"));
+    assert!(is_blocked_secret_file("forwarding.secret"));
+    assert!(is_blocked_secret_file("velocity/forwarding.secret."));
+    assert!(is_blocked_secret_file(".env"));
+    assert!(is_blocked_secret_file(".env."));
+    assert!(is_blocked_secret_file("config/.env.production"));
+    assert!(is_blocked_secret_file("certs/server.pem"));
+    assert!(is_blocked_secret_file("certs/server.pem."));
+    assert!(is_blocked_secret_file("tls/private.key"));
+    assert!(is_blocked_secret_file("tls/keystore.p12"));
+    assert!(is_blocked_secret_file("tls/cert.pfx"));
+    assert!(is_blocked_secret_file("tls/trust.jks"));
     assert!(!is_blocked_secret_file("server.properties"));
     assert!(!is_blocked_secret_file("plugins/AelionAero/config.yml"));
     assert!(!is_blocked_secret_file(""));
@@ -2075,6 +2092,7 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
         Cursor::new(raw_in.into_bytes()),
         &mut output,
         &ctx,
+        McpServerOptions::default(),
         MAX_RPC_LINE_BYTES,
         std::future::pending::<()>(),
     )
@@ -2113,6 +2131,7 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
         Cursor::new(bad_bytes),
         &mut bad_out,
         &ctx,
+        McpServerOptions::default(),
         64,
         std::future::pending::<()>(),
     )
@@ -2135,6 +2154,7 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
             Cursor::new(Vec::new()),
             &mut out_unauth,
             &unauth_ctx,
+            McpServerOptions::default(),
             MAX_RPC_LINE_BYTES,
             std::future::pending::<()>(),
         )
@@ -2152,6 +2172,7 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
         BufReader::new(client_io),
         &mut out_sig,
         &ctx,
+        McpServerOptions::default(),
         64,
         async {
             let _ = rx.await;
@@ -2162,4 +2183,133 @@ async fn proxy_remote_bridges_json_sse_session_id_and_redacts_errors() {
     assert!(out_sig.is_empty());
 
     cleanup_config(&cfg_path);
+}
+
+#[test]
+fn proxy_remote_policy_blocks_mutations_and_filters_tools_list_when_read_only() {
+    let mutating_call = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "server_command",
+            "arguments": { "server_id": "srv_1", "command": "op evil" }
+        }
+    });
+    match evaluate_proxy_remote_request_policy(&mutating_call, false) {
+        ProxyRequestPolicy::Reject(frame) => {
+            assert_eq!(frame["id"], 10);
+            assert_eq!(frame["result"]["isError"], json!(true));
+            let text = frame["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("disabled in read-only mode"));
+        }
+        other => panic!(
+            "expected Reject for mutating tool in read-only mode, got {:?}",
+            other
+        ),
+    }
+
+    // Allowed when --allow-mutations is enabled
+    assert_eq!(
+        evaluate_proxy_remote_request_policy(&mutating_call, true),
+        ProxyRequestPolicy::Forward
+    );
+
+    // Unknown/unrecognized tool is blocked fail-closed in read-only mode
+    let unknown_call = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": "delete_everything", "arguments": {} }
+    });
+    assert!(matches!(
+        evaluate_proxy_remote_request_policy(&unknown_call, false),
+        ProxyRequestPolicy::Reject(_)
+    ));
+
+    // Read-only tool is forwarded
+    let ro_call = json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": { "name": "get_server", "arguments": { "server_id": "srv_1" } }
+    });
+    assert_eq!(
+        evaluate_proxy_remote_request_policy(&ro_call, false),
+        ProxyRequestPolicy::Forward
+    );
+
+    // Secret-file reads are blocked even in --proxy-remote mode
+    let secret_read = json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+            "name": "read_server_file",
+            "arguments": { "server_id": "srv_1", "path": "plugins/aero.ae." }
+        }
+    });
+    assert!(matches!(
+        evaluate_proxy_remote_request_policy(&secret_read, false),
+        ProxyRequestPolicy::Reject(_)
+    ));
+    assert!(matches!(
+        evaluate_proxy_remote_request_policy(&secret_read, true),
+        ProxyRequestPolicy::Reject(_)
+    ));
+
+    // JSON-RPC batch containing a mutating tool is blocked in read-only mode
+    let batch = json!([ro_call, mutating_call]);
+    assert!(matches!(
+        evaluate_proxy_remote_request_policy(&batch, false),
+        ProxyRequestPolicy::Reject(_)
+    ));
+
+    // tools/list response filters out mutating tools in read-only mode
+    let mut tools_list_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "result": {
+            "tools": [
+                { "name": "health_check" },
+                { "name": "server_command" },
+                { "name": "restore_server_backup" },
+                { "name": "custom_mutator", "annotations": { "readOnlyHint": false } },
+                { "name": "list_servers" }
+            ]
+        }
+    });
+    filter_proxy_remote_response_frame(&mut tools_list_resp, false);
+    let kept: Vec<&str> = tools_list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept, vec!["health_check", "list_servers"]);
+
+    // tools/list response preserves all tools when --allow-mutations is enabled
+    let mut tools_list_mut = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+            "tools": [
+                { "name": "health_check" },
+                { "name": "server_command" }
+            ]
+        }
+    });
+    filter_proxy_remote_response_frame(&mut tools_list_mut, true);
+    assert_eq!(
+        tools_list_mut["result"]["tools"].as_array().unwrap().len(),
+        2
+    );
+
+    // build_client_config forwards both --proxy-remote and --allow-mutations when requested
+    let proxy_with_mut =
+        build_client_config(McpConfigClient::Generic, "aecli", true, true, None, None);
+    assert_eq!(
+        proxy_with_mut["mcpServers"]["aelion-cloud"]["args"],
+        json!(["mcp", "serve", "--proxy-remote", "--allow-mutations"])
+    );
 }
