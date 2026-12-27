@@ -324,6 +324,83 @@ pub fn format_bytes(bytes: i64) -> String {
     format!("{}{:.2} {}", sign, size, UNITS[unit_idx])
 }
 
+/// Strips ANSI CSI/OSC/DCS/SOS/PM/APC/2-byte escape sequences and unsafe C0/C1 control
+/// characters from untrusted remote text (e.g., server console output or log streams) before
+/// rendering to a terminal.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                match chars.peek().copied() {
+                    // CSI: ESC [ <params/intermediates 0x20..=0x3f>* <final 0x40..=0x7e>
+                    Some('[') => {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    // OSC / DCS / SOS / PM / APC: terminated by BEL (\x07), ST (ESC \), or C1 ST (\u{009c})
+                    Some(']' | 'P' | 'X' | '^' | '_') => {
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' || next == '\u{009c}' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    // Charset / 2-byte / nF escape sequences: ESC <0x20..=0x2f>* <0x30..=0x7e>
+                    Some(c) if (' '..='~').contains(&c) => {
+                        chars.next();
+                        if (' '..='/').contains(&c) {
+                            for next in chars.by_ref() {
+                                if ('0'..='~').contains(&next) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // C1 8-bit CSI
+            '\u{009b}' => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // C1 8-bit OSC / DCS / SOS / PM / APC
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' || next == '\u{009c}' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Preserve tab and newline; strip all other C0/DEL/C1 control characters
+            '\t' | '\n' => out.push(ch),
+            c if c.is_control() => {}
+            other => out.push(other),
+        }
+    }
+
+    out
+}
+
 pub fn truncate(s: &str, max_len: usize) -> String {
     let char_count = s.chars().count();
     if char_count <= max_len {

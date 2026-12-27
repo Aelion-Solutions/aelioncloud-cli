@@ -729,10 +729,11 @@ async fn collect_backend_version_info(
         Ok(_) | Err(_) => return Ok(None),
     };
 
-    let raw_value = health_response
-        .json::<serde_json::Value>()
+    let health_bytes = crate::api::read_response_bytes_bounded(health_response, 1024 * 1024)
         .await
-        .map_err(|error| {
+        .map_err(|error| CliError::Network(format!("Failed to read health response: {}", error)))?;
+    let raw_value =
+        serde_json::from_slice::<serde_json::Value>(&health_bytes).map_err(|error| {
             CliError::Network(format!("Failed to decode health response: {}", error))
         })?;
     let public_health = decode_public_health(raw_value)?;

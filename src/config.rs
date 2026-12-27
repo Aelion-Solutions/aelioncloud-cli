@@ -26,6 +26,8 @@ pub struct ProfileConfig {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -41,6 +43,8 @@ pub struct Config {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -125,7 +129,7 @@ impl Config {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name == ".aelion");
                 if !existed || is_aelion_dir {
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
                 }
             }
             #[cfg(not(unix))]
@@ -137,7 +141,7 @@ impl Config {
         Ok(())
     }
 
-    fn allows_insecure_http(url: &Url) -> bool {
+    fn is_loopback_host(url: &Url) -> bool {
         let Some(host) = url.host_str() else {
             return false;
         };
@@ -149,18 +153,15 @@ impl Config {
         }
 
         let trimmed = host.trim_start_matches('[').trim_end_matches(']');
-        match trimmed.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(ip)) => {
-                ip.is_loopback() || ip.is_private() || ip.is_link_local()
-            }
-            Ok(std::net::IpAddr::V6(ip)) => {
-                ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
-            }
-            Err(_) => false,
-        }
+        matches!(trimmed.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
     }
 
+    #[cfg(test)]
     fn normalize_host(host: &str) -> Result<String> {
+        Self::normalize_host_with_policy(host, false)
+    }
+
+    fn normalize_host_with_policy(host: &str, allow_insecure_http: bool) -> Result<String> {
         let trimmed = host.trim();
         if trimmed.is_empty() {
             return Err(CliError::Config("Host cannot be empty".to_string()));
@@ -195,9 +196,10 @@ impl Config {
             ));
         }
 
-        if url.scheme() == "http" && !Self::allows_insecure_http(&url) {
+        if url.scheme() == "http" && !Self::is_loopback_host(&url) && !allow_insecure_http {
             return Err(CliError::Config(
-                "Use https for non-local hosts".to_string(),
+                "Refusing plaintext http:// for non-loopback host. Use https:// or pass --allow-insecure-http to explicitly opt in."
+                    .to_string(),
             ));
         }
 
@@ -205,8 +207,8 @@ impl Config {
         Ok(normalized)
     }
 
-    pub fn normalize_host_url(host: &str) -> Result<String> {
-        Self::normalize_host(host)
+    pub fn normalize_host_url_with_policy(host: &str, allow_insecure_http: bool) -> Result<String> {
+        Self::normalize_host_with_policy(host, allow_insecure_http)
     }
 
     fn apply_security_permissions(path: &Path) -> Result<()> {
@@ -267,17 +269,37 @@ impl Config {
             .unwrap_or_default();
         let backup_path = parent.join(format!("{}.corrupt.{}", file_name, stamp));
         fs::rename(path, &backup_path)?;
-        let _ = Self::apply_security_permissions(&backup_path);
+        Self::apply_security_permissions(&backup_path)?;
         Ok(backup_path)
     }
 
     pub fn set_host(&mut self, host: &str) -> Result<()> {
-        self.host = Self::normalize_host(host)?;
+        self.set_host_with_policy(host, self.allow_insecure_http)
+    }
+
+    pub fn set_host_with_policy(&mut self, host: &str, allow_insecure_http: bool) -> Result<()> {
+        self.host = Self::normalize_host_with_policy(host, allow_insecure_http)?;
+        if allow_insecure_http {
+            self.allow_insecure_http = true;
+        }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn override_host_and_reload_tokens(&mut self, host: &str, path: &Path) -> Result<()> {
-        let normalized = Self::normalize_host(host)?;
+        self.override_host_and_reload_tokens_with_policy(host, path, self.allow_insecure_http)
+    }
+
+    pub fn override_host_and_reload_tokens_with_policy(
+        &mut self,
+        host: &str,
+        path: &Path,
+        allow_insecure_http: bool,
+    ) -> Result<()> {
+        let normalized = Self::normalize_host_with_policy(host, allow_insecure_http)?;
+        if allow_insecure_http {
+            self.allow_insecure_http = true;
+        }
         if normalized != self.host {
             self.host = normalized;
             self.load_secure_tokens(path)?;
@@ -285,14 +307,16 @@ impl Config {
         Ok(())
     }
 
-    fn normalize_loaded_config(mut config: Config) -> Result<Config> {
+    fn normalize_loaded_config(mut config: Config, allow_insecure_http: bool) -> Result<Config> {
         if config.host.trim().is_empty() {
             config.host = Self::default_host();
         }
-        config.host = Self::normalize_host(&config.host)?;
+        let effective_http = config.allow_insecure_http || allow_insecure_http;
+        config.host = Self::normalize_host_with_policy(&config.host, effective_http)?;
         for profile in config.profiles.values_mut() {
             if !profile.host.trim().is_empty() {
-                profile.host = Self::normalize_host(&profile.host)?;
+                let profile_http = profile.allow_insecure_http || allow_insecure_http;
+                profile.host = Self::normalize_host_with_policy(&profile.host, profile_http)?;
             }
         }
         config.token = config
@@ -309,10 +333,18 @@ impl Config {
     }
 
     pub fn load_raw_with_path(path: Option<&Path>) -> Result<Self> {
+        Self::load_raw_with_path_and_policy(path, false)
+    }
+
+    pub fn load_raw_with_path_and_policy(
+        path: Option<&Path>,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
         let path = Self::resolve_path(path)?;
         if !path.exists() {
             return Ok(Self {
                 host: Self::default_host(),
+                allow_insecure_http,
                 ..Default::default()
             });
         }
@@ -321,6 +353,7 @@ impl Config {
         if content.trim().is_empty() {
             return Ok(Self {
                 host: Self::default_host(),
+                allow_insecure_http,
                 ..Default::default()
             });
         }
@@ -332,7 +365,7 @@ impl Config {
                 err
             ))
         })?;
-        Self::normalize_loaded_config(config)
+        Self::normalize_loaded_config(config, allow_insecure_http)
     }
 
     #[cfg(test)]
@@ -340,7 +373,16 @@ impl Config {
         Self::load_with_profile(path, None)
     }
 
+    #[cfg(test)]
     pub fn load_with_profile(path: Option<&Path>, requested_profile: Option<&str>) -> Result<Self> {
+        Self::load_with_profile_and_policy(path, requested_profile, false)
+    }
+
+    pub fn load_with_profile_and_policy(
+        path: Option<&Path>,
+        requested_profile: Option<&str>,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
         let path = Self::resolve_path(path)?;
         if !path.exists() {
             if let Some(name) = requested_profile {
@@ -352,6 +394,7 @@ impl Config {
             }
             let mut config = Self {
                 host: Self::default_host(),
+                allow_insecure_http,
                 ..Default::default()
             };
             config.load_secure_tokens(path.as_path())?;
@@ -369,6 +412,7 @@ impl Config {
             }
             let mut config = Self {
                 host: Self::default_host(),
+                allow_insecure_http,
                 ..Default::default()
             };
             config.load_secure_tokens(path.as_path())?;
@@ -407,6 +451,7 @@ impl Config {
                 }
                 let mut config = Self {
                     host: Self::default_host(),
+                    allow_insecure_http,
                     ..Default::default()
                 };
                 config.load_secure_tokens(path.as_path())?;
@@ -414,7 +459,7 @@ impl Config {
             }
         };
 
-        let mut config = Self::normalize_loaded_config(parsed)?;
+        let mut config = Self::normalize_loaded_config(parsed, allow_insecure_http)?;
 
         let legacy_token = config.token.take();
         let legacy_refresh_token = config.refresh_token.take();
@@ -436,6 +481,10 @@ impl Config {
                 config.selected_profile = Some(active_name);
                 config.apply_profile(&profile);
             }
+        }
+
+        if allow_insecure_http {
+            config.allow_insecure_http = true;
         }
 
         config.load_secure_tokens(path.as_path())?;
@@ -460,20 +509,34 @@ impl Config {
         self.auth_kind = profile.auth_kind;
         self.user_id = profile.user_id.clone();
         self.username = profile.username.clone();
+        self.allow_insecure_http = profile.allow_insecure_http;
     }
 
+    #[cfg(test)]
     pub fn upsert_profile(&mut self, name: &str, host: &str, activate: bool) -> Result<()> {
+        self.upsert_profile_with_policy(name, host, activate, self.allow_insecure_http)
+    }
+
+    pub fn upsert_profile_with_policy(
+        &mut self,
+        name: &str,
+        host: &str,
+        activate: bool,
+        allow_insecure_http: bool,
+    ) -> Result<()> {
         Self::validate_profile_name(name)?;
-        let normalized_host = Self::normalize_host(host)?;
+        let normalized_host = Self::normalize_host_with_policy(host, allow_insecure_http)?;
 
         let entry = self
             .profiles
             .entry(name.to_string())
             .or_insert_with(|| ProfileConfig {
                 host: normalized_host.clone(),
+                allow_insecure_http,
                 ..Default::default()
             });
         entry.host = normalized_host.clone();
+        entry.allow_insecure_http = allow_insecure_http;
 
         if activate {
             self.active_profile = Some(name.to_string());
@@ -507,7 +570,12 @@ impl Config {
             .remove(name)
             .ok_or_else(|| CliError::Config(format!("Profile '{}' not found.", name)))?;
 
-        let key = Self::profile_storage_key(Some(name), &removed.host, path.as_path())?;
+        let key = Self::profile_storage_key_with_policy(
+            Some(name),
+            &removed.host,
+            path.as_path(),
+            removed.allow_insecure_http,
+        )?;
         let storage = SecureStorage::new(&key);
         storage.set_access_token(None)?;
         storage.set_refresh_token(None)?;
@@ -528,7 +596,8 @@ impl Config {
     pub fn save_metadata_with_path(&self, path: Option<&Path>) -> Result<()> {
         let path = Self::resolve_path(path)?;
         let mut normalized = self.clone();
-        normalized.host = Self::normalize_host(&normalized.host)?;
+        normalized.host =
+            Self::normalize_host_with_policy(&normalized.host, normalized.allow_insecure_http)?;
         normalized.token = None;
         normalized.refresh_token = None;
         let content = serde_json::to_string_pretty(&normalized)?;
@@ -539,7 +608,8 @@ impl Config {
     pub fn save_with_path(&self, path: Option<&Path>) -> Result<()> {
         let path = Self::resolve_path(path)?;
         let mut normalized = self.clone();
-        normalized.host = Self::normalize_host(&normalized.host)?;
+        normalized.host =
+            Self::normalize_host_with_policy(&normalized.host, normalized.allow_insecure_http)?;
         normalized.token = None;
         normalized.refresh_token = None;
 
@@ -549,6 +619,7 @@ impl Config {
                 auth_kind: self.auth_kind,
                 user_id: self.user_id.clone(),
                 username: self.username.clone(),
+                allow_insecure_http: self.allow_insecure_http,
             };
             normalized
                 .profiles
@@ -592,24 +663,31 @@ impl Config {
         let active_profile = self.active_profile.clone();
         let profiles = self.profiles.clone();
         let selected_profile = self.selected_profile.clone();
+        let allow_insecure_http = self.allow_insecure_http;
 
         *self = Config {
             host,
             active_profile,
             profiles,
             selected_profile,
+            allow_insecure_http,
             ..Default::default()
         };
         self.save_with_path(path)
     }
 
-    pub fn profile_storage_key(profile: Option<&str>, host: &str, path: &Path) -> Result<String> {
+    pub fn profile_storage_key_with_policy(
+        profile: Option<&str>,
+        host: &str,
+        path: &Path,
+        allow_insecure_http: bool,
+    ) -> Result<String> {
         let resolved_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
             std::env::current_dir()?.join(path)
         };
-        let normalized_host = Self::normalize_host(host)?;
+        let normalized_host = Self::normalize_host_with_policy(host, allow_insecure_http)?;
         let normalized_path = resolved_path.to_string_lossy().replace('\\', "/");
 
         match profile {
@@ -621,14 +699,30 @@ impl Config {
         }
     }
 
+    #[cfg(test)]
     pub fn profile_has_token(name: &str, host: &str, path: &Path) -> Result<bool> {
-        let key = Self::profile_storage_key(Some(name), host, path)?;
+        Self::profile_has_token_with_policy(name, host, path, false)
+    }
+
+    pub fn profile_has_token_with_policy(
+        name: &str,
+        host: &str,
+        path: &Path,
+        allow_insecure_http: bool,
+    ) -> Result<bool> {
+        let key =
+            Self::profile_storage_key_with_policy(Some(name), host, path, allow_insecure_http)?;
         let storage = SecureStorage::new(&key);
         Ok(storage.get_access_token()?.is_some())
     }
 
     pub fn secure_storage_key(&self, path: &Path) -> Result<String> {
-        Self::profile_storage_key(self.selected_profile.as_deref(), &self.host, path)
+        Self::profile_storage_key_with_policy(
+            self.selected_profile.as_deref(),
+            &self.host,
+            path,
+            self.allow_insecure_http,
+        )
     }
 
     fn load_secure_tokens(&mut self, path: &Path) -> Result<()> {

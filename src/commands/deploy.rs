@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, DeployArgs};
-use crate::commands::ignore::collect_local_files;
+use crate::commands::ignore::{collect_local_files, MAX_TOTAL_PACK_BYTES};
 use crate::error::{CliError, Result};
 use crate::types::{
     PanelEvent, PanelSubscribeRequest, ServerGroup, TemplateFilesResult, TemplateNodeSync,
@@ -11,8 +11,8 @@ use crate::utils::{
 };
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -41,6 +41,13 @@ struct DeployReport {
 }
 
 pub(crate) fn pack_directory_to_zip(dir: &Path) -> Result<(NamedTempFile, usize, u64)> {
+    pack_directory_to_zip_with_limit(dir, MAX_TOTAL_PACK_BYTES)
+}
+
+pub(crate) fn pack_directory_to_zip_with_limit(
+    dir: &Path,
+    max_total_bytes: u64,
+) -> Result<(NamedTempFile, usize, u64)> {
     let entries = collect_local_files(dir)?;
     if entries.is_empty() {
         return Err(CliError::Config(format!(
@@ -50,10 +57,24 @@ pub(crate) fn pack_directory_to_zip(dir: &Path) -> Result<(NamedTempFile, usize,
     }
 
     let mut temp_zip = NamedTempFile::new()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp_zip.path(), fs::Permissions::from_mode(0o600))?;
+    }
     {
         let mut writer = ZipWriter::new(temp_zip.as_file_mut());
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut total_uncompressed: u64 = 0;
+        let mut buf = [0u8; 64 * 1024];
         for entry in &entries {
+            let meta = fs::symlink_metadata(&entry.full_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CliError::Config(format!(
+                    "Refusing symlink or non-regular file '{}' during archive packing",
+                    entry.rel_path
+                )));
+            }
             writer.start_file(&entry.rel_path, options).map_err(|err| {
                 CliError::Config(format!(
                     "Failed to add '{}' to deployment archive: {}",
@@ -61,7 +82,20 @@ pub(crate) fn pack_directory_to_zip(dir: &Path) -> Result<(NamedTempFile, usize,
                 ))
             })?;
             let mut src = File::open(&entry.full_path)?;
-            std::io::copy(&mut src, &mut writer)?;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total_uncompressed = total_uncompressed.saturating_add(n as u64);
+                if total_uncompressed > max_total_bytes {
+                    return Err(CliError::Config(format!(
+                        "Deployment archive input exceeds maximum allowed size ({} bytes)",
+                        max_total_bytes
+                    )));
+                }
+                writer.write_all(&buf[..n])?;
+            }
         }
         let finished = writer.finish().map_err(|err| {
             CliError::Config(format!("Failed to finalize deployment archive: {}", err))
@@ -70,6 +104,12 @@ pub(crate) fn pack_directory_to_zip(dir: &Path) -> Result<(NamedTempFile, usize,
     }
 
     let archive_bytes = temp_zip.as_file().metadata()?.len();
+    if archive_bytes > max_total_bytes {
+        return Err(CliError::Config(format!(
+            "Packed deployment archive ({} bytes) exceeds maximum allowed size ({} bytes)",
+            archive_bytes, max_total_bytes
+        )));
+    }
     Ok((temp_zip, entries.len(), archive_bytes))
 }
 

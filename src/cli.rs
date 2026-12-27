@@ -71,6 +71,10 @@ pub struct GlobalArgs {
     /// Skip interactive confirmations when possible
     #[arg(global = true, short = 'y', long)]
     pub yes: bool,
+
+    /// Allow plaintext http:// connections to non-loopback hosts (insecure)
+    #[arg(global = true, long)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2398,14 +2402,27 @@ impl CommandContext {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
-        let mut config = Config::load_with_profile(
+        let allow_insecure_http = self.global.allow_insecure_http;
+        let mut config = Config::load_with_profile_and_policy(
             Some(resolved_path.as_path()),
             self.global.profile.as_deref(),
+            allow_insecure_http,
         )?;
+        if allow_insecure_http {
+            config.allow_insecure_http = true;
+        }
         if let Some(host) = &self.global.host {
-            config.override_host_and_reload_tokens(host, resolved_path.as_path())?;
+            config.override_host_and_reload_tokens_with_policy(
+                host,
+                resolved_path.as_path(),
+                config.allow_insecure_http,
+            )?;
         } else if let Some(env_host) = env_lookup("AELION_HOST") {
-            config.override_host_and_reload_tokens(&env_host, resolved_path.as_path())?;
+            config.override_host_and_reload_tokens_with_policy(
+                &env_host,
+                resolved_path.as_path(),
+                config.allow_insecure_http,
+            )?;
         }
         if let Some(api_key) = env_lookup("AELION_API_KEY") {
             config.token = Some(api_key);
@@ -2430,25 +2447,36 @@ impl CommandContext {
         let resolved_path = Config::resolved_path(self.config_path())?;
         let env_host = env_lookup("AELION_HOST");
         let explicit_host = self.global.host.as_deref().or(env_host.as_deref());
+        let allow_insecure_http = self.global.allow_insecure_http;
 
         if let Some(profile) = self.global.profile.as_deref() {
             Config::validate_profile_name(profile)?;
-            let mut config = Config::load_raw_with_path(Some(resolved_path.as_path()))?;
+            let mut config = Config::load_raw_with_path_and_policy(
+                Some(resolved_path.as_path()),
+                allow_insecure_http,
+            )?;
             if let Some(existing) = config.profiles.get(profile).cloned() {
                 config.selected_profile = Some(profile.to_string());
                 config.host = existing.host;
                 config.auth_kind = existing.auth_kind;
                 config.user_id = existing.user_id;
                 config.username = existing.username;
+                config.allow_insecure_http = existing.allow_insecure_http || allow_insecure_http;
                 if let Some(host) = explicit_host {
-                    config.set_host(host)?;
+                    config.set_host_with_policy(host, config.allow_insecure_http)?;
                 }
                 return Ok(config);
             }
             if let Some(host) = explicit_host {
-                config.upsert_profile(profile, host, config.active_profile.is_none())?;
+                config.upsert_profile_with_policy(
+                    profile,
+                    host,
+                    config.active_profile.is_none(),
+                    allow_insecure_http,
+                )?;
                 config.selected_profile = Some(profile.to_string());
-                config.set_host(host)?;
+                config.allow_insecure_http = allow_insecure_http;
+                config.set_host_with_policy(host, allow_insecure_http)?;
                 return Ok(config);
             }
             return Err(CliError::Config(format!(
@@ -2457,9 +2485,16 @@ impl CommandContext {
             )));
         }
 
-        let mut config = Config::load_with_profile(Some(resolved_path.as_path()), None)?;
+        let mut config = Config::load_with_profile_and_policy(
+            Some(resolved_path.as_path()),
+            None,
+            allow_insecure_http,
+        )?;
+        if allow_insecure_http {
+            config.allow_insecure_http = true;
+        }
         if let Some(host) = explicit_host {
-            config.set_host(host)?;
+            config.set_host_with_policy(host, config.allow_insecure_http)?;
         }
         Ok(config)
     }

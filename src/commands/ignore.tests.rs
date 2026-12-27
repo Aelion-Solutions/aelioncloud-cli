@@ -1,5 +1,9 @@
-use super::{collect_local_files, glob_match, IgnoreMatcher, IGNORE_FILE_NAME};
+use super::{
+    collect_local_files, collect_local_files_with_limits, glob_match, CollectLimits, IgnoreMatcher,
+    IGNORE_FILE_NAME,
+};
 use std::fs;
+use std::time::Instant;
 use tempfile::tempdir;
 
 #[test]
@@ -75,4 +79,76 @@ fn collect_local_files_rejects_missing_or_non_dir() {
     let file = dir.path().join("plain.txt");
     fs::write(&file, "x").unwrap();
     assert!(collect_local_files(&file).is_err());
+}
+
+#[test]
+fn glob_match_is_polynomial_on_adversarial_patterns() {
+    let start = Instant::now();
+    let adversarial_text = "a".repeat(100);
+    assert!(!glob_match("a*a*a*a*a*a*a*a*a*a*a*b", &adversarial_text));
+
+    let adversarial_dirs = "a/".repeat(50);
+    assert!(!glob_match(
+        "**/**/**/**/**/**/**/**/**/**/b",
+        &adversarial_dirs
+    ));
+
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 50,
+        "glob_match took too long on adversarial inputs: {:?}",
+        elapsed
+    );
+}
+
+#[test]
+fn collect_local_files_enforces_depth_file_count_and_size_bounds() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "12345").unwrap();
+    fs::write(dir.path().join("b.txt"), "12345").unwrap();
+
+    // Max file count enforced
+    let too_many = collect_local_files_with_limits(
+        dir.path(),
+        CollectLimits {
+            max_depth: 10,
+            max_files: 1,
+            max_total_bytes: 1024,
+        },
+    );
+    assert!(too_many.is_err());
+
+    // Max total bytes enforced
+    let too_big = collect_local_files_with_limits(
+        dir.path(),
+        CollectLimits {
+            max_depth: 10,
+            max_files: 10,
+            max_total_bytes: 8,
+        },
+    );
+    assert!(too_big.is_err());
+
+    // Max depth enforced
+    let deep = dir.path().join("d1").join("d2").join("d3");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.txt"), "x").unwrap();
+    let too_deep = collect_local_files_with_limits(
+        dir.path(),
+        CollectLimits {
+            max_depth: 2,
+            max_files: 100,
+            max_total_bytes: 1024,
+        },
+    );
+    assert!(too_deep.is_err());
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tempdir().unwrap();
+        let target = sym_dir.path().join("target.txt");
+        fs::write(&target, "hi").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.path().join("link.txt")).unwrap();
+        assert!(collect_local_files(sym_dir.path()).is_err());
+    }
 }

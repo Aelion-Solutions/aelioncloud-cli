@@ -419,3 +419,20 @@ fn pagination_params_and_footer_cover_all_cases() {
     print_pagination_footer(50, Some(&page1));
     print_pagination_footer(10, None);
 }
+
+#[test]
+fn sanitize_terminal_text_strips_ansi_csi_osc_dcs_and_control_sequences() {
+    use super::sanitize_terminal_text;
+
+    let osc_bel = "hello \x1b]52;c;cHduZWQ=\x07world";
+    assert_eq!(sanitize_terminal_text(osc_bel), "hello world");
+
+    let osc_st = "prefix\x1b]0;Evil Title\x1b\\suffix";
+    assert_eq!(sanitize_terminal_text(osc_st), "prefixsuffix");
+
+    let csi = "\x1b[31mERROR\x1b[0m \x1b[2J\x1b[Hok";
+    assert_eq!(sanitize_terminal_text(csi), "ERROR ok");
+
+    let c1 = "safe\u{009d}0;title\u{009c}\u{009b}31mtext\r\x07\x08\x7f\tline\nnext";
+    assert_eq!(sanitize_terminal_text(c1), "safetext\tline\nnext");
+}

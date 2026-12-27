@@ -18,9 +18,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: cli-release-${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
@@ -33,15 +31,34 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       ref: ${{ steps.tag.outputs.ref }}
     steps:
+      - name: Validate manual release tag input
+        id: validate
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Invalid inputs.tag '$INPUT_TAG': expected strict SemVer tag (e.g. v0.1.36 or v0.1.36-rc.1)."
+              exit 1
+            fi
+            echo "checkout_ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=$EVENT_REF" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check out full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag || github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
           fetch-depth: 0
 
       - name: Resolve target tag and version
@@ -61,6 +78,10 @@ jobs:
             TAG="v${VERSION}"
             REF="$EVENT_REF"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Resolved tag '$TAG' failed strict SemVer validation."
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
@@ -71,6 +92,8 @@ jobs:
     if: needs.resolve-tag.outputs.tag != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -136,11 +159,12 @@ jobs:
           set -euo pipefail
           STAGE="stage"
           ARCHIVE="aecli-${TAG}-${PLATFORM}.${ARCHIVE_EXT}"
+          export STAGE ARCHIVE
           mkdir -p "$STAGE" dist
           cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE}/${BIN_NAME}"
           cp LICENSE README.md "$STAGE/"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'dist/${ARCHIVE}' -Force"
+            pwsh -NoProfile -Command 'Compress-Archive -Path (Join-Path $env:STAGE "*") -DestinationPath (Join-Path "dist" $env:ARCHIVE) -Force'
           else
             tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
           fi
@@ -155,6 +179,10 @@ jobs:
     needs: [resolve-tag, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Check out target ref
@@ -183,8 +211,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
-            echo "::warning::RELEASE_SIGNING_KEY secret is not configured; skipping SHA256SUMS.txt.sig generation. Configure secrets.RELEASE_SIGNING_KEY and vars.AELION_RELEASE_PUBKEY to enable signed self-updates."
-            exit 0
+            echo "::error::RELEASE_SIGNING_KEY secret is not configured; refusing to publish unsigned release artifacts."
+            exit 1
           fi
           node scripts/sign-release.mjs dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig
 

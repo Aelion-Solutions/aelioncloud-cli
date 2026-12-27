@@ -30,6 +30,71 @@ const MAX_ERROR_SNIPPET_LEN: usize = 240;
 
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PANEL_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_API_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) fn check_bounded_chunk_append(
+    current_len: usize,
+    chunk_len: usize,
+    max_bytes: usize,
+) -> Result<usize> {
+    let next = current_len.saturating_add(chunk_len);
+    if next > max_bytes {
+        return Err(CliError::Api(format!(
+            "HTTP response body exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        )));
+    }
+    Ok(next)
+}
+
+pub(crate) async fn read_response_bytes_bounded(
+    mut response: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(CliError::Api(format!(
+                "HTTP response body exceeds maximum allowed size ({} bytes)",
+                max_bytes
+            )));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        check_bounded_chunk_append(buf.len(), chunk.len(), max_bytes)?;
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_response_text_bounded(
+    response: Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let bytes = read_response_bytes_bounded(response, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+pub(crate) async fn read_async_bytes_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        check_bounded_chunk_append(buf.len(), n, max_bytes)?;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
 
 pub const CONNECT_FLAG_COMPRESSED: u8 = 0x01;
 pub const CONNECT_FLAG_END_STREAM: u8 = 0x02;
@@ -300,7 +365,7 @@ impl Default for RetryPolicy {
 
 pub struct ApiClient {
     client: std::result::Result<Client, String>,
-    connect_timeout: Duration,
+    streaming_client: std::result::Result<Client, String>,
     config: Config,
     retry_policy: RetryPolicy,
 }
@@ -323,12 +388,14 @@ impl ApiClient {
 
     #[cfg(test)]
     pub(crate) fn try_new(config: Config) -> Result<Self> {
-        let _ = Config::normalize_host_url(&config.host)?;
+        let _ = Config::normalize_host_url_with_policy(&config.host, config.allow_insecure_http)?;
         let client = Self::build_client(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
             .map_err(CliError::Config)?;
+        let streaming_client =
+            Self::build_streaming_client(DEFAULT_CONNECT_TIMEOUT).map_err(CliError::Config)?;
         Ok(Self {
             client: Ok(client),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            streaming_client: Ok(streaming_client),
             config,
             retry_policy: RetryPolicy::default(),
         })
@@ -340,9 +407,10 @@ impl ApiClient {
         request_timeout: Duration,
     ) -> Self {
         let client = Self::build_client(connect_timeout, request_timeout);
+        let streaming_client = Self::build_streaming_client(connect_timeout);
         Self {
             client,
-            connect_timeout,
+            streaming_client,
             config,
             retry_policy: RetryPolicy::default(),
         }
@@ -455,7 +523,10 @@ impl ApiClient {
 
     fn resolve_url(&self, path: &str) -> Result<Url> {
         validate_relative_path(path)?;
-        let normalized_host = Config::normalize_host_url(&self.config.host)?;
+        let normalized_host = Config::normalize_host_url_with_policy(
+            &self.config.host,
+            self.config.allow_insecure_http,
+        )?;
         let base = Url::parse(&normalized_host)
             .map_err(|err| CliError::Config(format!("Invalid API host: {}", err)))?;
         let full = Url::parse(&format!("{}{}", normalized_host, path))
@@ -673,7 +744,14 @@ impl ApiClient {
     }
 
     async fn decode_json_response<T: DeserializeOwned>(response: Response) -> Result<T> {
-        Self::decode_paginated_json_response(response)
+        Self::decode_json_response_with_limit(response, DEFAULT_MAX_API_JSON_BYTES).await
+    }
+
+    async fn decode_json_response_with_limit<T: DeserializeOwned>(
+        response: Response,
+        max_bytes: usize,
+    ) -> Result<T> {
+        Self::decode_paginated_json_response_with_limit(response, max_bytes)
             .await
             .map(|resp| resp.data)
     }
@@ -681,9 +759,21 @@ impl ApiClient {
     async fn decode_paginated_json_response<T: DeserializeOwned>(
         response: Response,
     ) -> Result<PaginatedResponse<T>> {
+        Self::decode_paginated_json_response_with_limit(response, DEFAULT_MAX_API_JSON_BYTES).await
+    }
+
+    async fn decode_paginated_json_response_with_limit<T: DeserializeOwned>(
+        response: Response,
+        max_bytes: usize,
+    ) -> Result<PaginatedResponse<T>> {
         let status = response.status();
         let retry_after = extract_retry_after(&response);
-        let text = response.text().await?;
+        let limit = if status.is_success() {
+            max_bytes
+        } else {
+            MAX_ERROR_BODY_BYTES.min(max_bytes.max(MAX_ERROR_BODY_BYTES))
+        };
+        let text = read_response_text_bounded(response, limit).await?;
 
         if text.trim().is_empty() {
             if !status.is_success() {
@@ -716,7 +806,12 @@ impl ApiClient {
     async fn decode_empty_response(response: Response) -> Result<()> {
         let status = response.status();
         let retry_after = extract_retry_after(&response);
-        let text = response.text().await?;
+        let limit = if status.is_success() {
+            DEFAULT_MAX_API_JSON_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let text = read_response_text_bounded(response, limit).await?;
 
         if text.trim().is_empty() {
             return if status.is_success() {
@@ -827,13 +922,21 @@ impl ApiClient {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.get_with_limit(path, DEFAULT_MAX_API_JSON_BYTES).await
+    }
+
+    pub async fn get_with_limit<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<T> {
         let response = self.send_request(Method::GET, path, None).await?;
         tracing::debug!(
             path = sanitize_path_for_log(path),
             status = %response.status(),
             "received api response"
         );
-        Self::decode_json_response(response).await
+        Self::decode_json_response_with_limit(response, max_bytes).await
     }
 
     pub async fn get_paginated<T: DeserializeOwned>(
@@ -864,12 +967,12 @@ impl ApiClient {
         ))
     }
 
-    pub async fn download_to_temp_file(
+    pub async fn download_to_open_temp_file(
         &self,
         path: &str,
         dir: &Path,
         max_bytes: u64,
-    ) -> Result<(TempPath, u64)> {
+    ) -> Result<(NamedTempFile, u64)> {
         let mut response = self
             .send_request(Method::GET, path, Some(DEFAULT_TRANSFER_TIMEOUT))
             .await?;
@@ -883,7 +986,7 @@ impl ApiClient {
         );
 
         if !status.is_success() {
-            let text = response.text().await?;
+            let text = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES).await?;
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 return Err(Self::parse_error_value(status, &value, &text));
             }
@@ -899,9 +1002,15 @@ impl ApiClient {
         }
 
         std::fs::create_dir_all(dir)?;
-        let (std_file, temp_path) = NamedTempFile::new_in(dir)?.into_parts();
+        let temp = NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        let (std_file, temp_path) = temp.into_parts();
 
-        let written = {
+        let (std_file, written) = {
             let mut file = tokio::fs::File::from_std(std_file);
             let mut total: u64 = 0;
             while let Some(chunk) = response.chunk().await? {
@@ -910,10 +1019,24 @@ impl ApiClient {
             }
             file.flush().await?;
             file.sync_all().await?;
-            total
+            (file.into_std().await, total)
         };
 
-        Ok((temp_path, written))
+        let mut named = NamedTempFile::from_parts(std_file, temp_path);
+        std::io::Seek::seek(named.as_file_mut(), std::io::SeekFrom::Start(0))?;
+        Ok((named, written))
+    }
+
+    pub async fn download_to_temp_file(
+        &self,
+        path: &str,
+        dir: &Path,
+        max_bytes: u64,
+    ) -> Result<(TempPath, u64)> {
+        let (named, written) = self
+            .download_to_open_temp_file(path, dir, max_bytes)
+            .await?;
+        Ok((named.into_temp_path(), written))
     }
 
     pub async fn download_to_path(&self, path: &str, dest: &Path, max_bytes: u64) -> Result<u64> {
@@ -950,7 +1073,12 @@ impl ApiClient {
         let response = self.request(Method::POST, path)?.json(body).send().await?;
         let status = response.status();
         let retry_after = extract_retry_after(&response);
-        let text = response.text().await?;
+        let limit = if status.is_success() {
+            DEFAULT_MAX_API_JSON_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let text = read_response_text_bounded(response, limit).await?;
         tracing::debug!(
             path = sanitize_path_for_log(path),
             status = %status,
@@ -1140,7 +1268,12 @@ impl ApiClient {
             .await?;
         let status = response.status();
         let retry_after = extract_retry_after(&response);
-        let text = response.text().await?;
+        let limit = if status.is_success() {
+            DEFAULT_MAX_API_JSON_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let text = read_response_text_bounded(response, limit).await?;
         tracing::debug!(
             path = sanitize_path_for_log(path),
             status = %status,
@@ -1166,11 +1299,13 @@ impl ApiClient {
         path: &str,
         body: &B,
     ) -> Result<ConnectStream> {
-        let client =
-            Self::build_streaming_client(self.connect_timeout).map_err(CliError::Config)?;
+        let client = self
+            .streaming_client
+            .as_ref()
+            .map_err(|err| CliError::Config(err.clone()))?;
         let framed_body = encode_connect_frame(body)?;
         let response = self
-            .request_with_client(&client, Method::POST, path)?
+            .request_with_client(client, Method::POST, path)?
             .header("Content-Type", "application/connect+json")
             .header("Accept", "application/connect+json")
             .header("Connect-Protocol-Version", "1")
@@ -1187,7 +1322,7 @@ impl ApiClient {
 
         if !status.is_success() {
             let retry_after = extract_retry_after(&response);
-            let text = response.text().await?;
+            let text = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES).await?;
             return Err(Self::parse_connect_http_error(
                 status,
                 &text,
@@ -1216,10 +1351,12 @@ impl ApiClient {
     }
 
     pub async fn post_mcp_raw(&self, body: &str, session_id: Option<&str>) -> Result<Response> {
-        let client =
-            Self::build_streaming_client(self.connect_timeout).map_err(CliError::Config)?;
+        let client = self
+            .streaming_client
+            .as_ref()
+            .map_err(|err| CliError::Config(err.clone()))?;
         let mut req = self
-            .request_with_client(&client, Method::POST, "/mcp")?
+            .request_with_client(client, Method::POST, "/mcp")?
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {

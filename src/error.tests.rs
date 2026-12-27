@@ -185,6 +185,19 @@ fn redact_secrets_scrubs_bearer_basic_headers_urls_queries_and_jwts() {
     assert!(!cleaned_headers.contains("secret-key-val"));
     assert!(!cleaned_headers.contains("sid=xyz"));
     assert!(cleaned_headers.contains("Safe: ok"));
+
+    let webhooks = "Discord https://discord.com/api/webhooks/123456/secret_tok_xyz and Slack https://hooks.slack.com/services/T111/B222/secret_slack_tok failed";
+    let cleaned_webhooks = redact_secrets(webhooks);
+    assert!(!cleaned_webhooks.contains("secret_tok_xyz"));
+    assert!(!cleaned_webhooks.contains("secret_slack_tok"));
+    assert!(cleaned_webhooks.contains("/api/webhooks/[REDACTED]"));
+    assert!(cleaned_webhooks.contains("hooks.slack.com/services/[REDACTED]"));
+
+    let masked = super::redact_webhook_url(
+        "https://discord.com/api/webhooks/987654/my_secret_token?wait=true",
+    );
+    assert!(!masked.contains("my_secret_token"));
+    assert_eq!(masked, "https://discord.com/[REDACTED]");
 }
 
 #[test]
