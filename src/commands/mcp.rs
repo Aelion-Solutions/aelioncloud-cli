@@ -24,10 +24,39 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 262_144;
 pub const MAX_FILE_BYTES_CAP: usize = 1_048_576;
 pub const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_PROXY_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_PROXY_SSE_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_PROXY_SSE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_AUDIT_LOG_LIMIT: usize = 25;
 pub const MAX_AUDIT_LOG_LIMIT: usize = 100;
 pub const MAX_CONSOLE_COMMAND_LEN: usize = 512;
 pub const MAX_BACKUP_NAME_LEN: usize = 128;
+pub const MAX_AUDIT_ACTION_LEN: usize = 64;
+
+const ALLOWED_PROXY_REMOTE_METHODS: &[&str] = &[
+    "initialize",
+    "ping",
+    "notifications/initialized",
+    "notifications/cancelled",
+    "notifications/progress",
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "prompts/list",
+    "prompts/get",
+];
+
+const PATH_LIKE_ARG_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "filepath",
+    "file_path",
+    "target",
+    "source",
+    "destination",
+    "paths",
+];
 
 pub const PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
 pub const PROTOCOL_VERSION_LEGACY: &str = "2024-11-05";
@@ -484,20 +513,182 @@ pub(crate) enum ProxyRequestPolicy {
     Reject(Value),
 }
 
+fn is_allowed_proxy_remote_method(method: &str) -> bool {
+    ALLOWED_PROXY_REMOTE_METHODS.contains(&method)
+}
+
+fn is_path_like_arg_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    PATH_LIKE_ARG_KEYS.contains(&lower.as_str())
+}
+
+fn validate_audit_action(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AUDIT_ACTION_LEN {
+        return Err(CliError::Config(format!(
+            "Audit action filter must be 1 to {} characters long",
+            MAX_AUDIT_ACTION_LEN
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+    {
+        return Err(CliError::Config(
+            "Audit action filter may only contain letters, digits, '.', '_', '-', and ':'"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_proxy_resource_uri(raw_uri: &str) -> Result<()> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CliError::Config(
+            "Resource URI is empty or contains invalid control characters".to_string(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("aelion://") else {
+        return Err(CliError::Forbidden(format!(
+            "Resource URI '{}' is blocked by MCP proxy policy (only aelion:// resources are permitted)",
+            trimmed
+        )));
+    };
+    if rest.is_empty() {
+        return Err(CliError::Config(
+            "Resource URI path cannot be empty".to_string(),
+        ));
+    }
+    let normalized = validate_server_file_path(rest, false)?;
+    if is_blocked_secret_file(&normalized) {
+        return Err(CliError::Forbidden(format!(
+            "Access to resource '{}' is blocked by MCP secret-file policy",
+            trimmed
+        )));
+    }
+    Ok(())
+}
+
+fn find_blocked_path_in_value(
+    value: &Value,
+    allow_empty: bool,
+    in_path_field: bool,
+) -> Option<String> {
+    match value {
+        Value::String(raw) if in_path_field => {
+            let blocked = match validate_server_file_path(raw, allow_empty) {
+                Ok(norm) => !norm.is_empty() && is_blocked_secret_file(&norm),
+                Err(_) => true,
+            };
+            if blocked {
+                Some(raw.clone())
+            } else {
+                None
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(bad) = find_blocked_path_in_value(item, allow_empty, in_path_field) {
+                    return Some(bad);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child_is_path = in_path_field || is_path_like_arg_key(k);
+                let child_allow_empty = allow_empty && k.eq_ignore_ascii_case("path");
+                if let Some(bad) = find_blocked_path_in_value(v, child_allow_empty, child_is_path) {
+                    return Some(bad);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn check_single_proxy_request_policy(
     obj: &Map<String, Value>,
     allow_mutations: bool,
 ) -> ProxyRequestPolicy {
+    let request_id = obj.get("id").cloned();
     let method = obj
         .get("method")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
+
+    if method.is_empty() || !is_allowed_proxy_remote_method(method) {
+        return match request_id {
+            Some(id) => ProxyRequestPolicy::Reject(jsonrpc_error(
+                id,
+                JSONRPC_METHOD_NOT_FOUND,
+                &format!(
+                    "Method '{}' is not permitted by MCP remote proxy policy",
+                    method
+                ),
+            )),
+            None => ProxyRequestPolicy::DropNotification,
+        };
+    }
+
+    if method == "resources/read" {
+        let uri = obj
+            .get("params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Err(err) = validate_proxy_resource_uri(uri) {
+            return match request_id {
+                Some(id) => ProxyRequestPolicy::Reject(jsonrpc_error(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &err.raw_message(),
+                )),
+                None => ProxyRequestPolicy::DropNotification,
+            };
+        }
+        return ProxyRequestPolicy::Forward;
+    }
+
+    if method == "prompts/get" {
+        if let Some(params) = obj.get("params").and_then(Value::as_object) {
+            let prompt_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if prompt_name == "audit-review" {
+                if let Some(raw_action) = params
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .and_then(|a| a.get("action"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Err(err) = validate_audit_action(raw_action) {
+                        return match request_id {
+                            Some(id) => ProxyRequestPolicy::Reject(jsonrpc_error(
+                                id,
+                                JSONRPC_INVALID_PARAMS,
+                                &err.raw_message(),
+                            )),
+                            None => ProxyRequestPolicy::DropNotification,
+                        };
+                    }
+                }
+            }
+        }
+        return ProxyRequestPolicy::Forward;
+    }
+
     if method != "tools/call" {
         return ProxyRequestPolicy::Forward;
     }
 
-    let request_id = obj.get("id").cloned();
     let params = obj.get("params").and_then(Value::as_object);
     let tool_name = params
         .and_then(|p| p.get("name"))
@@ -521,30 +712,20 @@ fn check_single_proxy_request_policy(
         };
     }
 
-    if matches!(tool_name, "read_server_file" | "read_template_file") {
-        if let Some(raw_path) = params
-            .and_then(|p| p.get("arguments"))
-            .and_then(Value::as_object)
-            .and_then(|a| a.get("path"))
-            .and_then(Value::as_str)
-        {
-            let blocked = match validate_server_file_path(raw_path, false) {
-                Ok(norm) => is_blocked_secret_file(&norm),
-                Err(_) => true,
+    let allow_empty_path = matches!(tool_name, "list_server_files" | "list_template_files");
+    if let Some(arguments) = params.and_then(|p| p.get("arguments")) {
+        if let Some(bad_path) = find_blocked_path_in_value(arguments, allow_empty_path, false) {
+            return match request_id {
+                Some(id) => ProxyRequestPolicy::Reject(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": tool_error_result(&format!(
+                        "Access to '{}' is blocked by MCP path and secret-file policy",
+                        bad_path
+                    )),
+                })),
+                None => ProxyRequestPolicy::DropNotification,
             };
-            if blocked {
-                return match request_id {
-                    Some(id) => ProxyRequestPolicy::Reject(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": tool_error_result(&format!(
-                            "Access to '{}' is blocked by MCP secret-file policy",
-                            raw_path
-                        )),
-                    })),
-                    None => ProxyRequestPolicy::DropNotification,
-                };
-            }
         }
     }
 
@@ -558,6 +739,13 @@ pub(crate) fn evaluate_proxy_remote_request_policy(
     match parsed {
         Value::Object(obj) => check_single_proxy_request_policy(obj, allow_mutations),
         Value::Array(items) => {
+            if items.is_empty() {
+                return ProxyRequestPolicy::Reject(jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "JSON-RPC batch must not be empty",
+                ));
+            }
             let mut rejected = Vec::new();
             let mut blocked_any = false;
             for item in items {
@@ -572,6 +760,13 @@ pub(crate) fn evaluate_proxy_remote_request_policy(
                             rejected.push(frame);
                         }
                     }
+                } else {
+                    blocked_any = true;
+                    rejected.push(jsonrpc_error(
+                        Value::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        "JSON-RPC batch entry must be an object",
+                    ));
                 }
             }
             if !blocked_any {
@@ -582,8 +777,159 @@ pub(crate) fn evaluate_proxy_remote_request_policy(
                 ProxyRequestPolicy::Reject(Value::Array(rejected))
             }
         }
-        _ => ProxyRequestPolicy::Forward,
+        _ => ProxyRequestPolicy::Reject(jsonrpc_error(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "JSON-RPC request must be a JSON object or non-empty batch array",
+        )),
     }
+}
+
+fn clamp_single_proxy_request_limits(obj: &mut Map<String, Value>, options: McpServerOptions) {
+    let is_tools_call = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim() == "tools/call");
+    if !is_tools_call {
+        return;
+    }
+    let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let tool_name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    if tool_name == "get_server_logs" {
+        let clamped = clamp_i64_to_usize(
+            args.get("lines").and_then(Value::as_i64),
+            options.max_log_lines,
+            1,
+            options.max_log_lines,
+        );
+        args.insert("lines".to_string(), json!(clamped));
+    } else if matches!(
+        tool_name.as_str(),
+        "read_server_file" | "read_template_file"
+    ) {
+        for key in ["max_bytes", "maxBytes", "max_file_bytes", "maxFileBytes"] {
+            if let Some(raw) = args.get(key).and_then(Value::as_i64) {
+                let clamped = clamp_i64_to_usize(
+                    Some(raw),
+                    options.max_file_bytes,
+                    1,
+                    options.max_file_bytes,
+                );
+                args.insert(key.to_string(), json!(clamped));
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_proxy_remote_request_limits(parsed: &mut Value, options: McpServerOptions) {
+    match parsed {
+        Value::Object(obj) => clamp_single_proxy_request_limits(obj, options),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(obj) = item.as_object_mut() {
+                    clamp_single_proxy_request_limits(obj, options);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn request_is_file_read_tool(parsed: &Value) -> bool {
+    let check_obj = |obj: &Map<String, Value>| {
+        obj.get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.trim() == "tools/call")
+            && obj
+                .get("params")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|n| matches!(n, "read_server_file" | "read_template_file"))
+    };
+    match parsed {
+        Value::Object(obj) => check_obj(obj),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_object().is_some_and(check_obj)),
+        _ => false,
+    }
+}
+
+fn enforce_single_file_read_response_cap(frame: &mut Value, max_file_bytes: usize) {
+    let Some(result) = frame.get_mut("result").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    let mut total_bytes = 0usize;
+    for item in content {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            total_bytes = total_bytes.saturating_add(text.len());
+            if let Ok(parsed_payload) = serde_json::from_str::<Value>(text) {
+                let reported = parsed_payload
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| usize::try_from(s).ok())
+                    .unwrap_or(0);
+                let inner_len = parsed_payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::len)
+                    .unwrap_or(0);
+                if reported > max_file_bytes || inner_len > max_file_bytes {
+                    *result = match tool_error_result(&format!(
+                        "Remote file response exceeds max_file_bytes limit ({} bytes)",
+                        max_file_bytes
+                    )) {
+                        Value::Object(map) => map,
+                        _ => return,
+                    };
+                    return;
+                }
+            }
+        }
+    }
+    if total_bytes > max_file_bytes.saturating_mul(2).saturating_add(4096) {
+        if let Value::Object(map) = tool_error_result(&format!(
+            "Remote file response exceeds max_file_bytes limit ({} bytes)",
+            max_file_bytes
+        )) {
+            *result = map;
+        }
+    }
+}
+
+pub(crate) fn enforce_proxy_remote_file_cap(frame: &mut Value, max_file_bytes: usize) {
+    match frame {
+        Value::Object(_) => enforce_single_file_read_response_cap(frame, max_file_bytes),
+        Value::Array(items) => {
+            for item in items {
+                enforce_single_file_read_response_cap(item, max_file_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn file_read_http_body_limit(max_file_bytes: usize) -> usize {
+    max_file_bytes
+        .saturating_mul(2)
+        .saturating_add(64 * 1024)
+        .min(4 * 1024 * 1024)
 }
 
 fn filter_single_tools_list_frame(frame: &mut Value, allow_mutations: bool) {
@@ -698,12 +1044,43 @@ where
 }
 
 pub(crate) async fn serve_proxy_remote_with_io_and_timeouts<R, W, S>(
+    reader: R,
+    writer: W,
+    context: &CommandContext,
+    options: McpServerOptions,
+    max_line_bytes: usize,
+    sse_idle_timeout: Duration,
+    shutdown: S,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: Future<Output = ()>,
+{
+    serve_proxy_remote_with_io_and_limits(
+        reader,
+        writer,
+        context,
+        options,
+        max_line_bytes,
+        sse_idle_timeout,
+        DEFAULT_PROXY_SSE_TOTAL_TIMEOUT,
+        DEFAULT_PROXY_SSE_MAX_TOTAL_BYTES,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_proxy_remote_with_io_and_limits<R, W, S>(
     mut reader: R,
     mut writer: W,
     context: &CommandContext,
     options: McpServerOptions,
     max_line_bytes: usize,
     sse_idle_timeout: Duration,
+    sse_total_timeout: Duration,
+    sse_max_total_bytes: usize,
     shutdown: S,
 ) -> Result<()>
 where
@@ -722,7 +1099,7 @@ where
     );
     tokio::pin!(shutdown);
 
-    loop {
+    'outer: loop {
         let next_line = tokio::select! {
             biased;
             () = &mut shutdown => {
@@ -767,7 +1144,7 @@ where
             }
         };
 
-        let parsed: Value = match serde_json::from_str(&raw) {
+        let mut parsed: Value = match serde_json::from_str(&raw) {
             Ok(val) => val,
             Err(err) => {
                 let err_frame = jsonrpc_error(
@@ -789,9 +1166,20 @@ where
             }
         }
 
+        let is_file_read = request_is_file_read_tool(&parsed);
+        apply_proxy_remote_request_limits(&mut parsed, options);
+        let forward_body = serde_json::to_string(&parsed)?;
         let request_id = parsed.as_object().and_then(|obj| obj.get("id")).cloned();
 
-        let response = match client.post_mcp_raw(&raw, session_id.as_deref()).await {
+        let response_res = tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                tracing::info!("mcp remote proxy shutting down cleanly while awaiting remote response");
+                break 'outer;
+            }
+            res = client.post_mcp_raw(&forward_body, session_id.as_deref()) => res,
+        };
+        let response = match response_res {
             Ok(resp) => resp,
             Err(err) => {
                 if let Some(id) = request_id {
@@ -821,12 +1209,18 @@ where
         }
 
         if !status.is_success() {
-            let body_text =
-                match read_bounded_response_bytes(response, max_line_bytes, sse_idle_timeout).await
-                {
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    Err(err) => err,
-                };
+            let body_res = tokio::select! {
+                biased;
+                () = &mut shutdown => {
+                    tracing::info!("mcp remote proxy shutting down cleanly during error body read");
+                    break 'outer;
+                }
+                res = read_bounded_response_bytes(response, max_line_bytes, sse_idle_timeout) => res,
+            };
+            let body_text = match body_res {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(err) => err,
+            };
             let detail = serde_json::from_str::<Value>(&body_text)
                 .ok()
                 .and_then(|val| {
@@ -861,30 +1255,82 @@ where
             .unwrap_or_default()
             .to_ascii_lowercase();
 
+        let effective_response_cap = if is_file_read {
+            max_line_bytes.min(file_read_http_body_limit(options.max_file_bytes))
+        } else {
+            max_line_bytes
+        };
+
         if content_type.starts_with("text/event-stream") {
-            let mut parser = SseEventParser::new(max_line_bytes);
+            let mut parser = SseEventParser::new(effective_response_cap);
             let mut resp = response;
             let mut stream_err: Option<String> = None;
+            let stream_started = Instant::now();
+            let mut total_stream_bytes: usize = 0;
 
             loop {
-                match tokio::time::timeout(sse_idle_timeout, resp.chunk()).await {
-                    Ok(Ok(Some(chunk))) => match parser.push_bytes(&chunk) {
-                        Ok(events) => {
-                            for event_data in events {
-                                if let Ok(mut frame) = serde_json::from_str::<Value>(&event_data) {
-                                    filter_proxy_remote_response_frame(
-                                        &mut frame,
-                                        options.allow_mutations,
-                                    );
-                                    write_rpc_frame(&mut writer, &frame).await?;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            stream_err = Some(sanitize_cli_error(&err, Some(&config)));
+                let Some(remaining_total) = sse_total_timeout.checked_sub(stream_started.elapsed())
+                else {
+                    stream_err = Some(format!(
+                        "Remote MCP SSE stream exceeded maximum total duration ({}s)",
+                        sse_total_timeout.as_secs()
+                    ));
+                    break;
+                };
+                if remaining_total.is_zero() {
+                    stream_err = Some(format!(
+                        "Remote MCP SSE stream exceeded maximum total duration ({}s)",
+                        sse_total_timeout.as_secs()
+                    ));
+                    break;
+                }
+                let wait_budget = sse_idle_timeout.min(remaining_total);
+
+                let next_chunk = tokio::select! {
+                    biased;
+                    () = &mut shutdown => {
+                        tracing::info!("mcp remote proxy shutting down cleanly during SSE stream");
+                        break 'outer;
+                    }
+                    res = tokio::time::timeout(wait_budget, resp.chunk()) => res,
+                };
+
+                match next_chunk {
+                    Ok(Ok(Some(chunk))) => {
+                        total_stream_bytes = total_stream_bytes.saturating_add(chunk.len());
+                        if total_stream_bytes > sse_max_total_bytes {
+                            stream_err = Some(format!(
+                                "Remote MCP SSE stream exceeded maximum total byte limit ({} bytes)",
+                                sse_max_total_bytes
+                            ));
                             break;
                         }
-                    },
+                        match parser.push_bytes(&chunk) {
+                            Ok(events) => {
+                                for event_data in events {
+                                    if let Ok(mut frame) =
+                                        serde_json::from_str::<Value>(&event_data)
+                                    {
+                                        filter_proxy_remote_response_frame(
+                                            &mut frame,
+                                            options.allow_mutations,
+                                        );
+                                        if is_file_read {
+                                            enforce_proxy_remote_file_cap(
+                                                &mut frame,
+                                                options.max_file_bytes,
+                                            );
+                                        }
+                                        write_rpc_frame(&mut writer, &frame).await?;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                stream_err = Some(sanitize_cli_error(&err, Some(&config)));
+                                break;
+                            }
+                        }
+                    }
                     Ok(Ok(None)) => match parser.finish() {
                         Ok(events) => {
                             for event_data in events {
@@ -893,6 +1339,12 @@ where
                                         &mut frame,
                                         options.allow_mutations,
                                     );
+                                    if is_file_read {
+                                        enforce_proxy_remote_file_cap(
+                                            &mut frame,
+                                            options.max_file_bytes,
+                                        );
+                                    }
                                     write_rpc_frame(&mut writer, &frame).await?;
                                 }
                             }
@@ -908,10 +1360,17 @@ where
                         break;
                     }
                     Err(_) => {
-                        stream_err = Some(format!(
-                            "Remote MCP SSE stream timed out after {}s of inactivity",
-                            sse_idle_timeout.as_secs()
-                        ));
+                        if stream_started.elapsed() >= sse_total_timeout {
+                            stream_err = Some(format!(
+                                "Remote MCP SSE stream exceeded maximum total duration ({}s)",
+                                sse_total_timeout.as_secs()
+                            ));
+                        } else {
+                            stream_err = Some(format!(
+                                "Remote MCP SSE stream timed out after {}s of inactivity",
+                                sse_idle_timeout.as_secs()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -924,19 +1383,25 @@ where
                 }
             }
         } else {
-            let body_bytes =
-                match read_bounded_response_bytes(response, max_line_bytes, sse_idle_timeout).await
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        if let Some(id) = request_id {
-                            let msg = sanitize_proxy_error(&err, &config);
-                            let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &msg);
-                            write_rpc_frame(&mut writer, &err_frame).await?;
-                        }
-                        continue;
+            let body_res = tokio::select! {
+                biased;
+                () = &mut shutdown => {
+                    tracing::info!("mcp remote proxy shutting down cleanly during response read");
+                    break 'outer;
+                }
+                res = read_bounded_response_bytes(response, effective_response_cap, sse_idle_timeout) => res,
+            };
+            let body_bytes = match body_res {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(id) = request_id {
+                        let msg = sanitize_proxy_error(&err, &config);
+                        let err_frame = jsonrpc_error(id, JSONRPC_INTERNAL_ERROR, &msg);
+                        write_rpc_frame(&mut writer, &err_frame).await?;
                     }
-                };
+                    continue;
+                }
+            };
             let body_text = match String::from_utf8(body_bytes) {
                 Ok(text) => text,
                 Err(_) => {
@@ -958,6 +1423,9 @@ where
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(mut frame) => {
                     filter_proxy_remote_response_frame(&mut frame, options.allow_mutations);
+                    if is_file_read {
+                        enforce_proxy_remote_file_cap(&mut frame, options.max_file_bytes);
+                    }
                     write_rpc_frame(&mut writer, &frame).await?;
                 }
                 Err(err) => {
@@ -1266,7 +1734,9 @@ impl<'a> McpServer<'a> {
                 let client = self.authed_client()?;
                 let alerts: Vec<NotificationChannel> =
                     client.get("/api/notifications/channels").await?;
-                Ok(serde_json::to_value(alerts)?)
+                let redacted: Vec<NotificationChannel> =
+                    alerts.iter().map(NotificationChannel::redacted).collect();
+                Ok(serde_json::to_value(redacted)?)
             }
             "list_schedules" => {
                 let client = self.authed_client()?;
@@ -1440,7 +1910,8 @@ impl<'a> McpServer<'a> {
             &format!("/api/servers/{}/files/content", encoded_id),
             &[("path", normalized.clone())],
         )?;
-        let file: FileContentResponse = client.get(&endpoint).await?;
+        let http_limit = file_read_http_body_limit(self.options.max_file_bytes);
+        let file: FileContentResponse = client.get_with_limit(&endpoint, http_limit).await?;
         let reported_bytes = file
             .size
             .and_then(|size| usize::try_from(size).ok())
@@ -1767,11 +2238,15 @@ impl<'a> McpServer<'a> {
 
         let encoded_path = ApiClient::encode_path_segments(&normalized);
         let client = self.authed_client()?;
+        let http_limit = file_read_http_body_limit(self.options.max_file_bytes);
         let file: FileContentResponse = client
-            .get(&format!(
-                "/api/templates/{}/files/{}/content",
-                encoded_id, encoded_path
-            ))
+            .get_with_limit(
+                &format!(
+                    "/api/templates/{}/files/{}/content",
+                    encoded_id, encoded_path
+                ),
+                http_limit,
+            )
             .await?;
         let reported_bytes = file
             .size
@@ -2233,6 +2708,10 @@ impl<'a> McpServer<'a> {
             )),
             "audit-review" => {
                 let action = optional_string_arg(&args, "action")
+                    .and_then(|opt| match opt {
+                        Some(act) => validate_audit_action(&act).map(Some),
+                        None => Ok(None),
+                    })
                     .map_err(|err| (JSONRPC_INVALID_PARAMS, err.raw_message()))?;
                 let text = match action {
                     Some(act) => format!(
@@ -2492,23 +2971,42 @@ pub(crate) fn validate_server_file_path(raw: &str, allow_empty: bool) -> Result<
         ));
     }
 
-    let cleaned = raw.trim().replace('\\', "/");
-    if cleaned.len() >= 2
-        && cleaned.as_bytes()[0].is_ascii_alphabetic()
-        && cleaned.as_bytes()[1] == b':'
-    {
+    if raw.contains(':') {
         return Err(CliError::Config(
-            "Remote file path must be relative and cannot contain a drive prefix".to_string(),
+            "Remote file path must not contain ':' (drive prefixes or NTFS alternate data streams)"
+                .to_string(),
         ));
     }
 
-    if cleaned.split('/').any(|segment| segment == "..") {
-        return Err(CliError::Config(
-            "Remote file path must not contain '..' traversal segments".to_string(),
-        ));
+    if raw.trim().is_empty() {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err(CliError::Config(
+                "Remote file path cannot be empty".to_string(),
+            ))
+        };
     }
 
-    let normalized = crate::commands::files::normalize_remote_path(&cleaned);
+    let unstripped = raw.replace('\\', "/");
+    for segment in unstripped.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(CliError::Config(
+                "Remote file path must not contain '..' traversal segments".to_string(),
+            ));
+        }
+        if segment.ends_with('.') || segment.ends_with(|c: char| c.is_ascii_whitespace()) {
+            return Err(CliError::Config(
+                "Remote file path segments must not end with trailing dots or whitespace"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let normalized = crate::commands::files::normalize_remote_path(&unstripped);
     if !allow_empty && normalized.is_empty() {
         return Err(CliError::Config(
             "Remote file path cannot be empty".to_string(),
@@ -2522,7 +3020,10 @@ pub(crate) fn is_blocked_secret_file(normalized_path: &str) -> bool {
     let normalized = normalized_path.replace('\\', "/").to_ascii_lowercase();
     let segments: Vec<&str> = normalized
         .split('/')
-        .map(|s| s.trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace()))
+        .map(|s| {
+            let without_ads = s.split(':').next().unwrap_or(s);
+            without_ads.trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace())
+        })
         .filter(|s| !s.is_empty())
         .collect();
     let Some(&file_name) = segments.last() else {

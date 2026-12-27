@@ -5,7 +5,7 @@ use crate::types::{
     ConsoleEvent, ConsoleLine, ConsoleOpenRequest, RestConsoleCommandRequest,
     RestConsoleCommandResponse, RpcErrorDetail,
 };
-use crate::utils::{print_info, print_warn};
+use crate::utils::{print_info, print_warn, sanitize_terminal_text};
 use colored::Colorize;
 use serde_json::json;
 use std::future::Future;
@@ -195,7 +195,11 @@ fn emit_command_error<W: Write>(
         writeln!(writer, "{}", serde_json::to_string(&payload)?)?;
         writer.flush()?;
     } else {
-        print_warn(&format!("Command '{}' failed: {}", command, safe_msg));
+        print_warn(&format!(
+            "Command '{}' failed: {}",
+            sanitize_terminal_text(command),
+            sanitize_terminal_text(&safe_msg)
+        ));
     }
     Ok(())
 }
@@ -264,11 +268,12 @@ fn write_console_line<W: Write>(
         return Ok(());
     }
 
+    let safe_content = sanitize_terminal_text(&line.content);
     let rendered = match kind {
-        "stderr" => line.content.red().to_string(),
-        "system" => line.content.cyan().to_string(),
-        "command" => line.content.bright_black().to_string(),
-        _ => line.content.clone(),
+        "stderr" => safe_content.red().to_string(),
+        "system" => safe_content.cyan().to_string(),
+        "command" => safe_content.bright_black().to_string(),
+        _ => safe_content,
     };
     writeln!(writer, "{}", rendered)?;
     Ok(())

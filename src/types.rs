@@ -1776,6 +1776,28 @@ pub struct NotificationChannel {
     pub created_at: Option<String>,
 }
 
+impl NotificationChannel {
+    /// Returns a copy with raw webhook URLs scrubbed so secret tokens are never exposed.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(raw_url) = copy.url.as_deref() {
+            let masked = crate::error::redact_webhook_url(raw_url);
+            if copy
+                .url_masked
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                copy.url_masked = Some(masked.clone());
+            }
+            copy.url = Some(masked);
+        }
+        if let Some(masked) = copy.url_masked.as_deref() {
+            copy.url_masked = Some(crate::error::redact_secrets(masked));
+        }
+        copy
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct CreateNotificationChannelRequest {
     pub name: String,

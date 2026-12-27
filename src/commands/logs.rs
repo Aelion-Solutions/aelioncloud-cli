@@ -7,6 +7,7 @@ use crate::types::{
 };
 use crate::utils::{
     create_spinner, format_date, print_info, print_json, print_pagination_footer, print_section,
+    sanitize_terminal_text,
 };
 use colored::Colorize;
 use std::collections::{HashSet, VecDeque};
@@ -236,13 +237,17 @@ fn write_log_entry<W: Write>(
     Ok(())
 }
 
-fn format_human_log_line(log: &SystemLogEntry) -> String {
+pub(crate) fn format_human_log_line(log: &SystemLogEntry) -> String {
+    let ts = sanitize_terminal_text(&format_date(&log.timestamp));
+    let level = format_level(&sanitize_terminal_text(&log.level));
+    let source = sanitize_terminal_text(&log.source).to_uppercase();
+    let msg = sanitize_terminal_text(&log.message);
     format!(
         "  {}  {:<5} {:<8} {}",
-        format_date(&log.timestamp).bright_black(),
-        format_level(&log.level),
-        log.source.to_uppercase().bright_black(),
-        log.message
+        ts.bright_black(),
+        level,
+        source.bright_black(),
+        msg
     )
 }
 

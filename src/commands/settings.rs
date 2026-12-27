@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::CommandContext;
-use crate::error::{CliError, Result};
+use crate::error::{redact_secrets, CliError, Result};
 use crate::utils::{
     create_spinner, create_table, print_dry_run, print_info, print_json, print_section,
     print_success, truncate,
@@ -59,28 +59,65 @@ fn is_sensitive_setting_key(key: &str) -> bool {
         || leaf.ends_with("private_key")
         || leaf.ends_with("signingkey")
         || leaf.ends_with("signing_key")
+        || leaf.ends_with("secretkey")
+        || leaf.ends_with("secret_key")
+        || leaf.ends_with("accesskey")
+        || leaf.ends_with("access_key")
+        || leaf.ends_with("webhookurl")
+        || leaf.ends_with("webhook_url")
+        || leaf.ends_with("dsn")
+        || leaf.ends_with("connectionstring")
+        || leaf.ends_with("connection_string")
 }
 
-fn redact_setting_value(key: &str, value: &Value) -> Value {
+pub(crate) fn redact_setting_value(key: &str, value: &Value) -> Value {
     if is_sensitive_setting_key(key) {
         if let Value::String(s) = value {
             if !s.is_empty() {
                 return Value::String("********".to_string());
             }
+            return Value::String(String::new());
         }
     }
-    value.clone()
+    match value {
+        Value::String(s) => Value::String(redact_secrets(s)),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (child_key, child_val) in map {
+                out.insert(
+                    child_key.clone(),
+                    redact_setting_value(child_key, child_val),
+                );
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_setting_value(key, item))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn redact_settings_map(settings: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    settings
+        .iter()
+        .map(|(k, v)| (k.clone(), redact_setting_value(k, v)))
+        .collect()
 }
 
 fn format_setting_display(key: &str, value: &Value) -> String {
+    let redacted = redact_setting_value(key, value);
     if is_sensitive_setting_key(key) {
-        if let Value::String(s) = value {
-            if !s.is_empty() {
+        if let Value::String(s) = &redacted {
+            if s == "********" {
                 return "********".bright_black().to_string();
             }
         }
     }
-    match value {
+    match &redacted {
         Value::String(s) => truncate(s, 64),
         Value::Null => "null".bright_black().to_string(),
         Value::Bool(b) => b.to_string(),
@@ -106,7 +143,8 @@ pub async fn list(context: &CommandContext, category: Option<String>) -> Result<
     let settings = result?;
 
     if context.json_output() {
-        print_json(&settings);
+        let redacted = redact_settings_map(&settings);
+        print_json(&redacted);
         return Ok(());
     }
 
@@ -148,9 +186,10 @@ pub async fn get(context: &CommandContext, key: &str) -> Result<()> {
         .ok_or_else(|| CliError::Api(format!("Setting '{}' not found", key)))?;
 
     if context.json_output() {
+        let redacted = redact_setting_value(key, value);
         print_json(&serde_json::json!({
             "key": key,
-            "value": value,
+            "value": redacted,
         }));
         return Ok(());
     }

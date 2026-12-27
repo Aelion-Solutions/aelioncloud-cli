@@ -43,11 +43,19 @@ fn auth_method_str(kind: AuthKind, authenticated: bool) -> &'static str {
 
 pub async fn list(context: &CommandContext) -> Result<()> {
     let config_path = Config::resolved_path(context.config_path())?;
-    let config = Config::load_raw_with_path(Some(config_path.as_path()))?;
+    let config = Config::load_raw_with_path_and_policy(
+        Some(config_path.as_path()),
+        context.global().allow_insecure_http,
+    )?;
 
     let mut entries = Vec::new();
     for (name, profile) in &config.profiles {
-        let authenticated = Config::profile_has_token(name, &profile.host, config_path.as_path())?;
+        let authenticated = Config::profile_has_token_with_policy(
+            name,
+            &profile.host,
+            config_path.as_path(),
+            profile.allow_insecure_http || context.global().allow_insecure_http,
+        )?;
         entries.push(ContextSummary {
             name: name.clone(),
             host: profile.host.clone(),
@@ -125,7 +133,8 @@ pub async fn add(
         .ok_or_else(|| {
             CliError::Config("Host URL is required. Pass <url> or --host <url>.".to_string())
         })?;
-    let normalized_host = Config::normalize_host_url(&raw_host)?;
+    let allow_insecure_http = context.global().allow_insecure_http;
+    let normalized_host = Config::normalize_host_url_with_policy(&raw_host, allow_insecure_http)?;
 
     if context.dry_run() {
         print_dry_run(
@@ -143,12 +152,17 @@ pub async fn add(
     }
 
     let config_path = Config::resolved_path(context.config_path())?;
-    let mut config = Config::load_raw_with_path(Some(config_path.as_path()))?;
+    let mut config =
+        Config::load_raw_with_path_and_policy(Some(config_path.as_path()), allow_insecure_http)?;
 
     if let Some(existing) = config.profiles.get_mut(name) {
         if existing.host != normalized_host {
-            let old_key =
-                Config::profile_storage_key(Some(name), &existing.host, config_path.as_path())?;
+            let old_key = Config::profile_storage_key_with_policy(
+                Some(name),
+                &existing.host,
+                config_path.as_path(),
+                existing.allow_insecure_http || allow_insecure_http,
+            )?;
             let old_storage = SecureStorage::new(&old_key);
             old_storage.set_access_token(None)?;
             old_storage.set_refresh_token(None)?;
@@ -158,7 +172,7 @@ pub async fn add(
         }
     }
 
-    config.upsert_profile(name, &normalized_host, activate)?;
+    config.upsert_profile_with_policy(name, &normalized_host, activate, allow_insecure_http)?;
     config.save_metadata_with_path(Some(config_path.as_path()))?;
 
     if context.json_output() {
@@ -275,9 +289,17 @@ pub async fn show(context: &CommandContext, name: Option<String>) -> Result<()> 
     if let Some(req_name) = requested {
         validate_strict_profile_name(req_name)?;
     }
-    let mut config = Config::load_with_profile(Some(config_path.as_path()), requested)?;
+    let mut config = Config::load_with_profile_and_policy(
+        Some(config_path.as_path()),
+        requested,
+        context.global().allow_insecure_http,
+    )?;
     if let Some(host) = &context.global().host {
-        config.override_host_and_reload_tokens(host, config_path.as_path())?;
+        config.override_host_and_reload_tokens_with_policy(
+            host,
+            config_path.as_path(),
+            config.allow_insecure_http || context.global().allow_insecure_http,
+        )?;
     }
 
     let authenticated = config.is_authenticated();

@@ -41,6 +41,8 @@ const DEFAULT_UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_UPDATE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_UPDATE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPDATE_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
@@ -1285,7 +1287,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         if body.to_ascii_lowercase().contains("rate limit") {
             return Err(CliError::Api(
                 "GitHub API rate limit exceeded. Set GITHUB_TOKEN or retry later.".to_string(),
@@ -1298,7 +1302,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to fetch release metadata ({}): {}",
             status,
@@ -1306,9 +1312,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
 
-    response
-        .json::<GitHubRelease>()
-        .await
+    let bytes =
+        crate::api::read_response_bytes_bounded(response, MAX_RELEASE_METADATA_BYTES).await?;
+    serde_json::from_slice::<GitHubRelease>(&bytes)
         .map_err(|err| CliError::Json(format!("Failed to parse GitHub release metadata: {}", err)))
 }
 
@@ -1333,7 +1339,9 @@ pub(crate) async fn download_bytes_bounded(
     let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to download '{}' (HTTP {}): {}",
             url,
@@ -1381,7 +1389,9 @@ pub(crate) async fn download_to_private_file_with_sha256(
     let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to download '{}' (HTTP {}): {}",
             url,
@@ -1430,7 +1440,9 @@ pub(crate) async fn download_to_temp_file_with_sha256(
     let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to download '{}' (HTTP {}): {}",
             url,
@@ -2153,6 +2165,22 @@ fn prepare_staged_file(target_path: &Path) -> Result<NamedTempFile> {
             target_path.display()
         ))
     })?;
+
+    #[cfg(windows)]
+    {
+        if is_windows_reparse_point(target_path)? {
+            return Err(CliError::Config(format!(
+                "Refusing to replace '{}': target executable is a symlink or reparse point",
+                target_path.display()
+            )));
+        }
+        if is_windows_reparse_point(target_dir)? {
+            return Err(CliError::Config(format!(
+                "Refusing to stage update in '{}': directory is a symlink or reparse point",
+                target_dir.display()
+            )));
+        }
+    }
 
     NamedTempFile::new_in(target_dir).map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {

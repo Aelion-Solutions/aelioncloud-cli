@@ -47,6 +47,34 @@ fn format_setting_display_redacts_secrets_but_keeps_numeric_durations() {
         redact_setting_value("branding.siteName", &json!("Aelion")),
         json!("Aelion")
     );
+    assert_eq!(
+        redact_setting_value(
+            "alerts.webhookUrl",
+            &json!("https://discord.com/api/webhooks/1/secret_token")
+        ),
+        json!("********")
+    );
+    let nested = redact_setting_value(
+        "integrations.config",
+        &json!({
+            "endpoint": "https://discord.com/api/webhooks/1/secret_token",
+            "apiSecret": "top-secret-val",
+            "enabled": true
+        }),
+    );
+    assert_eq!(nested["apiSecret"], json!("********"));
+    assert!(!nested["endpoint"]
+        .as_str()
+        .unwrap()
+        .contains("secret_token"));
+    assert_eq!(nested["enabled"], json!(true));
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("mail.password".to_string(), json!("smtp-secret"));
+    map.insert("branding.siteName".to_string(), json!("Aelion"));
+    let redacted_map = super::redact_settings_map(&map);
+    assert_eq!(redacted_map["mail.password"], json!("********"));
+    assert_eq!(redacted_map["branding.siteName"], json!("Aelion"));
 
     assert_eq!(
         format_setting_display("node.registrationTokenExpiry", &json!(3600)),

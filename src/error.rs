@@ -137,13 +137,83 @@ impl CliError {
 }
 
 /// Redacts bearer/basic tokens, JWTs, sensitive HTTP headers, embedded URL credentials,
-/// and sensitive URL query parameter values so secrets are never leaked into stderr or logs.
+/// sensitive URL query parameter values, and webhook URL secrets so secrets are never leaked
+/// into stderr, JSON output, or logs.
 pub fn redact_secrets(input: &str) -> String {
     let step1 = redact_sensitive_headers(input);
     let step2 = redact_auth_schemes(&step1);
     let step3 = redact_url_userinfo(&step2);
     let step4 = redact_sensitive_query_params(&step3);
-    redact_jwt_tokens(&step4)
+    let step5 = redact_webhook_urls(&step4);
+    redact_jwt_tokens(&step5)
+}
+
+/// Redacts a webhook URL (Discord, Slack, or generic webhook endpoint) so secret path tokens,
+/// embedded credentials, and query parameters are never exposed.
+pub fn redact_webhook_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let scrubbed = redact_secrets(trimmed);
+    if let Ok(parsed) = reqwest::Url::parse(&scrubbed) {
+        let host = parsed.host_str().unwrap_or("");
+        let scheme = parsed.scheme();
+        if !host.is_empty() {
+            return match parsed.port() {
+                Some(port) => format!("{}://{}:{}/[REDACTED]", scheme, host, port),
+                None => format!("{}://{}/[REDACTED]", scheme, host),
+            };
+        }
+    }
+    REDACTED.to_string()
+}
+
+fn redact_webhook_urls(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let markers = [
+        "/api/webhooks/",
+        "hooks.slack.com/services/",
+        "/webhooks/",
+        "/webhook/",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let mut earliest: Option<(usize, usize)> = None;
+        for marker in markers {
+            if let Some(rel) = lower[pos..].find(marker) {
+                let abs = pos + rel;
+                if earliest.is_none_or(|(best, _)| abs < best) {
+                    earliest = Some((abs, marker.len()));
+                }
+            }
+        }
+        let Some((match_start, marker_len)) = earliest else {
+            break;
+        };
+        let secret_start = match_start + marker_len;
+        let secret_end = input[secret_start..]
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '\r' | '\n'
+                    )
+            })
+            .map(|offset| secret_start + offset)
+            .unwrap_or(input.len());
+
+        out.push_str(&input[pos..secret_start]);
+        if secret_end > secret_start {
+            out.push_str(REDACTED);
+        }
+        pos = secret_end;
+    }
+
+    out.push_str(&input[pos..]);
+    out
 }
 
 fn redact_sensitive_headers(input: &str) -> String {

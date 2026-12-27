@@ -46,22 +46,26 @@ $DefaultReleasePubkey = 'nxs46zrzWzGhUhfYgmpK3wUgBXNTp/iYLNUt0JWZmyw='
 $ReleasePubkey = if ($null -ne $env:AECLI_RELEASE_PUBKEY) { $env:AECLI_RELEASE_PUBKEY } else { $DefaultReleasePubkey }
 $AllowUnsignedEffective = $AllowUnsigned.IsPresent -or ($env:AECLI_ALLOW_UNSIGNED -match '^(1|true|yes)$')
 $MaxBinaryBytes = 256MB
+$MaxArchiveEntries = 1024
 $MaxRedirects = 10
 
 function Assert-SafeUrl {
     param([string]$Url)
 
+    if ([string]::IsNullOrWhiteSpace($Url) -or $Url -match '[\s\x00-\x1f\x7f]') {
+        throw "Invalid download URL '$Url'."
+    }
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) {
         throw "Invalid download URL '$Url'."
     }
-    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or $uri.Authority.Contains('@')) {
         throw "Refusing URL with embedded userinfo '$Url'."
     }
     if ($uri.Scheme -eq 'https') {
         return $uri
     }
-    if ($uri.Scheme -eq 'http' -and ($uri.Host -eq 'localhost' -or $uri.Host -eq '127.0.0.1' -or $uri.Host -eq '::1')) {
+    if ($uri.Scheme -eq 'http' -and ($uri.Host -in @('localhost', '127.0.0.1', '::1', '[::1]'))) {
         return $uri
     }
     throw "Refusing insecure URL '$Url' (HTTPS is required)."
@@ -609,6 +613,23 @@ if ($InstallDir.Contains(';')) {
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aecli-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+Assert-NotReparsePoint -Path $TempDir
+try {
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $currentUser,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $TempDir -AclObject $acl
+} catch {
+    # Non-Windows or restricted filesystem without NTFS ACL support
+}
 $StagedExe = $null
 
 try {
@@ -666,6 +687,9 @@ try {
 
     $Zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
+        if ($Zip.Entries.Count -gt $MaxArchiveEntries) {
+            throw "Archive rejected: entry count ($($Zip.Entries.Count)) exceeds safety limit of $MaxArchiveEntries."
+        }
         $MatchedEntry = $null
         foreach ($entry in $Zip.Entries) {
             Assert-SafeArchiveEntry -Entry $entry -DestinationRoot $InstallDir
