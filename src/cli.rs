@@ -1303,15 +1303,15 @@ pub struct GroupUpdateArgs {
     #[arg(long)]
     pub proxy_role: Option<String>,
 
-    /// Required node selector tag (repeatable; replaces existing node selector tags)
+    /// Required node selector tag (repeatable; replaces existing tags, keeps preferred and excluded nodes)
     #[arg(long = "node-tag", value_name = "TAG")]
     pub node_tags: Vec<String>,
 
-    /// Preferred node ID (repeatable; replaces existing preferred nodes)
+    /// Preferred node ID (repeatable; replaces existing preferred nodes, keeps tags and excluded nodes)
     #[arg(long = "preferred-node", value_name = "NODE_ID")]
     pub preferred_nodes: Vec<String>,
 
-    /// Clear node selector tags and preferred node pinning
+    /// Clear node selector tags and preferred node pinning (keeps excluded nodes)
     #[arg(long, conflicts_with_all = ["node_tags", "preferred_nodes"])]
     pub clear_node_selector: bool,
 }
@@ -1494,13 +1494,17 @@ pub enum FilesCommands {
         /// Local ZIP archive path
         zip_path: PathBuf,
 
-        /// Optional remote target directory inside the server or template
-        #[arg(long, value_name = "DIR")]
+        /// Optional remote target directory (servers only; template archives extract into the template root)
+        #[arg(long, value_name = "DIR", conflicts_with = "template")]
         remote_dir: Option<String>,
 
-        /// Clear existing files before extracting
+        /// Clear existing files in the target directory before extracting
         #[arg(long)]
         clear: bool,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Download a remote file to local disk

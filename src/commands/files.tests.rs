@@ -1255,9 +1255,81 @@ async fn files_upload_name_override_and_upload_zip_work() {
         zip_file.as_path(),
         Some("worlds".to_string()),
         false,
+        false,
     )
     .await
     .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_upload_zip_clear_requires_confirmation() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/files/extract-zip"))
+        .and(wiremock::matchers::body_string_contains(
+            "name=\"clearExisting\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(json!({}))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_zip_clear");
+    let ctx = test_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: Some("srv_1".to_string()),
+        template: None,
+    };
+    let zip_file = temp_dir.path().join("maps.zip");
+    fs::write(&zip_file, b"PK\x03\x04dummy").unwrap();
+
+    let err = super::upload_zip(&ctx, &target, &zip_file, None, true, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("--yes or --force"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    super::upload_zip(&ctx, &target, &zip_file, None, true, true)
+        .await
+        .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_upload_zip_rejects_remote_dir_for_templates() {
+    init_test_output();
+    let server = MockServer::start().await;
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_zip_tpl");
+    let ctx = test_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: None,
+        template: Some("tpl_1".to_string()),
+    };
+    let zip_file = temp_dir.path().join("plugins.zip");
+    fs::write(&zip_file, b"PK\x03\x04dummy").unwrap();
+
+    for clear in [false, true] {
+        let err = super::upload_zip(
+            &ctx,
+            &target,
+            &zip_file,
+            Some("plugins".to_string()),
+            clear,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--remote-dir"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     cleanup_config(config_path.as_path());
 }

@@ -403,24 +403,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
     if let Some(pd) = &args.player_distribution {
         payload.insert("playerDistribution".to_string(), serde_json::json!(pd));
     }
-    if has_node_selector_change {
-        let selector = if args.clear_node_selector {
-            serde_json::json!({
-                "tags": [],
-                "excludeNodes": [],
-                "preferredNodes": [],
-            })
-        } else {
-            serde_json::json!({
-                "tags": args.node_tags,
-                "excludeNodes": [],
-                "preferredNodes": args.preferred_nodes,
-            })
-        };
-        payload.insert("nodeSelector".to_string(), selector);
-    }
-
-    if has_scaling_change || has_server_cfg_change {
+    if has_scaling_change || has_server_cfg_change || has_node_selector_change {
         let existing_result = client
             .get::<ServerGroup>(&format!("/api/groups/{}", encoded_id))
             .await;
@@ -431,6 +414,25 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
                 return Err(err);
             }
         };
+
+        if has_node_selector_change {
+            // The API replaces the whole selector, so start from the current one.
+            let mut selector = existing.node_selector.unwrap_or_default();
+            if args.clear_node_selector || !args.node_tags.is_empty() {
+                selector.tags = args.node_tags.clone();
+            }
+            if args.clear_node_selector || !args.preferred_nodes.is_empty() {
+                selector.preferred_nodes = args.preferred_nodes.clone();
+            }
+            payload.insert(
+                "nodeSelector".to_string(),
+                serde_json::json!({
+                    "tags": selector.tags,
+                    "excludeNodes": selector.exclude_nodes,
+                    "preferredNodes": selector.preferred_nodes,
+                }),
+            );
+        }
 
         if has_scaling_change {
             let mut scaling = existing.scaling;

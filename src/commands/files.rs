@@ -545,6 +545,7 @@ pub async fn upload_zip(
     zip_path: &Path,
     remote_dir: Option<String>,
     clear: bool,
+    force: bool,
 ) -> Result<()> {
     let resolved = resolve_target(target)?;
     if !zip_path.is_file() {
@@ -554,6 +555,19 @@ pub async fn upload_zip(
         )));
     }
     let target_dir = validate_remote_path(remote_dir.as_deref().unwrap_or(""), true)?;
+    // The template endpoint has no target directory: it always extracts into (and clears)
+    // the template root.
+    if matches!(resolved, FileTarget::Template { .. }) && !target_dir.is_empty() {
+        return Err(CliError::Config(
+            "--remote-dir is not supported for templates; the archive is always extracted into the template root"
+                .to_string(),
+        ));
+    }
+    let display_dir = if target_dir.is_empty() {
+        "/"
+    } else {
+        target_dir.as_str()
+    };
     let file_name = zip_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -564,13 +578,14 @@ pub async fn upload_zip(
         print_dry_run(
             context,
             &format!(
-                "Would upload and extract '{}' to '{}'",
-                zip_path.display(),
-                if target_dir.is_empty() {
-                    "/"
+                "Would {}upload and extract '{}' to '{}'",
+                if clear {
+                    "clear existing files, then "
                 } else {
-                    &target_dir
-                }
+                    ""
+                },
+                zip_path.display(),
+                display_dir
             ),
             &serde_json::json!({
                 "dryRun": true,
@@ -580,6 +595,20 @@ pub async fn upload_zip(
                 "clearExisting": clear,
             }),
         );
+        return Ok(());
+    }
+
+    if clear
+        && !confirm_destructive(
+            context,
+            force,
+            format!(
+                "Delete all existing files in '{}' before extracting '{}'?",
+                display_dir, file_name
+            ),
+        )?
+    {
+        print_info("Upload cancelled");
         return Ok(());
     }
 
@@ -624,15 +653,7 @@ pub async fn upload_zip(
     if context.json_output() {
         print_json(&response);
     } else {
-        print_success(&format!(
-            "Extracted {} into {}",
-            file_name,
-            if target_dir.is_empty() {
-                "/"
-            } else {
-                &target_dir
-            }
-        ));
+        print_success(&format!("Extracted {} into {}", file_name, display_dir));
     }
     Ok(())
 }

@@ -185,7 +185,8 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
                 zip_path,
                 remote_dir,
                 clear,
-            } => files::upload_zip(context, &target, &zip_path, remote_dir, clear).await,
+                force,
+            } => files::upload_zip(context, &target, &zip_path, remote_dir, clear, force).await,
             FilesCommands::Download {
                 target,
                 remote_path,
