@@ -5,7 +5,7 @@ use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
-fn normalize_host_trims_trailing_slash_and_accepts_local_and_https_hosts() {
+fn normalize_host_trims_trailing_slash_and_accepts_loopback_and_https_hosts() {
     assert_eq!(
         Config::normalize_host("http://localhost:3001/").unwrap(),
         "http://localhost:3001"
@@ -23,34 +23,41 @@ fn normalize_host_trims_trailing_slash_and_accepts_local_and_https_hosts() {
         "http://[::1]:3001"
     );
     assert_eq!(
-        Config::normalize_host("http://10.0.0.10:3001/").unwrap(),
-        "http://10.0.0.10:3001"
-    );
-    assert_eq!(
-        Config::normalize_host("http://172.16.0.10:3001/").unwrap(),
-        "http://172.16.0.10:3001"
-    );
-    assert_eq!(
         Config::normalize_host("https://panel.example.com/").unwrap(),
         "https://panel.example.com"
     );
+
+    // Non-loopback private/RFC1918/ULA/IMDS HTTP hosts require explicit --allow-insecure-http opt-in.
+    for private_or_imds in [
+        "http://10.0.0.10:3001/",
+        "http://172.16.0.10:3001/",
+        "http://192.168.1.10:3001/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fd00::1]:3001/",
+        "http://[fc00::1]:3001/",
+    ] {
+        let err = Config::normalize_host(private_or_imds).unwrap_err();
+        assert!(
+            err.to_string().contains("--allow-insecure-http"),
+            "expected '{}' to require --allow-insecure-http, got {}",
+            private_or_imds,
+            err
+        );
+        assert!(Config::normalize_host_url_with_policy(private_or_imds, true).is_ok());
+    }
 }
 
 #[test]
 fn normalize_host_rejects_insecure_remote_spoofed_prefix_and_invalid_urls() {
     let err = Config::normalize_host("http://example.com").unwrap_err();
-    assert!(err.to_string().contains("Use https for non-local hosts"));
+    assert!(err.to_string().contains("--allow-insecure-http"));
 
     let err_public_ip = Config::normalize_host("http://203.0.113.10:3001").unwrap_err();
-    assert!(err_public_ip
-        .to_string()
-        .contains("Use https for non-local hosts"));
+    assert!(err_public_ip.to_string().contains("--allow-insecure-http"));
 
     // Domain starting with "10." must NOT bypass HTTPS enforcement.
     let err_spoofed = Config::normalize_host("http://10.example.com").unwrap_err();
-    assert!(err_spoofed
-        .to_string()
-        .contains("Use https for non-local hosts"));
+    assert!(err_spoofed.to_string().contains("--allow-insecure-http"));
 
     let err_scheme = Config::normalize_host("ftp://localhost:3001").unwrap_err();
     assert!(err_scheme
@@ -221,7 +228,7 @@ fn multi_profile_isolates_tokens_switches_active_and_cleans_up() {
 
     let mut config = Config::load_raw_with_path(Some(path.as_path())).unwrap();
     config
-        .upsert_profile("staging", "http://10.0.0.10", true)
+        .upsert_profile("staging", "http://127.0.0.1:3001", true)
         .unwrap();
     config
         .upsert_profile("prod", "https://panel.example.com", false)
@@ -248,7 +255,7 @@ fn multi_profile_isolates_tokens_switches_active_and_cleans_up() {
     let reloaded_active = Config::load_with_path(Some(path.as_path())).unwrap();
     assert_eq!(reloaded_active.selected_profile.as_deref(), Some("staging"));
     assert_eq!(reloaded_active.token.as_deref(), Some("staging-jwt"));
-    assert_eq!(reloaded_active.host, "http://10.0.0.10");
+    assert_eq!(reloaded_active.host, "http://127.0.0.1:3001");
 
     let mut switcher = Config::load_raw_with_path(Some(path.as_path())).unwrap();
     switcher.set_active_profile("prod").unwrap();
@@ -273,7 +280,9 @@ fn multi_profile_isolates_tokens_switches_active_and_cleans_up() {
     cleaner
         .remove_profile_with_path("prod", Some(path.as_path()))
         .unwrap();
-    assert!(!Config::profile_has_token("staging", "http://10.0.0.10", path.as_path()).unwrap());
+    assert!(
+        !Config::profile_has_token("staging", "http://127.0.0.1:3001", path.as_path()).unwrap()
+    );
     assert!(
         !Config::profile_has_token("prod", "https://panel.example.com", path.as_path()).unwrap()
     );

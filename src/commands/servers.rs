@@ -1,12 +1,13 @@
 use crate::api::ApiClient;
 use crate::cli::{
     CommandContext, ServerBroadcastArgs, ServerCreateArgs, ServerListArgs, ServerPowerDrainArgs,
+    ServerUpdateArgs,
 };
 use crate::error::{CliError, Result};
 use crate::types::{
     AttachProxyChildRequest, ConsoleCommandRequest, ConsoleCommandResult, CreateServerRequest,
     ProxyChildrenResponse, ProxySyncResult, RestConsoleCommandRequest, RestConsoleCommandResponse,
-    Server, ServerBroadcastRequest, ServerLifecycleRequest,
+    Server, ServerBroadcastRequest, ServerLifecycleRequest, UpdateServerRequest,
 };
 use crate::utils::{
     append_pagination_params, confirm_destructive, create_spinner, create_table, format_date,
@@ -15,6 +16,7 @@ use crate::utils::{
 };
 use colored::Colorize;
 use prettytable::row;
+use std::collections::BTreeMap;
 
 pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result<()> {
     if args.name.trim().is_empty() {
@@ -80,6 +82,268 @@ pub async fn create(context: &CommandContext, args: &ServerCreateArgs) -> Result
             .map(|p| (p as i64).to_string())
             .unwrap_or_else(|| "N/A".to_string())
     ));
+    Ok(())
+}
+
+pub(crate) fn parse_env_pairs(entries: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    for entry in entries {
+        let Some((raw_key, value)) = entry.split_once('=') else {
+            return Err(CliError::Config(format!(
+                "Invalid --env entry '{}': expected KEY=VALUE",
+                entry
+            )));
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return Err(CliError::Config(
+                "Invalid --env entry: key cannot be empty".to_string(),
+            ));
+        }
+        if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(CliError::Config(format!(
+                "Invalid --env key '{}': must not contain whitespace or control characters",
+                key
+            )));
+        }
+        if value.contains('\0') {
+            return Err(CliError::Config(format!(
+                "Invalid --env value for '{}': must not contain NUL bytes",
+                key
+            )));
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    Ok(env)
+}
+
+pub(crate) fn build_update_request(args: &ServerUpdateArgs) -> Result<UpdateServerRequest> {
+    let name = match &args.name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Config("Server name cannot be empty".to_string()));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    if let Some(memory) = args.memory {
+        if memory < 512 {
+            return Err(CliError::Config(
+                "Memory must be at least 512 MB".to_string(),
+            ));
+        }
+    }
+
+    if let Some(disk) = args.disk {
+        if disk <= 0 {
+            return Err(CliError::Config(
+                "Disk must be greater than 0 MB".to_string(),
+            ));
+        }
+    }
+
+    if let Some(cores) = args.cores {
+        if !cores.is_finite() || cores <= 0.0 {
+            return Err(CliError::Config(
+                "CPU cores must be greater than 0".to_string(),
+            ));
+        }
+    }
+
+    if let Some(max_players) = args.max_players {
+        if max_players < 1 {
+            return Err(CliError::Config(
+                "Max players must be at least 1".to_string(),
+            ));
+        }
+    }
+
+    if let Some(max_restarts) = args.max_restarts {
+        if max_restarts < 0 {
+            return Err(CliError::Config(
+                "Max restarts cannot be negative".to_string(),
+            ));
+        }
+    }
+
+    let environment = if args.env.is_empty() {
+        None
+    } else {
+        Some(parse_env_pairs(&args.env)?)
+    };
+
+    let request = UpdateServerRequest {
+        name,
+        proxy_mode: args.proxy_mode,
+        memory: args.memory,
+        disk: args.disk,
+        cores: args.cores,
+        max_players: args.max_players,
+        auto_start: args.auto_start,
+        auto_start_on_boot: args.auto_start_on_boot,
+        restart_on_crash: args.restart_on_crash,
+        max_restarts: args.max_restarts,
+        jvm_args: (!args.jvm_args.is_empty()).then(|| args.jvm_args.clone()),
+        server_args: (!args.server_args.is_empty()).then(|| args.server_args.clone()),
+        environment,
+    };
+
+    if request.is_empty() {
+        return Err(CliError::Config(
+            "Provide at least one field to update".to_string(),
+        ));
+    }
+
+    Ok(request)
+}
+
+pub(crate) fn build_update_restart_payload(
+    args: &ServerUpdateArgs,
+) -> Result<Option<serde_json::Value>> {
+    if !args.restart {
+        if args.drain || args.transfer_group.is_some() || args.message.is_some() {
+            return Err(CliError::Config(
+                "--drain, --transfer-group, and --message require --restart".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    let drain_args = ServerPowerDrainArgs {
+        id: args.id.clone(),
+        drain: args.drain,
+        countdown: args.countdown,
+        transfer_group: args.transfer_group.clone(),
+        message: args.message.clone(),
+    };
+    build_drain_payload(&drain_args).map(Some)
+}
+
+pub(crate) fn format_cores(cores: f64) -> String {
+    if (cores.fract()).abs() < f64::EPSILON {
+        format!("{}", cores as i64)
+    } else {
+        format!("{:.2}", cores)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+pub(crate) fn format_server_update_summary(
+    server: &Server,
+    restarted: bool,
+    graceful_drain: bool,
+) -> String {
+    let mut details = vec![format!("ID: {}", server.id)];
+    if let Some(memory) = server.memory {
+        details.push(format!("Memory: {} MB", memory as i64));
+    }
+    if let Some(cores) = server.cores {
+        details.push(format!("Cores: {}", format_cores(cores)));
+    }
+    if let Some(disk) = server.disk {
+        details.push(format!("Disk: {} MB", disk as i64));
+    }
+
+    let action = if restarted && graceful_drain {
+        "updated and graceful drain + restart command accepted"
+    } else if restarted {
+        "updated and restart command accepted"
+    } else {
+        "updated"
+    };
+
+    format!(
+        "Server '{}' {} ({})",
+        server.name,
+        action,
+        details.join(", ")
+    )
+}
+
+pub async fn update(context: &CommandContext, args: &ServerUpdateArgs) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    let request = build_update_request(args)?;
+    let restart_payload = build_update_restart_payload(args)?;
+
+    if context.dry_run() {
+        let summary = match (&restart_payload, args.drain) {
+            (Some(_), true) => {
+                format!(
+                    "Would update server {} and gracefully drain + restart",
+                    args.id
+                )
+            }
+            (Some(_), false) => format!("Would update server {} and restart", args.id),
+            (None, _) => format!("Would update server {}", args.id),
+        };
+        let mut dry_payload = serde_json::json!({
+            "dryRun": true,
+            "command": "servers.update",
+            "id": args.id,
+            "payload": request,
+        });
+        if let Some(ref restart_body) = restart_payload {
+            dry_payload["restart"] = serde_json::json!(true);
+            dry_payload["gracefulDrain"] = serde_json::json!(args.drain);
+            dry_payload["restartPayload"] = restart_body.clone();
+        }
+        print_dry_run(context, &summary, &dry_payload);
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating server {}...", args.id),
+    );
+
+    let client = ApiClient::new(config);
+    let result = client
+        .put::<Server, _>(&format!("/api/servers/{}", encoded_id), &request)
+        .await;
+    spinner.finish_and_clear();
+    let updated = result?;
+
+    if let Some(restart_body) = restart_payload {
+        let restart_spinner_msg = if args.drain {
+            format!("Gracefully draining and restarting server {}...", args.id)
+        } else {
+            format!("Restarting server {}...", args.id)
+        };
+        let restart_spinner = create_spinner(context.spinner_enabled(), restart_spinner_msg);
+        let restart_result = client
+            .post::<serde_json::Value, _>(
+                &format!("/api/servers/{}/restart", encoded_id),
+                &restart_body,
+            )
+            .await;
+        restart_spinner.finish_and_clear();
+        let restart_response = restart_result?;
+
+        if context.json_output() {
+            print_json(&serde_json::json!({
+                "server": updated,
+                "restarted": true,
+                "gracefulDrain": args.drain,
+                "restartResponse": restart_response,
+            }));
+        } else {
+            print_success(&format_server_update_summary(&updated, true, args.drain));
+        }
+        return Ok(());
+    }
+
+    if context.json_output() {
+        print_json(&updated);
+        return Ok(());
+    }
+
+    print_success(&format_server_update_summary(&updated, false, false));
     Ok(())
 }
 
@@ -254,6 +518,12 @@ pub async fn get(context: &CommandContext, id: &str) -> Result<()> {
             .map(|m| format!("{} MB", m as i64))
             .unwrap_or_else(|| "N/A".bright_black().to_string())
     );
+    if let Some(cores) = server.cores {
+        println!("  {:<14} {}", "Cores:".bright_black(), format_cores(cores));
+    }
+    if let Some(disk) = server.disk {
+        println!("  {:<14} {} MB", "Disk:".bright_black(), disk as i64);
+    }
     println!(
         "  {:<14} {}",
         "Port:".bright_black(),

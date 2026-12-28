@@ -1,8 +1,9 @@
 use super::{
-    build_http_client, build_http_client_with_timeouts, build_release_url, download_bytes_bounded,
-    download_to_temp_file_with_sha256, extract_binary_from_archive,
-    extract_binary_from_archive_with_limits, extract_binary_from_file_to_staged,
-    extract_binary_from_file_to_staged_with_limits, find_expected_sha256, is_loopback_host,
+    build_http_client, build_http_client_with_timeouts, build_release_url,
+    create_private_update_tempdir, download_bytes_bounded, download_to_temp_file_with_sha256,
+    extract_binary_from_archive, extract_binary_from_archive_with_limits,
+    extract_binary_from_file_to_staged, extract_binary_from_file_to_staged_with_limits,
+    extract_binary_from_verified_file_to_staged, find_expected_sha256, is_loopback_host,
     normalize_tag, parse_verifying_key, replace_binary, replace_binary_shielded, run,
     run_with_runtime, validate_archive_entry_path, validate_download_url, verify_ed25519_signature,
     verify_sha256, verify_sha256_hex, PreReleaseIdent, SemVer, TargetPlatform, UpdateRuntime,
@@ -1088,7 +1089,14 @@ fn download_url_pubkey_signature_and_checksums_reject_malformed_inputs() {
     // URL scheme validation
     assert!(validate_download_url("https://github.com/org/repo/file.tar.gz", false).is_ok());
     assert!(validate_download_url("http://127.0.0.1:8080/file.tar.gz", true).is_ok());
+    assert!(validate_download_url("http://localhost:8080/file.tar.gz", true).is_ok());
+    assert!(validate_download_url("http://[::1]:8080/file.tar.gz", true).is_ok());
     assert!(validate_download_url("http://example.com/file.tar.gz", false).is_err());
+    // Even with allow_http=true, non-loopback HTTP and embedded userinfo MUST be rejected
+    assert!(validate_download_url("http://example.com/file.tar.gz", true).is_err());
+    assert!(validate_download_url("http://10.0.0.1/file.tar.gz", true).is_err());
+    assert!(validate_download_url("http://localhost:@evil.example/file.tar.gz", true).is_err());
+    assert!(validate_download_url("https://user:pass@github.com/file.tar.gz", false).is_err());
     assert!(validate_download_url("ftp://example.com/file.tar.gz", true).is_err());
     assert!(validate_download_url("file:///etc/passwd", true).is_err());
     assert!(validate_download_url("not-a-url", true).is_err());
@@ -2070,4 +2078,58 @@ async fn fleet_update_check_all_node_all_nodes_and_panel_work_via_rest() {
     }
 
     cleanup_config(&cfg);
+}
+
+#[test]
+fn verified_open_file_extraction_uses_private_tempdir_and_rejects_digest_mismatch() {
+    let private_dir = create_private_update_tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(private_dir.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let linux = TargetPlatform::from_os_arch("linux", "x86_64").unwrap();
+    let payload = b"#!/bin/sh\necho verified-aecli\n";
+    let tar_bytes = build_tar_gz(&[("aecli", payload)]);
+    let expected_sha = sha256_hex(&tar_bytes);
+
+    let archive_path = private_dir.path().join("release.tar.gz");
+    fs::write(&archive_path, &tar_bytes).unwrap();
+    let target_bin = private_dir.path().join("aecli");
+
+    let open_file = fs::File::open(&archive_path).unwrap();
+    let (staged, verified_sha) =
+        extract_binary_from_verified_file_to_staged(open_file, &expected_sha, linux, &target_bin)
+            .unwrap();
+    assert_eq!(verified_sha, expected_sha);
+    assert_eq!(fs::read(staged.path()).unwrap(), payload);
+
+    // Mismatched expected SHA256 must fail before extracting anything
+    let open_file_bad = fs::File::open(&archive_path).unwrap();
+    let wrong_sha = "0".repeat(64);
+    let err =
+        extract_binary_from_verified_file_to_staged(open_file_bad, &wrong_sha, linux, &target_bin)
+            .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("sha256")
+            || err.to_string().to_ascii_lowercase().contains("mismatch")
+    );
+}
+
+#[test]
+fn allow_http_loopback_validation_rejects_non_loopback_and_userinfo() {
+    assert!(validate_download_url("http://127.0.0.1:9000/a.tar.gz", true).is_ok());
+    assert!(validate_download_url("http://localhost:9000/a.tar.gz", true).is_ok());
+    assert!(validate_download_url("http://[::1]:9000/a.tar.gz", true).is_ok());
+    assert!(validate_download_url("https://github.com/org/repo/a.tar.gz", false).is_ok());
+    assert!(validate_download_url("http://example.com/a.tar.gz", true).is_err());
+    assert!(validate_download_url("http://192.168.1.5/a.tar.gz", true).is_err());
+    assert!(validate_download_url("http://localhost:@evil.example/a.tar.gz", true).is_err());
+    assert!(validate_download_url("https://user@github.com/org/repo/a.tar.gz", false).is_err());
 }

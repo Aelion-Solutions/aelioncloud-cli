@@ -44,8 +44,13 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3.14"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 
-[target.'cfg(unix)'.dependencies]
-keyring = "4.2"
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring-core = "1.0"
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+keyring-core = "1.0"
+zbus-secret-service-keyring-store = { version = "2.0", features = ["crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["dpapi", "winbase", "wincrypt"] }

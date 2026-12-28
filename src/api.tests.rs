@@ -1561,3 +1561,29 @@ async fn open_connect_stream_and_get_paginated_cover_success_and_error_paths() {
         Err(CliError::Forbidden(_))
     ));
 }
+
+#[tokio::test]
+async fn bounded_http_reader_rejects_oversized_body_without_buffering() {
+    use super::{check_bounded_chunk_append, read_async_bytes_bounded};
+
+    assert_eq!(check_bounded_chunk_append(10, 5, 15).unwrap(), 15);
+    assert!(matches!(
+        check_bounded_chunk_append(10, 6, 15),
+        Err(CliError::Api(_))
+    ));
+
+    // Fits within limit
+    let ok_data = vec![b'a'; 128];
+    let read_ok = read_async_bytes_bounded(std::io::Cursor::new(ok_data.clone()), 128)
+        .await
+        .unwrap();
+    assert_eq!(read_ok, ok_data);
+
+    // Oversized stream rejected immediately on the chunk that exceeds the cap
+    let oversized = vec![b'z'; 32 * 1024];
+    let err = read_async_bytes_bounded(std::io::Cursor::new(oversized), 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CliError::Api(_)));
+    assert!(err.to_string().contains("maximum allowed size"));
+}

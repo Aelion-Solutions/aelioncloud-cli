@@ -71,6 +71,10 @@ pub struct GlobalArgs {
     /// Skip interactive confirmations when possible
     #[arg(global = true, short = 'y', long)]
     pub yes: bool,
+
+    /// Allow plaintext http:// connections to non-loopback hosts (insecure)
+    #[arg(global = true, long)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -811,10 +815,125 @@ pub struct ServerBroadcastArgs {
     pub subtitle: Option<String>,
 }
 
+#[derive(Clone, Args, Default)]
+pub struct ServerUpdateArgs {
+    /// Server ID
+    pub id: String,
+
+    /// Updated display name for the server
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Memory allocation in MB (>= 512)
+    #[arg(long, value_name = "MB")]
+    pub memory: Option<i32>,
+
+    /// CPU core allocation (> 0, supports fractional values like 2.5)
+    #[arg(long, value_name = "N")]
+    pub cores: Option<f64>,
+
+    /// Disk allocation in MB (> 0)
+    #[arg(long, value_name = "MB")]
+    pub disk: Option<i64>,
+
+    /// Maximum player slots (>= 1)
+    #[arg(long, value_name = "N")]
+    pub max_players: Option<i32>,
+
+    /// Enable or disable backend proxy mode (true or false)
+    #[arg(long)]
+    pub proxy_mode: Option<bool>,
+
+    /// Enable or disable auto-start (true or false)
+    #[arg(long)]
+    pub auto_start: Option<bool>,
+
+    /// Enable or disable starting automatically when the daemon boots (true or false)
+    #[arg(long)]
+    pub auto_start_on_boot: Option<bool>,
+
+    /// Enable or disable automatic restart on crash (true or false)
+    #[arg(long)]
+    pub restart_on_crash: Option<bool>,
+
+    /// Maximum crash restarts (>= 0)
+    #[arg(long, value_name = "N")]
+    pub max_restarts: Option<i32>,
+
+    /// Replace JVM arguments (repeatable)
+    #[arg(long = "jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub jvm_args: Vec<String>,
+
+    /// Replace server arguments (repeatable)
+    #[arg(long = "server-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub server_args: Vec<String>,
+
+    /// Set server process environment variables (repeatable, KEY=VALUE; replaces server environment)
+    #[arg(long = "env", value_name = "KEY=VALUE", allow_hyphen_values = true)]
+    pub env: Vec<String>,
+
+    /// Restart the server immediately after applying updates
+    #[arg(long)]
+    pub restart: bool,
+
+    /// Perform a player-aware graceful drain before restarting (requires --restart)
+    #[arg(long)]
+    pub drain: bool,
+
+    /// Countdown duration in seconds for graceful drain (used with --restart --drain, default: 30)
+    #[arg(long, default_value_t = 30)]
+    pub countdown: u32,
+
+    /// Optional target server group ID to evacuate players to during drain (requires --restart --drain)
+    #[arg(long, value_name = "GROUP_ID")]
+    pub transfer_group: Option<String>,
+
+    /// Optional broadcast/disconnect message for players during drain (requires --restart --drain)
+    #[arg(long)]
+    pub message: Option<String>,
+}
+
+impl fmt::Debug for ServerUpdateArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Vec<String> = self
+            .env
+            .iter()
+            .map(|entry| match entry.split_once('=') {
+                Some((key, _)) => format!("{}=[REDACTED]", key),
+                None => "[REDACTED]".to_string(),
+            })
+            .collect();
+        f.debug_struct("ServerUpdateArgs")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("memory", &self.memory)
+            .field("cores", &self.cores)
+            .field("disk", &self.disk)
+            .field("max_players", &self.max_players)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("auto_start", &self.auto_start)
+            .field("auto_start_on_boot", &self.auto_start_on_boot)
+            .field("restart_on_crash", &self.restart_on_crash)
+            .field("max_restarts", &self.max_restarts)
+            .field("jvm_args", &self.jvm_args)
+            .field("server_args", &self.server_args)
+            .field("env", &redacted_env)
+            .field("restart", &self.restart)
+            .field("drain", &self.drain)
+            .field("countdown", &self.countdown)
+            .field("transfer_group", &self.transfer_group)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ServersCommands {
     /// Create a server
     Create(ServerCreateArgs),
+
+    /// Update a server's resources or configuration
+    Update(Box<ServerUpdateArgs>),
 
     /// List all servers
     #[command(alias = "ls")]
@@ -2487,14 +2606,27 @@ impl CommandContext {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Config> {
         let resolved_path = Config::resolved_path(self.config_path())?;
-        let mut config = Config::load_with_profile(
+        let allow_insecure_http = self.global.allow_insecure_http;
+        let mut config = Config::load_with_profile_and_policy(
             Some(resolved_path.as_path()),
             self.global.profile.as_deref(),
+            allow_insecure_http,
         )?;
+        if allow_insecure_http {
+            config.allow_insecure_http = true;
+        }
         if let Some(host) = &self.global.host {
-            config.override_host_and_reload_tokens(host, resolved_path.as_path())?;
+            config.override_host_and_reload_tokens_with_policy(
+                host,
+                resolved_path.as_path(),
+                config.allow_insecure_http,
+            )?;
         } else if let Some(env_host) = env_lookup("AELION_HOST") {
-            config.override_host_and_reload_tokens(&env_host, resolved_path.as_path())?;
+            config.override_host_and_reload_tokens_with_policy(
+                &env_host,
+                resolved_path.as_path(),
+                config.allow_insecure_http,
+            )?;
         }
         if let Some(api_key) = env_lookup("AELION_API_KEY") {
             config.token = Some(api_key);
@@ -2519,25 +2651,36 @@ impl CommandContext {
         let resolved_path = Config::resolved_path(self.config_path())?;
         let env_host = env_lookup("AELION_HOST");
         let explicit_host = self.global.host.as_deref().or(env_host.as_deref());
+        let allow_insecure_http = self.global.allow_insecure_http;
 
         if let Some(profile) = self.global.profile.as_deref() {
             Config::validate_profile_name(profile)?;
-            let mut config = Config::load_raw_with_path(Some(resolved_path.as_path()))?;
+            let mut config = Config::load_raw_with_path_and_policy(
+                Some(resolved_path.as_path()),
+                allow_insecure_http,
+            )?;
             if let Some(existing) = config.profiles.get(profile).cloned() {
                 config.selected_profile = Some(profile.to_string());
                 config.host = existing.host;
                 config.auth_kind = existing.auth_kind;
                 config.user_id = existing.user_id;
                 config.username = existing.username;
+                config.allow_insecure_http = existing.allow_insecure_http || allow_insecure_http;
                 if let Some(host) = explicit_host {
-                    config.set_host(host)?;
+                    config.set_host_with_policy(host, config.allow_insecure_http)?;
                 }
                 return Ok(config);
             }
             if let Some(host) = explicit_host {
-                config.upsert_profile(profile, host, config.active_profile.is_none())?;
+                config.upsert_profile_with_policy(
+                    profile,
+                    host,
+                    config.active_profile.is_none(),
+                    allow_insecure_http,
+                )?;
                 config.selected_profile = Some(profile.to_string());
-                config.set_host(host)?;
+                config.allow_insecure_http = allow_insecure_http;
+                config.set_host_with_policy(host, allow_insecure_http)?;
                 return Ok(config);
             }
             return Err(CliError::Config(format!(
@@ -2546,9 +2689,16 @@ impl CommandContext {
             )));
         }
 
-        let mut config = Config::load_with_profile(Some(resolved_path.as_path()), None)?;
+        let mut config = Config::load_with_profile_and_policy(
+            Some(resolved_path.as_path()),
+            None,
+            allow_insecure_http,
+        )?;
+        if allow_insecure_http {
+            config.allow_insecure_http = true;
+        }
         if let Some(host) = explicit_host {
-            config.set_host(host)?;
+            config.set_host_with_policy(host, config.allow_insecure_http)?;
         }
         Ok(config)
     }

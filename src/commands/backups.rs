@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 struct StreamPrettySeed<'a, W: Write> {
     writer: &'a mut W,
@@ -211,9 +211,10 @@ impl<'de, W: Write> Visitor<'de> for EnvelopeUnwrapSeed<'_, W> {
     }
 }
 
-fn stream_format_backup_file(raw_path: &Path, out_file: &mut File) -> Result<()> {
+fn stream_format_backup_file(raw_file: &mut File, out_file: &mut File) -> Result<()> {
+    raw_file.seek(SeekFrom::Start(0))?;
     let outcome = {
-        let reader = BufReader::new(File::open(raw_path)?);
+        let reader = BufReader::new(&mut *raw_file);
         let mut writer = BufWriter::new(&mut *out_file);
         let mut de = serde_json::Deserializer::from_reader(reader);
         let outcome = EnvelopeUnwrapSeed {
@@ -252,7 +253,8 @@ fn stream_format_backup_file(raw_path: &Path, out_file: &mut File) -> Result<()>
         None => {
             out_file.seek(SeekFrom::Start(0))?;
             out_file.set_len(0)?;
-            let reader = BufReader::new(File::open(raw_path)?);
+            raw_file.seek(SeekFrom::Start(0))?;
+            let reader = BufReader::new(&mut *raw_file);
             let mut writer = BufWriter::new(&mut *out_file);
             let mut formatter = PrettyFormatter::new();
             let mut de = serde_json::Deserializer::from_reader(reader);
@@ -269,6 +271,16 @@ fn stream_format_backup_file(raw_path: &Path, out_file: &mut File) -> Result<()>
             Ok(())
         }
     }
+}
+
+fn create_private_backup_tempdir() -> Result<TempDir> {
+    let dir = tempfile::Builder::new().prefix("aecli-backup-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
 fn validate_export_destination(path: &Path) -> Result<()> {
@@ -640,12 +652,12 @@ pub(crate) async fn panel_export_with_limit(
     let spinner = create_spinner(context.spinner_enabled(), "Exporting full panel backup...");
 
     let client = ApiClient::new(config);
-    let temp_dir = std::env::temp_dir();
+    let private_dir = create_private_backup_tempdir()?;
     let result = client
-        .download_to_temp_file("/api/backup/full", &temp_dir, max_bytes)
+        .download_to_open_temp_file("/api/backup/full", private_dir.path(), max_bytes)
         .await;
     spinner.finish_and_clear();
-    let (raw_temp, _) = result?;
+    let (mut raw_temp, _) = result?;
 
     if let Some(path) = output {
         let parent = match path.parent() {
@@ -655,7 +667,12 @@ pub(crate) async fn panel_export_with_limit(
         fs::create_dir_all(parent)?;
 
         let mut staged = NamedTempFile::new_in(parent)?;
-        stream_format_backup_file(raw_temp.as_ref(), staged.as_file_mut())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+        }
+        stream_format_backup_file(raw_temp.as_file_mut(), staged.as_file_mut())?;
         drop(raw_temp);
 
         staged.as_file().sync_all()?;
@@ -685,8 +702,13 @@ pub(crate) async fn panel_export_with_limit(
         return Ok(());
     }
 
-    let mut staged = NamedTempFile::new_in(&temp_dir)?;
-    stream_format_backup_file(raw_temp.as_ref(), staged.as_file_mut())?;
+    let mut staged = NamedTempFile::new_in(private_dir.path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    stream_format_backup_file(raw_temp.as_file_mut(), staged.as_file_mut())?;
     drop(raw_temp);
 
     staged.as_file_mut().seek(SeekFrom::Start(0))?;

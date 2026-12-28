@@ -86,6 +86,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
         },
         Commands::Servers(cmd) => match cmd {
             ServersCommands::Create(args) => servers::create(context, &args).await,
+            ServersCommands::Update(args) => servers::update(context, &args).await,
             ServersCommands::List(args) => servers::list_filtered(context, &args).await,
             ServersCommands::Get { id } => servers::get(context, &id).await,
             ServersCommands::Start { id } => servers::start(context, &id).await,
@@ -498,6 +499,9 @@ mod tests {
             vec!["aecli", "users", "list"],
             vec!["aecli", "users", "get", "user_1"],
             vec!["aecli", "servers", "create", "--name", "srv-a"],
+            vec![
+                "aecli", "servers", "update", "srv_1", "--memory", "4096", "--cores", "4",
+            ],
             vec!["aecli", "servers", "list"],
             vec!["aecli", "servers", "get", "srv_1"],
             vec!["aecli", "servers", "start", "srv_1"],

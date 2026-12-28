@@ -52,7 +52,9 @@ pub async fn list(context: &CommandContext) -> Result<()> {
     let channels = result?;
 
     if context.json_output() {
-        print_json(&channels);
+        let redacted: Vec<NotificationChannel> =
+            channels.iter().map(NotificationChannel::redacted).collect();
+        print_json(&redacted);
         return Ok(());
     }
 
@@ -182,7 +184,7 @@ pub async fn create(context: &CommandContext, args: &AlertCreateArgs) -> Result<
     let created = result?;
 
     if context.json_output() {
-        print_json(&created);
+        print_json(&created.redacted());
     } else {
         print_success(&format!(
             "Alert channel '{}' created (ID: {})",

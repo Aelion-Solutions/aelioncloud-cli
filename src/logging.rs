@@ -46,6 +46,7 @@ pub(crate) fn build_file_subscriber(
         .filename_prefix("aelion.log")
         .build(log_dir)
         .map_err(|err| log_io_error("Failed to initialize log file in", log_dir, err))?;
+    harden_log_file_permissions(log_dir)?;
     let (writer, guard) = tracing_appender::non_blocking(file_appender);
 
     let subscriber = fmt()
@@ -74,9 +75,40 @@ fn prepare_log_dir(log_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(log_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(log_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            log_io_error("Failed to secure log directory permissions", log_dir, err)
+        })?;
     }
 
+    Ok(())
+}
+
+fn harden_log_file_permissions(log_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in fs::read_dir(log_dir)
+            .map_err(|err| log_io_error("Failed to inspect log directory", log_dir, err))?
+        {
+            let entry =
+                entry.map_err(|err| log_io_error("Failed to read log entry in", log_dir, err))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("aelion.log") {
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|err| log_io_error("Failed to stat log file", &path, err))?;
+                if meta.is_file() {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(
+                        |err| log_io_error("Failed to secure log file permissions", &path, err),
+                    )?;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = log_dir;
+    }
     Ok(())
 }
 

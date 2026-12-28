@@ -1,6 +1,6 @@
 use crate::api::ApiClient;
 use crate::cli::{CommandContext, PaginationArgs, TemplateCreateArgs, TemplateUpdateArgs};
-use crate::commands::ignore::collect_local_files;
+use crate::commands::ignore::{collect_local_files, MAX_TOTAL_PACK_BYTES};
 use crate::error::{CliError, Result};
 use crate::types::{
     Server, ServerGroup, Template, TemplateFilesResult, TemplateManifestResponse,
@@ -420,10 +420,30 @@ pub async fn upload_zip(
     clear: bool,
 ) -> Result<()> {
     let encoded_id = ApiClient::encode_path_segment(id)?;
-    if !zip_path.is_file() {
+    let meta = std::fs::symlink_metadata(zip_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CliError::Config(format!("ZIP file not found: {}", zip_path.display()))
+        } else {
+            CliError::from(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Config(format!(
+            "Refusing symlinked ZIP file: {}",
+            zip_path.display()
+        )));
+    }
+    if !meta.is_file() {
         return Err(CliError::Config(format!(
             "ZIP file not found: {}",
             zip_path.display()
+        )));
+    }
+    if meta.len() > MAX_TOTAL_PACK_BYTES {
+        return Err(CliError::Config(format!(
+            "ZIP file '{}' exceeds maximum allowed upload size ({} bytes)",
+            zip_path.display(),
+            MAX_TOTAL_PACK_BYTES
         )));
     }
 
@@ -457,6 +477,13 @@ pub async fn upload_zip(
     let file_size = file.metadata().await?.len();
     if file_size == 0 {
         return Err(CliError::Config("ZIP file is empty".to_string()));
+    }
+    if file_size > MAX_TOTAL_PACK_BYTES {
+        return Err(CliError::Config(format!(
+            "ZIP file '{}' exceeds maximum allowed upload size ({} bytes)",
+            zip_path.display(),
+            MAX_TOTAL_PACK_BYTES
+        )));
     }
 
     let spinner = create_spinner(
@@ -695,6 +722,13 @@ pub(crate) struct FleetTemplateDriftReport {
 }
 
 pub(crate) fn compute_file_sha256(path: &Path) -> Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::Config(format!(
+            "Refusing symlink or non-regular file: {}",
+            path.display()
+        )));
+    }
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];

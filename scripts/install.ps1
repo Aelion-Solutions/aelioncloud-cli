@@ -37,27 +37,198 @@ try {
 }
 
 $Repo = if ($env:AECLI_REPO) { $env:AECLI_REPO } else { 'Aelion-Solutions/aelioncloud-cli' }
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Invalid repository slug '$Repo'."
+}
 $GitHubApi = if ($env:AECLI_GITHUB_API) { $env:AECLI_GITHUB_API.TrimEnd('/') } else { 'https://api.github.com' }
 $DownloadBase = if ($env:AECLI_DOWNLOAD_BASE) { $env:AECLI_DOWNLOAD_BASE.TrimEnd('/') } else { "https://github.com/$Repo/releases/download" }
 $DefaultReleasePubkey = 'nxs46zrzWzGhUhfYgmpK3wUgBXNTp/iYLNUt0JWZmyw='
 $ReleasePubkey = if ($null -ne $env:AECLI_RELEASE_PUBKEY) { $env:AECLI_RELEASE_PUBKEY } else { $DefaultReleasePubkey }
 $AllowUnsignedEffective = $AllowUnsigned.IsPresent -or ($env:AECLI_ALLOW_UNSIGNED -match '^(1|true|yes)$')
 $MaxBinaryBytes = 256MB
+$MaxArchiveEntries = 1024
+$MaxRedirects = 10
 
 function Assert-SafeUrl {
     param([string]$Url)
 
+    if ([string]::IsNullOrWhiteSpace($Url) -or $Url -match '[\s\x00-\x1f\x7f]') {
+        throw "Invalid download URL '$Url'."
+    }
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) {
         throw "Invalid download URL '$Url'."
     }
-    if ($uri.Scheme -eq 'https') {
-        return
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or $uri.Authority.Contains('@')) {
+        throw "Refusing URL with embedded userinfo '$Url'."
     }
-    if ($uri.Scheme -eq 'http' -and ($uri.Host -eq 'localhost' -or $uri.Host -eq '127.0.0.1' -or $uri.Host -eq '::1')) {
-        return
+    if ($uri.Scheme -eq 'https') {
+        return $uri
+    }
+    if ($uri.Scheme -eq 'http' -and ($uri.Host -in @('localhost', '127.0.0.1', '::1', '[::1]'))) {
+        return $uri
     }
     throw "Refusing insecure URL '$Url' (HTTPS is required)."
+}
+
+function Invoke-SafeHttpRequest {
+    param(
+        [string]$Url,
+        [hashtable]$Headers,
+        [string]$OutFile,
+        [long]$MaxBytes = 268435456
+    )
+
+    $currentUri = Assert-SafeUrl -Url $Url
+    $startedHttps = ($currentUri.Scheme -eq 'https')
+
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        $req = [System.Net.HttpWebRequest]::Create($currentUri)
+        $req.Method = 'GET'
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 120000
+        $req.ReadWriteTimeout = 120000
+        foreach ($key in $Headers.Keys) {
+            if ($key -eq 'User-Agent') {
+                $req.UserAgent = $Headers[$key]
+            } elseif ($key -eq 'Accept') {
+                $req.Accept = $Headers[$key]
+            } else {
+                $req.Headers[$key] = $Headers[$key]
+            }
+        }
+
+        $resp = $null
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+            if ($null -ne $_.Exception.Response) {
+                $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+            } else {
+                throw
+            }
+        }
+
+        try {
+            $code = [int]$resp.StatusCode
+            if ($code -in @(301, 302, 303, 307, 308)) {
+                $location = $resp.Headers['Location']
+                if ([string]::IsNullOrWhiteSpace($location)) {
+                    throw "Redirect response ($code) from '$currentUri' is missing a Location header."
+                }
+                if ($hop -eq $MaxRedirects) {
+                    throw "Exceeded maximum HTTP redirects ($MaxRedirects) downloading '$Url'."
+                }
+                $nextUri = New-Object System.Uri($currentUri, $location)
+                $nextUri = Assert-SafeUrl -Url $nextUri.AbsoluteUri
+                if ($startedHttps -and $nextUri.Scheme -ne 'https') {
+                    throw "Refusing HTTPS-to-HTTP redirect downgrade from '$currentUri' to '$($nextUri.AbsoluteUri)'."
+                }
+                $currentUri = $nextUri
+                continue
+            }
+
+            if ($code -lt 200 -or $code -ge 300) {
+                $err = New-Object System.Exception("HTTP $code downloading '$($currentUri.AbsoluteUri)'")
+                $err.Data['StatusCode'] = $code
+                throw $err
+            }
+
+            if ($resp.ContentLength -gt 0 -and $resp.ContentLength -gt $MaxBytes) {
+                throw "Download rejected: '$($currentUri.AbsoluteUri)' exceeds safety limit of $MaxBytes bytes."
+            }
+
+            $respStream = $resp.GetResponseStream()
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+                    $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                    try {
+                        $buf = New-Object byte[] 65536
+                        [long]$total = 0
+                        while (($read = $respStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                            $total += $read
+                            if ($total -gt $MaxBytes) {
+                                throw "Download rejected: '$($currentUri.AbsoluteUri)' exceeded safety limit of $MaxBytes bytes."
+                            }
+                            $outStream.Write($buf, 0, $read)
+                        }
+                    } finally {
+                        $outStream.Dispose()
+                    }
+                    return $null
+                } else {
+                    $ms = New-Object System.IO.MemoryStream
+                    try {
+                        $buf = New-Object byte[] 65536
+                        [long]$total = 0
+                        while (($read = $respStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                            $total += $read
+                            if ($total -gt $MaxBytes) {
+                                throw "Download rejected: '$($currentUri.AbsoluteUri)' exceeded safety limit of $MaxBytes bytes."
+                            }
+                            $ms.Write($buf, 0, $read)
+                        }
+                        return [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+                    } finally {
+                        $ms.Dispose()
+                    }
+                }
+            } finally {
+                $respStream.Dispose()
+            }
+        } finally {
+            $resp.Dispose()
+        }
+    }
+}
+
+function Assert-NotReparsePoint {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $attrs = [System.IO.File]::GetAttributes($Path)
+    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing unsafe reparse point / symlink path '$Path'."
+    }
+}
+
+function Copy-ZipEntryBounded {
+    param(
+        [System.IO.Compression.ZipArchiveEntry]$Entry,
+        [string]$DestinationPath,
+        [long]$MaxBytes
+    )
+
+    $src = $Entry.Open()
+    try {
+        $dst = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $buf = New-Object byte[] 65536
+            [long]$total = 0
+            while (($read = $src.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt $MaxBytes) {
+                    throw "Archive rejected: extracted '$($Entry.FullName)' exceeded safety limit of $MaxBytes bytes."
+                }
+                $dst.Write($buf, 0, $read)
+            }
+            if ($total -le 0) {
+                throw "Archive rejected: extracted '$($Entry.FullName)' is empty."
+            }
+            $dst.Flush($true)
+        } finally {
+            $dst.Dispose()
+        }
+    } catch {
+        if (Test-Path -LiteralPath $DestinationPath) {
+            Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    } finally {
+        $src.Dispose()
+    }
 }
 
 function Get-AecliPlatform {
@@ -83,13 +254,13 @@ function Resolve-AecliTag {
     $raw = $RequestedVersion
     if ([string]::IsNullOrWhiteSpace($raw)) {
         $releaseUrl = "$GitHubApi/repos/$Repo/releases/latest"
-        Assert-SafeUrl -Url $releaseUrl
         $headers = @{
             'User-Agent'           = 'aecli-installer'
             'Accept'               = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2022-11-28'
         }
-        $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers -UseBasicParsing
+        $releaseJson = Invoke-SafeHttpRequest -Url $releaseUrl -Headers $headers -MaxBytes 4MB
+        $release = $releaseJson | ConvertFrom-Json
         $raw = $release.tag_name
         if ([string]::IsNullOrWhiteSpace($raw)) {
             throw 'Failed to determine latest release tag from GitHub API.'
@@ -284,6 +455,11 @@ public static class AecliEd25519Verifier
         return Mod(a.X * b.Z - b.X * a.Z).IsZero && Mod(a.Y * b.Z - b.Y * a.Z).IsZero;
     }
 
+    private static bool IsSmallOrder(Point p)
+    {
+        return PointEqual(ScalarMul(p, new BigInteger(8)), Identity);
+    }
+
     public static bool Verify(byte[] publicKey, byte[] message, byte[] signature)
     {
         if (publicKey == null || publicKey.Length != 32 || message == null || signature == null || signature.Length != 64)
@@ -293,11 +469,13 @@ public static class AecliEd25519Verifier
 
         Point A;
         if (!DecodePoint(publicKey, out A)) return false;
+        if (IsSmallOrder(A)) return false;
 
         byte[] rBytes = new byte[32];
         Array.Copy(signature, 0, rBytes, 0, 32);
         Point R;
         if (!DecodePoint(rBytes, out R)) return false;
+        if (IsSmallOrder(R)) return false;
 
         BigInteger S = FromLittleEndian(signature, 32, 32);
         if (S >= L) return false;
@@ -429,17 +607,38 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     }
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\aecli'
 }
+if ($InstallDir.Contains(';')) {
+    throw "Invalid install directory '$InstallDir': ';' is not permitted in PATH entries."
+}
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aecli-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+Assert-NotReparsePoint -Path $TempDir
+try {
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $currentUser,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $TempDir -AclObject $acl
+} catch {
+    # Non-Windows or restricted filesystem without NTFS ACL support
+}
+$StagedExe = $null
 
 try {
     $ChecksumsUrl = "$DownloadBase/$Tag/SHA256SUMS.txt"
     $SignatureUrl = "$DownloadBase/$Tag/SHA256SUMS.txt.sig"
     $ArchiveUrl = "$DownloadBase/$Tag/$ArchiveName"
-    Assert-SafeUrl -Url $ChecksumsUrl
-    Assert-SafeUrl -Url $SignatureUrl
-    Assert-SafeUrl -Url $ArchiveUrl
+    $null = Assert-SafeUrl -Url $ChecksumsUrl
+    $null = Assert-SafeUrl -Url $SignatureUrl
+    $null = Assert-SafeUrl -Url $ArchiveUrl
 
     $ChecksumsPath = Join-Path $TempDir 'SHA256SUMS.txt'
     $SignaturePath = Join-Path $TempDir 'SHA256SUMS.txt.sig'
@@ -447,15 +646,16 @@ try {
     $Headers = @{ 'User-Agent' = 'aecli-installer' }
 
     Write-Host "Installing aecli $Tag ($Platform)..."
-    Invoke-WebRequest -Uri $ChecksumsUrl -OutFile $ChecksumsPath -Headers $Headers -UseBasicParsing
+    $null = Invoke-SafeHttpRequest -Url $ChecksumsUrl -Headers $Headers -OutFile $ChecksumsPath -MaxBytes 1MB
 
     $SigDownloaded = $false
     try {
-        Invoke-WebRequest -Uri $SignatureUrl -OutFile $SignaturePath -Headers $Headers -UseBasicParsing
+        $null = Invoke-SafeHttpRequest -Url $SignatureUrl -Headers $Headers -OutFile $SignaturePath -MaxBytes 16KB
         $SigDownloaded = $true
     } catch {
-        if (-not $AllowUnsignedEffective) {
-            throw "Failed to download SHA256SUMS.txt.sig for $Tag ($($_.Exception.Message)). Refusing unsigned installation (pass -AllowUnsigned or set AECLI_ALLOW_UNSIGNED=1 to verify SHA256 only)."
+        $statusCode = if ($_.Exception.Data.Contains('StatusCode')) { $_.Exception.Data['StatusCode'] } else { $null }
+        if (-not $AllowUnsignedEffective -or $statusCode -ne 404) {
+            throw "Failed to download SHA256SUMS.txt.sig for $Tag ($($_.Exception.Message)). Refusing unsigned installation (pass -AllowUnsigned or set AECLI_ALLOW_UNSIGNED=1 to allow missing signature on HTTP 404)."
         }
         Write-Warning "SHA256SUMS.txt.sig was not found for $Tag; continuing with SHA256 verification only (-AllowUnsigned)."
     }
@@ -465,7 +665,7 @@ try {
         Assert-Ed25519Signature -ChecksumsPath $ChecksumsPath -SignaturePath $SignaturePath -PublicKeyRaw $ReleasePubkey
     }
 
-    Invoke-WebRequest -Uri $ArchiveUrl -OutFile $ArchivePath -Headers $Headers -UseBasicParsing
+    $null = Invoke-SafeHttpRequest -Url $ArchiveUrl -Headers $Headers -OutFile $ArchivePath -MaxBytes $MaxBinaryBytes
 
     $ExpectedSha = Get-ExpectedSha256 -ChecksumsPath $ChecksumsPath -ArchiveName $ArchiveName
     $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -476,13 +676,20 @@ try {
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Assert-NotReparsePoint -Path $InstallDir
 
     $TargetExe = Join-Path $InstallDir 'aecli.exe'
-    $StagedExe = Join-Path $InstallDir ("aecli.exe.tmp." + $PID)
-    $BackupExe = Join-Path $InstallDir 'aecli.exe.old'
+    $StagedExe = Join-Path $InstallDir ("aecli.exe.tmp." + [Guid]::NewGuid().ToString('N'))
+    $BackupExe = Join-Path $InstallDir ("aecli.exe.old." + [Guid]::NewGuid().ToString('N'))
+    Assert-NotReparsePoint -Path $TargetExe
+    Assert-NotReparsePoint -Path $StagedExe
+    Assert-NotReparsePoint -Path $BackupExe
 
     $Zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
+        if ($Zip.Entries.Count -gt $MaxArchiveEntries) {
+            throw "Archive rejected: entry count ($($Zip.Entries.Count)) exceeds safety limit of $MaxArchiveEntries."
+        }
         $MatchedEntry = $null
         foreach ($entry in $Zip.Entries) {
             Assert-SafeArchiveEntry -Entry $entry -DestinationRoot $InstallDir
@@ -500,7 +707,7 @@ try {
         if ($null -eq $MatchedEntry) {
             throw "Expected binary 'aecli.exe' was not found in $ArchiveName."
         }
-        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($MatchedEntry, $StagedExe, $true)
+        Copy-ZipEntryBounded -Entry $MatchedEntry -DestinationPath $StagedExe -MaxBytes $MaxBinaryBytes
     } finally {
         $Zip.Dispose()
     }
@@ -515,6 +722,7 @@ try {
     }
     try {
         Move-Item -LiteralPath $StagedExe -Destination $TargetExe -Force
+        $StagedExe = $null
     } catch {
         if ($HadExisting -and (Test-Path -LiteralPath $BackupExe)) {
             Move-Item -LiteralPath $BackupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
@@ -544,7 +752,7 @@ try {
         $SessionEntries = ($env:PATH -split ';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
         $InSessionPath = $SessionEntries | Where-Object { $_.TrimEnd('\').Equals($NormalizedTarget, [System.StringComparison]::OrdinalIgnoreCase) }
         if (-not $InSessionPath) {
-            $env:PATH = "$InstallDir;$env:PATH"
+            $env:PATH = if ([string]::IsNullOrWhiteSpace($env:PATH)) { $InstallDir } else { "$env:PATH;$InstallDir" }
         }
     }
 
@@ -557,6 +765,9 @@ try {
         # Best effort version check
     }
 } finally {
+    if (-not [string]::IsNullOrWhiteSpace($StagedExe) -and (Test-Path -LiteralPath $StagedExe)) {
+        Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

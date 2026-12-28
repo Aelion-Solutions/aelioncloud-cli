@@ -1,13 +1,47 @@
 use crate::error::{CliError, Result};
 #[cfg(all(not(windows), not(test)))]
-use keyring::Entry;
+use keyring_core::Entry;
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(not(windows), not(test)))]
+use std::sync::LazyLock;
 
 static PLAINTEXT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(not(windows), not(test)))]
+static KEYRING_STORE_INIT: LazyLock<keyring_core::Result<()>> = LazyLock::new(|| {
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(not(all(unix, not(any(target_os = "ios", target_os = "android")))))]
+    Err(keyring_core::Error::Invalid(
+        "platform".to_string(),
+        "unsupported Unix keyring platform".to_string(),
+    ))
+});
+
+#[cfg(all(not(windows), not(test)))]
+fn new_keyring_entry(service: &str, username: &str) -> keyring_core::Result<Entry> {
+    if let Err(err) = KEYRING_STORE_INIT.as_ref() {
+        return Err(keyring_core::Error::Invalid(
+            "store".to_string(),
+            err.to_string(),
+        ));
+    }
+    Entry::new(service, username)
+}
 
 #[cfg(windows)]
 use winapi::um::dpapi::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
@@ -83,7 +117,7 @@ impl SecureStorage {
         #[cfg(all(not(windows), not(test)))]
         {
             let mut keyring_init_error: Option<String> = None;
-            let access_entry = match Entry::new(
+            let access_entry = match new_keyring_entry(
                 SERVICE_NAME,
                 &format!("{}::{}", storage_key, ACCESS_TOKEN_SUFFIX),
             ) {
@@ -93,7 +127,7 @@ impl SecureStorage {
                     None
                 }
             };
-            let refresh_entry = match Entry::new(
+            let refresh_entry = match new_keyring_entry(
                 SERVICE_NAME,
                 &format!("{}::{}", storage_key, REFRESH_TOKEN_SUFFIX),
             ) {
@@ -105,12 +139,12 @@ impl SecureStorage {
                     None
                 }
             };
-            let legacy_access_entry = Entry::new(
+            let legacy_access_entry = new_keyring_entry(
                 SERVICE_NAME,
                 &format!("{}::{}", target, ACCESS_TOKEN_SUFFIX),
             )
             .ok();
-            let legacy_refresh_entry = Entry::new(
+            let legacy_refresh_entry = new_keyring_entry(
                 SERVICE_NAME,
                 &format!("{}::{}", target, REFRESH_TOKEN_SUFFIX),
             )
@@ -281,7 +315,7 @@ impl SecureStorage {
                 Ok(value) => {
                     return Ok(normalize_secret(Some(&value)).map(str::to_string));
                 }
-                Err(keyring::Error::NoEntry) => {
+                Err(keyring_core::Error::NoEntry) => {
                     if let Some(legacy) = legacy_entry {
                         if let Ok(value) = legacy.get_password() {
                             return Ok(normalize_secret(Some(&value)).map(str::to_string));

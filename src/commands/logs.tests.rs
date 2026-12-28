@@ -503,4 +503,22 @@ fn format_level_and_seen_log_ids_eviction_work() {
     assert!(seen.insert("c".to_string()));
     // "a" was evicted
     assert!(seen.insert("a".to_string()));
+
+    let dirty_log = SystemLogEntry {
+        id: "l_osc".to_string(),
+        source: "server\x1b]0;evil\x07".to_string(),
+        level: "info".to_string(),
+        message: "player joined \x1b]52;c;cHduZWQ=\x07\x1b[31mok\x1b[0m".to_string(),
+        context: None,
+        stack_trace: None,
+        node_id: None,
+        server_id: None,
+        user_id: None,
+        session_id: None,
+        timestamp: "2026-05-01T12:00:00Z".to_string(),
+    };
+    let rendered = super::format_human_log_line(&dirty_log);
+    assert!(!rendered.contains("cHduZWQ="));
+    assert!(!rendered.contains("evil"));
+    assert!(rendered.contains("player joined ok"));
 }

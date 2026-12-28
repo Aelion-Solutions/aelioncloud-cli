@@ -18,12 +18,14 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tar::Archive;
-use tempfile::{NamedTempFile, TempPath};
+#[cfg(test)]
+use tempfile::TempPath;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::io::AsyncWriteExt;
 use zip::ZipArchive;
 
@@ -39,6 +41,8 @@ const DEFAULT_UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_UPDATE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_UPDATE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPDATE_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
@@ -952,7 +956,7 @@ pub(crate) async fn run_with_runtime(
     let expected_sha256 = find_expected_sha256(&checksums_bytes, &archive_name)?;
 
     spinner.set_message(format!("Downloading {}...", archive_asset.name));
-    let (archive_temp_path, downloaded_sha256, _) = download_to_temp_file_with_sha256(
+    let downloaded_archive = download_to_private_file_with_sha256(
         &client,
         &archive_asset.browser_download_url,
         runtime.allow_http,
@@ -961,17 +965,22 @@ pub(crate) async fn run_with_runtime(
     .await?;
 
     spinner.set_message("Verifying SHA256 digest and extracting binary...");
-    let actual_sha256 = verify_sha256_hex(&downloaded_sha256, &expected_sha256)?;
+    let _ = verify_sha256_hex(&downloaded_archive.sha256, &expected_sha256)?;
 
     let extract_platform = runtime.platform;
     let extract_target = runtime.target_binary_path.clone();
-    let staged_binary = tokio::task::spawn_blocking(move || {
-        let result = extract_binary_from_file_to_staged(
-            archive_temp_path.as_ref(),
+    let expected_sha_for_fd = expected_sha256.clone();
+    let (staged_binary, actual_sha256) = tokio::task::spawn_blocking(move || {
+        let DownloadedArchive {
+            _private_dir, file, ..
+        } = downloaded_archive;
+        let result = extract_binary_from_verified_file_to_staged(
+            file,
+            &expected_sha_for_fd,
             extract_platform,
             &extract_target,
         );
-        drop(archive_temp_path);
+        drop(_private_dir);
         result
     })
     .await
@@ -1187,9 +1196,15 @@ pub(crate) fn validate_download_url(raw_url: &str, allow_http: bool) -> Result<U
             raw_url
         )));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CliError::Network(format!(
+            "Refusing release asset URL containing userinfo credentials ({})",
+            raw_url
+        )));
+    }
     match parsed.scheme() {
         "https" => Ok(parsed),
-        "http" if allow_http => Ok(parsed),
+        "http" if allow_http && is_loopback_host(&parsed) => Ok(parsed),
         scheme => Err(CliError::Network(format!(
             "Refusing to download release asset over insecure scheme '{}' ({})",
             scheme, raw_url
@@ -1216,12 +1231,18 @@ pub(crate) fn build_http_client_with_timeouts(
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.error("too many HTTP redirects while downloading release");
         }
+        let has_userinfo =
+            !attempt.url().username().is_empty() || attempt.url().password().is_some();
+        if has_userinfo {
+            return attempt.error("refusing redirect to URL containing userinfo credentials");
+        }
         let scheme = attempt.url().scheme().to_string();
+        let loopback = is_loopback_host(attempt.url());
         match scheme.as_str() {
             "https" => attempt.follow(),
-            "http" if allow_http => attempt.follow(),
+            "http" if allow_http && loopback => attempt.follow(),
             other => attempt.error(format!(
-                "refusing redirect to insecure or unsupported URL scheme '{}'",
+                "refusing redirect to insecure or non-loopback URL scheme '{}'",
                 other
             )),
         }
@@ -1266,7 +1287,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         if body.to_ascii_lowercase().contains("rate limit") {
             return Err(CliError::Api(
                 "GitHub API rate limit exceeded. Set GITHUB_TOKEN or retry later.".to_string(),
@@ -1279,7 +1302,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to fetch release metadata ({}): {}",
             status,
@@ -1287,9 +1312,9 @@ async fn fetch_release(client: &Client, url: &str) -> Result<GitHubRelease> {
         )));
     }
 
-    response
-        .json::<GitHubRelease>()
-        .await
+    let bytes =
+        crate::api::read_response_bytes_bounded(response, MAX_RELEASE_METADATA_BYTES).await?;
+    serde_json::from_slice::<GitHubRelease>(&bytes)
         .map_err(|err| CliError::Json(format!("Failed to parse GitHub release metadata: {}", err)))
 }
 
@@ -1314,7 +1339,9 @@ pub(crate) async fn download_bytes_bounded(
     let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to download '{}' (HTTP {}): {}",
             url,
@@ -1334,6 +1361,75 @@ pub(crate) async fn download_bytes_bounded(
     Ok(buf)
 }
 
+pub(crate) struct DownloadedArchive {
+    pub(crate) _private_dir: TempDir,
+    pub(crate) file: fs::File,
+    pub(crate) sha256: String,
+    #[allow(dead_code)]
+    pub(crate) written: u64,
+}
+
+pub(crate) fn create_private_update_tempdir() -> Result<TempDir> {
+    let dir = tempfile::Builder::new().prefix("aecli-update-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+pub(crate) async fn download_to_private_file_with_sha256(
+    client: &Client,
+    url: &str,
+    allow_http: bool,
+    max_bytes: u64,
+) -> Result<DownloadedArchive> {
+    let parsed = validate_download_url(url, allow_http)?;
+    let mut response = client.get(parsed).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        return Err(CliError::Api(format!(
+            "Failed to download '{}' (HTTP {}): {}",
+            url,
+            status,
+            body.trim()
+        )));
+    }
+    if let Some(content_length) = response.content_length() {
+        checked_asset_size(0, content_length, max_bytes, url)?;
+    }
+
+    let private_dir = create_private_update_tempdir()?;
+    let (std_file, _temp_path) = NamedTempFile::new_in(private_dir.path())?.into_parts();
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+
+    while let Some(chunk) = response.chunk().await? {
+        total = checked_asset_size(total, chunk.len() as u64, max_bytes, url)?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+
+    let mut std_file = file.into_std().await;
+    std_file.seek(SeekFrom::Start(0))?;
+    let digest_hex = hex::encode(hasher.finalize());
+
+    Ok(DownloadedArchive {
+        _private_dir: private_dir,
+        file: std_file,
+        sha256: digest_hex,
+        written: total,
+    })
+}
+
+#[cfg(test)]
 pub(crate) async fn download_to_temp_file_with_sha256(
     client: &Client,
     url: &str,
@@ -1344,7 +1440,9 @@ pub(crate) async fn download_to_temp_file_with_sha256(
     let mut response = client.get(parsed).send().await?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::api::read_response_text_bounded(response, MAX_UPDATE_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(CliError::Api(format!(
             "Failed to download '{}' (HTTP {}): {}",
             url,
@@ -1751,6 +1849,42 @@ pub(crate) fn extract_binary_from_archive_with_limits(
     Ok(out)
 }
 
+pub(crate) fn verify_open_file_sha256(file: &mut fs::File, expected_hex: &str) -> Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_COPY_BUFFER_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
+    let verified = verify_sha256_hex(&actual_hex, expected_hex)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(verified)
+}
+
+pub(crate) fn extract_binary_from_verified_file_to_staged(
+    mut archive_file: fs::File,
+    expected_sha256: &str,
+    platform: TargetPlatform,
+    target_path: &Path,
+) -> Result<(NamedTempFile, String)> {
+    let verified_sha = verify_open_file_sha256(&mut archive_file, expected_sha256)?;
+    let staged = extract_binary_from_open_file_to_staged_with_limits(
+        archive_file,
+        platform,
+        target_path,
+        MAX_EXTRACTED_BINARY_BYTES,
+        MAX_DECOMPRESSED_ARCHIVE_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )?;
+    Ok((staged, verified_sha))
+}
+
+#[cfg(test)]
 pub(crate) fn extract_binary_from_file_to_staged(
     archive_path: &Path,
     platform: TargetPlatform,
@@ -1766,6 +1900,7 @@ pub(crate) fn extract_binary_from_file_to_staged(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn extract_binary_from_file_to_staged_with_limits(
     archive_path: &Path,
     platform: TargetPlatform,
@@ -1774,8 +1909,27 @@ pub(crate) fn extract_binary_from_file_to_staged_with_limits(
     max_decompressed_bytes: u64,
     max_entries: usize,
 ) -> Result<NamedTempFile> {
-    let mut staged = prepare_staged_file(target_path)?;
     let archive_file = fs::File::open(archive_path)?;
+    extract_binary_from_open_file_to_staged_with_limits(
+        archive_file,
+        platform,
+        target_path,
+        max_binary_bytes,
+        max_decompressed_bytes,
+        max_entries,
+    )
+}
+
+pub(crate) fn extract_binary_from_open_file_to_staged_with_limits(
+    mut archive_file: fs::File,
+    platform: TargetPlatform,
+    target_path: &Path,
+    max_binary_bytes: u64,
+    max_decompressed_bytes: u64,
+    max_entries: usize,
+) -> Result<NamedTempFile> {
+    let mut staged = prepare_staged_file(target_path)?;
+    archive_file.seek(SeekFrom::Start(0))?;
 
     match platform.archive_ext {
         "tar.gz" => extract_binary_from_tar_gz_to_writer(
@@ -2012,6 +2166,22 @@ fn prepare_staged_file(target_path: &Path) -> Result<NamedTempFile> {
         ))
     })?;
 
+    #[cfg(windows)]
+    {
+        if is_windows_reparse_point(target_path)? {
+            return Err(CliError::Config(format!(
+                "Refusing to replace '{}': target executable is a symlink or reparse point",
+                target_path.display()
+            )));
+        }
+        if is_windows_reparse_point(target_dir)? {
+            return Err(CliError::Config(format!(
+                "Refusing to stage update in '{}': directory is a symlink or reparse point",
+                target_dir.display()
+            )));
+        }
+    }
+
     NamedTempFile::new_in(target_dir).map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             CliError::Config(format!(
@@ -2066,7 +2236,7 @@ pub(crate) fn replace_binary_from_staged(target_path: &Path, staged: NamedTempFi
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(staged.path(), perms)?;
+        staged.as_file().set_permissions(perms)?;
         staged.persist(target_path).map_err(|err| {
             CliError::Config(format!(
                 "Failed to atomically replace '{}': {}",
@@ -2096,7 +2266,34 @@ pub(crate) fn replace_binary_from_staged(target_path: &Path, staged: NamedTempFi
 }
 
 #[cfg(windows)]
+fn is_windows_reparse_point(path: &Path) -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(windows)]
 fn replace_binary_windows(target_path: &Path, staged: NamedTempFile) -> Result<()> {
+    if is_windows_reparse_point(target_path)? {
+        return Err(CliError::Config(format!(
+            "Refusing to replace '{}': target executable is a symlink or reparse point",
+            target_path.display()
+        )));
+    }
+    if let Some(parent) = target_path.parent() {
+        if is_windows_reparse_point(parent)? {
+            return Err(CliError::Config(format!(
+                "Refusing to replace '{}': target directory '{}' is a symlink or reparse point",
+                target_path.display(),
+                parent.display()
+            )));
+        }
+    }
+
     let file_name = target_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2107,20 +2304,28 @@ fn replace_binary_windows(target_path: &Path, staged: NamedTempFile) -> Result<(
             ))
         })?;
 
-    let mut backup_path = target_path.with_file_name(format!("{}.old", file_name));
-    if backup_path.exists() && fs::remove_file(&backup_path).is_err() {
-        backup_path =
-            target_path.with_file_name(format!("{}.{}.old", file_name, std::process::id()));
-        if backup_path.exists() {
-            let _ = fs::remove_file(&backup_path);
-        }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let backup_path = target_path.with_file_name(format!(
+        "{}.{}.{}.old",
+        file_name,
+        std::process::id(),
+        nonce
+    ));
+    if is_windows_reparse_point(&backup_path)? {
+        return Err(CliError::Config(format!(
+            "Refusing to use backup path '{}': path is a symlink or reparse point",
+            backup_path.display()
+        )));
     }
 
     // Close the staged file handle before renaming on Windows.
     let staged_temp_path = staged.into_temp_path();
     let staged_path = staged_temp_path.to_path_buf();
 
-    let had_existing = target_path.exists();
+    let had_existing = fs::symlink_metadata(target_path).is_ok();
     if had_existing {
         fs::rename(target_path, &backup_path).map_err(|err| {
             CliError::Config(format!(

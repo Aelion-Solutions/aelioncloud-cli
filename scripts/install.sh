@@ -38,6 +38,14 @@ case "${AECLI_ALLOW_UNSIGNED:-}" in
   1|true|TRUE|yes|YES) ALLOW_UNSIGNED=1 ;;
 esac
 
+MAX_META_BYTES=4194304
+MAX_SUMS_BYTES=1048576
+MAX_SIG_BYTES=16384
+MAX_BINARY_BYTES=268435456
+MAX_DECOMPRESSED_BYTES=285212672
+MAX_ARCHIVE_ENTRIES=1024
+MAX_REDIRECTS=10
+
 log() {
   printf '%s\n' "$*"
 }
@@ -108,36 +116,62 @@ need_cmd() {
 
 require_safe_url() {
   url="$1"
+  # Reject control characters, whitespace, or userinfo (@) in the URL authority
+  # (e.g. http://localhost:@evil.com would otherwise bypass naive prefix matching).
   case "$url" in
-    https://*) return 0 ;;
-    http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*|http://\[::1\]:*|http://\[::1\]/*)
-      return 0
-      ;;
-    *)
-      fail "refusing insecure URL '${url}' (HTTPS is required)"
+    *[[:space:]]*|*[[:cntrl:]]*)
+      fail "refusing malformed URL '${url}'"
       ;;
   esac
+  authority="${url#*://}"
+  authority="${authority%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  case "$authority" in
+    ""|*@*)
+      fail "refusing URL with missing host or embedded userinfo '${url}'"
+      ;;
+  esac
+  if printf '%s' "$url" | grep -Eq '^https://[^/@[:space:]]+(/.*)?$'; then
+    return 0
+  fi
+  if printf '%s' "$url" | grep -Eq '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$'; then
+    return 0
+  fi
+  fail "refusing insecure URL '${url}' (HTTPS is required)"
+}
+
+check_file_size_limit() {
+  file="$1"
+  max_bytes="$2"
+  label="$3"
+  actual_size="$(wc -c < "$file" | tr -d '[:space:]')"
+  if [ "$actual_size" -gt "$max_bytes" ]; then
+    rm -f "$file"
+    fail "download rejected: '${label}' (${actual_size} bytes) exceeds safety limit (${max_bytes} bytes)"
+  fi
 }
 
 fetch_to_stdout() {
   url="$1"
+  max_bytes="${2:-$MAX_META_BYTES}"
   require_safe_url "$url"
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$max_bytes" -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" -- "$url"
         ;;
       *)
-        curl -fsSL -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" "$url"
+        curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$max_bytes" -H "User-Agent: aecli-installer" -H "Accept: application/vnd.github+json" -- "$url"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        wget --https-only -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        wget --https-only --secure-protocol=TLSv1_2 --max-redirect="$MAX_REDIRECTS" --timeout=120 -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" -- "$url"
         ;;
       *)
-        wget -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" "$url"
+        wget --max-redirect="$MAX_REDIRECTS" --timeout=120 -qO- --header="User-Agent: aecli-installer" --header="Accept: application/vnd.github+json" -- "$url"
         ;;
     esac
   else
@@ -148,25 +182,87 @@ fetch_to_stdout() {
 download_file() {
   url="$1"
   dest="$2"
+  max_bytes="${3:-$MAX_BINARY_BYTES}"
   require_safe_url "$url"
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$max_bytes" -H "User-Agent: aecli-installer" -o "$dest" -- "$url"
         ;;
       *)
-        curl -fsSL -H "User-Agent: aecli-installer" -o "$dest" "$url"
+        curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$max_bytes" -H "User-Agent: aecli-installer" -o "$dest" -- "$url"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        wget --https-only -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        wget --https-only --secure-protocol=TLSv1_2 --max-redirect="$MAX_REDIRECTS" --timeout=120 -qO "$dest" --header="User-Agent: aecli-installer" -- "$url"
         ;;
       *)
-        wget -qO "$dest" --header="User-Agent: aecli-installer" "$url"
+        wget --max-redirect="$MAX_REDIRECTS" --timeout=120 -qO "$dest" --header="User-Agent: aecli-installer" -- "$url"
         ;;
     esac
+  else
+    fail "curl or wget is required to download aecli"
+  fi
+  check_file_size_limit "$dest" "$max_bytes" "$url"
+}
+
+# Downloads SHA256SUMS.txt.sig and returns:
+#   0 -> signature downloaded (HTTP 2xx)
+#   2 -> signature explicitly absent (HTTP 404)
+#   1 -> any other HTTP or transport error (must ALWAYS fail closed)
+download_signature_checked() {
+  url="$1"
+  dest="$2"
+  work_dir="$3"
+  require_safe_url "$url"
+  if command -v curl >/dev/null 2>&1; then
+    http_code=""
+    case "$url" in
+      https://*)
+        http_code="$(curl -sSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$MAX_SIG_BYTES" -H "User-Agent: aecli-installer" -o "$dest" -w '%{http_code}' -- "$url" 2>/dev/null)" || return 1
+        ;;
+      *)
+        http_code="$(curl -sSL --proto '=http,https' --proto-redir '=http,https' --max-redirs "$MAX_REDIRECTS" --connect-timeout 15 --max-time 120 --max-filesize "$MAX_SIG_BYTES" -H "User-Agent: aecli-installer" -o "$dest" -w '%{http_code}' -- "$url" 2>/dev/null)" || return 1
+        ;;
+    esac
+    case "$http_code" in
+      2[0-9][0-9])
+        check_file_size_limit "$dest" "$MAX_SIG_BYTES" "$url"
+        return 0
+        ;;
+      404)
+        rm -f "$dest"
+        return 2
+        ;;
+      *)
+        rm -f "$dest"
+        return 1
+        ;;
+    esac
+  elif command -v wget >/dev/null 2>&1; then
+    hdr_file="${work_dir}/sig-headers.txt"
+    rm -f "$hdr_file"
+    wget_rc=0
+    case "$url" in
+      https://*)
+        wget --https-only --secure-protocol=TLSv1_2 --max-redirect="$MAX_REDIRECTS" --timeout=120 --server-response -qO "$dest" --header="User-Agent: aecli-installer" -- "$url" 2>"$hdr_file" || wget_rc=$?
+        ;;
+      *)
+        wget --max-redirect="$MAX_REDIRECTS" --timeout=120 --server-response -qO "$dest" --header="User-Agent: aecli-installer" -- "$url" 2>"$hdr_file" || wget_rc=$?
+        ;;
+    esac
+    if [ "$wget_rc" -eq 0 ]; then
+      check_file_size_limit "$dest" "$MAX_SIG_BYTES" "$url"
+      return 0
+    fi
+    last_status="$(awk '/^  HTTP\/[0-9.]+ [0-9]+/ { code = $2 } END { print code }' "$hdr_file" 2>/dev/null)"
+    rm -f "$dest"
+    if [ "$last_status" = "404" ]; then
+      return 2
+    fi
+    return 1
   else
     fail "curl or wget is required to download aecli"
   fi
@@ -329,10 +425,28 @@ validate_tar_archive() {
   archive_path="$1"
   work_dir="$2"
 
-  # 1. Inspect detailed tar listing to reject symlinks, hardlinks, devices, FIFOs, and sockets.
+  # 1. Bound decompressed stream size before inspecting or extracting to prevent tar/gzip bombs.
+  if command -v gzip >/dev/null 2>&1; then
+    decomp_limit="$((MAX_DECOMPRESSED_BYTES + 1))"
+    decomp_bytes="$(gzip -dc "$archive_path" 2>/dev/null | head -c "$decomp_limit" | wc -c | tr -d '[:space:]')"
+    if [ -z "$decomp_bytes" ] || [ "$decomp_bytes" -eq 0 ]; then
+      fail "refusing empty or corrupt gzip archive"
+    fi
+    if [ "$decomp_bytes" -gt "$MAX_DECOMPRESSED_BYTES" ]; then
+      fail "refusing archive: decompressed stream exceeds safety limit (${MAX_DECOMPRESSED_BYTES} bytes)"
+    fi
+  fi
+
+  # 2. Inspect detailed tar listing to reject symlinks, hardlinks (including BSD tar
+  #    hardlinks whose mode starts with '-' and displays ' link to '), devices, FIFOs, and sockets.
   tar -tvzf "$archive_path" > "${work_dir}/entries-verbose.txt"
+  entry_count=0
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    entry_count="$((entry_count + 1))"
+    if [ "$entry_count" -gt "$MAX_ARCHIVE_ENTRIES" ]; then
+      fail "refusing archive: entry count exceeds safety limit (${MAX_ARCHIVE_ENTRIES})"
+    fi
     first_char="$(printf '%s' "$line" | cut -c1)"
     case "$first_char" in
       -|d) ;;
@@ -340,17 +454,35 @@ validate_tar_archive() {
         fail "refusing archive with unsafe non-regular entry type '${first_char}' (${line})"
         ;;
     esac
+    case "$line" in
+      *" link to "*|*" -> "*)
+        fail "refusing archive with symlink or hardlink entry (${line})"
+        ;;
+    esac
   done < "${work_dir}/entries-verbose.txt"
 
-  # 2. Reject archives containing absolute paths, backslashes, drive prefixes, or path traversal entries.
+  # 3. Reject archives containing absolute paths, backslashes, drive prefixes, or path traversal entries,
+  #    and locate the single exact 'aecli' (or './aecli') entry to extract.
   tar -tzf "$archive_path" > "${work_dir}/entries.txt"
+  matched_bin=""
   while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
     case "$entry" in
-      /*|*../*|*/..|..|*:*|*\\*)
+      /*|../*|*../*|*/..|..|*:*|*\\*)
         fail "refusing archive with unsafe entry path '${entry}'"
         ;;
     esac
+    norm_entry="${entry#./}"
+    if [ "$norm_entry" = "aecli" ]; then
+      if [ -n "$matched_bin" ]; then
+        fail "refusing archive with duplicate 'aecli' entries"
+      fi
+      matched_bin="$entry"
+    fi
   done < "${work_dir}/entries.txt"
+
+  [ -n "$matched_bin" ] || fail "expected binary 'aecli' was not found in archive"
+  printf '%s' "$matched_bin" > "${work_dir}/matched-bin.txt"
 }
 
 detect_platform() {
@@ -396,6 +528,10 @@ resolve_tag() {
 main() {
   parse_args "$@"
 
+  if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+    fail "invalid repository slug '${REPO}'"
+  fi
+
   need_cmd tar
   need_cmd awk
   need_cmd sed
@@ -417,27 +553,32 @@ main() {
     install_dir="${HOME}/.local/bin"
   fi
 
+  umask 077
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' EXIT INT TERM
+  chmod 0700 "$tmpdir"
+  staged=""
+  trap 'rm -rf "$tmpdir"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT INT TERM
 
   archive_url="${DOWNLOAD_BASE}/${tag}/${archive}"
   sums_url="${DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt"
   sig_url="${DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt.sig"
 
   log "Installing aecli ${tag} (${platform})..."
-  download_file "$sums_url" "${tmpdir}/SHA256SUMS.txt"
+  download_file "$sums_url" "${tmpdir}/SHA256SUMS.txt" "$MAX_SUMS_BYTES"
 
-  if download_file "$sig_url" "${tmpdir}/SHA256SUMS.txt.sig" 2>/dev/null; then
+  sig_rc=0
+  download_signature_checked "$sig_url" "${tmpdir}/SHA256SUMS.txt.sig" "$tmpdir" || sig_rc=$?
+  if [ "$sig_rc" -eq 0 ]; then
     verify_ed25519_signature "${tmpdir}/SHA256SUMS.txt" "${tmpdir}/SHA256SUMS.txt.sig" "$tmpdir"
+  elif [ "$sig_rc" -eq 2 ] && [ "$ALLOW_UNSIGNED" -eq 1 ]; then
+    warn "SHA256SUMS.txt.sig was not found (HTTP 404) for ${tag}; continuing with SHA256 verification only (--allow-unsigned)."
+  elif [ "$sig_rc" -eq 2 ]; then
+    fail "SHA256SUMS.txt.sig was not found (HTTP 404) for ${tag}; refusing unsigned install (re-run with --allow-unsigned or AECLI_ALLOW_UNSIGNED=1 to verify SHA256 only)"
   else
-    if [ "$ALLOW_UNSIGNED" -eq 1 ]; then
-      warn "SHA256SUMS.txt.sig was not found for ${tag}; continuing with SHA256 verification only (--allow-unsigned)."
-    else
-      fail "failed to download SHA256SUMS.txt.sig for ${tag}; refusing unsigned install (re-run with --allow-unsigned or AECLI_ALLOW_UNSIGNED=1 to verify SHA256 only)"
-    fi
+    fail "failed to download SHA256SUMS.txt.sig for ${tag} (non-404 HTTP or transport error); refusing unverified install"
   fi
 
-  download_file "$archive_url" "${tmpdir}/${archive}"
+  download_file "$archive_url" "${tmpdir}/${archive}" "$MAX_BINARY_BYTES"
 
   expected_sha="$(awk -v target="$archive" '
     {
@@ -462,9 +603,16 @@ main() {
   log "Verified SHA256 (${actual_sha})"
 
   validate_tar_archive "${tmpdir}/${archive}" "$tmpdir"
+  bin_entry="$(cat "${tmpdir}/matched-bin.txt")"
 
   mkdir -p "${tmpdir}/extract"
-  tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract"
+  chmod 0700 "${tmpdir}/extract"
+  # Extract ONLY the single validated 'aecli' binary entry (never extract untrusted extra files).
+  if tar --help 2>&1 | grep -q -- '--no-same-owner' && tar --help 2>&1 | grep -q -- '--no-same-permissions'; then
+    tar --no-same-owner --no-same-permissions -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract" -- "$bin_entry"
+  else
+    tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}/extract" -- "$bin_entry"
+  fi
 
   if [ -n "$(find "${tmpdir}/extract" -type l 2>/dev/null)" ]; then
     fail "refusing archive containing symlinks after extraction"
@@ -477,11 +625,17 @@ main() {
     fail "expected regular binary 'aecli' was not found in ${archive}"
   fi
 
+  extracted_size="$(wc -c < "$bin_src" | tr -d '[:space:]')"
+  if [ "$extracted_size" -le 0 ] || [ "$extracted_size" -gt "$MAX_BINARY_BYTES" ]; then
+    fail "extracted binary 'aecli' size (${extracted_size} bytes) is outside allowed bounds"
+  fi
+
   mkdir -p "$install_dir"
-  staged="${install_dir}/.aecli.tmp.$$"
+  staged="$(mktemp "${install_dir}/.aecli.tmp.XXXXXX")"
   cp "$bin_src" "$staged"
   chmod 0755 "$staged"
   mv -f "$staged" "${install_dir}/aecli"
+  staged=""
 
   log "Installed aecli to ${install_dir}/aecli"
   if "${install_dir}/aecli" --version >/dev/null 2>&1; then

@@ -1,9 +1,10 @@
 use super::{
-    command, create, delete, delete_with_confirm, get, kill, list, list_filtered,
-    proxy_children_attach, proxy_children_detach, proxy_children_list, proxy_children_resync,
-    restart, start, stop,
+    build_update_request, build_update_restart_payload, command, create, delete,
+    delete_with_confirm, format_cores, format_server_update_summary, get, kill, list,
+    list_filtered, parse_env_pairs, proxy_children_attach, proxy_children_detach,
+    proxy_children_list, proxy_children_resync, restart, start, stop, update,
 };
-use crate::cli::{CommandContext, GlobalArgs, ServerCreateArgs, ServerListArgs};
+use crate::cli::{CommandContext, GlobalArgs, ServerCreateArgs, ServerListArgs, ServerUpdateArgs};
 use crate::commands::test_support::{
     cleanup_config, confirmed_test_context, dry_run_test_context, init_test_output,
     live_backend_jwt_token, live_backend_url, save_authenticated_config, server_fixture,
@@ -1170,6 +1171,403 @@ async fn server_broadcast_validates_and_sends_chat_title_actionbar() {
     )
     .await
     .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+fn minimal_update_args(id: &str) -> ServerUpdateArgs {
+    ServerUpdateArgs {
+        id: id.to_string(),
+        countdown: 30,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn server_update_unit_request_serialization_matches_backend_contract() {
+    let mut args = minimal_update_args("srv-1");
+    args.name = Some("  Lobby Prime  ".to_string());
+    args.memory = Some(4096);
+    args.cores = Some(2.5);
+    args.disk = Some(20480);
+    args.max_players = Some(100);
+    args.proxy_mode = Some(true);
+    args.auto_start = Some(false);
+    args.auto_start_on_boot = Some(true);
+    args.restart_on_crash = Some(true);
+    args.max_restarts = Some(3);
+    args.jvm_args = vec!["-XX:+UseG1GC".to_string()];
+    args.server_args = vec!["nogui".to_string()];
+    args.env = vec![
+        "Z_KEY=last".to_string(),
+        "A_KEY=first=with=eq".to_string(),
+        "EMPTY_VAL=".to_string(),
+    ];
+
+    let req = build_update_request(&args).unwrap();
+    assert!(!req.is_empty());
+    let serialized = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        serialized,
+        json!({
+            "name": "Lobby Prime",
+            "proxyMode": true,
+            "memory": 4096,
+            "disk": 20480,
+            "cores": 2.5,
+            "maxPlayers": 100,
+            "autoStart": false,
+            "autoStartOnBoot": true,
+            "restartOnCrash": true,
+            "maxRestarts": 3,
+            "jvmArgs": ["-XX:+UseG1GC"],
+            "serverArgs": ["nogui"],
+            "environment": {
+                "A_KEY": "first=with=eq",
+                "EMPTY_VAL": "",
+                "Z_KEY": "last"
+            }
+        })
+    );
+
+    // Minimal update omits unset optional fields cleanly
+    let mut minimal = minimal_update_args("srv-1");
+    minimal.memory = Some(2048);
+    minimal.cores = Some(4.0);
+    let min_req = build_update_request(&minimal).unwrap();
+    assert_eq!(
+        serde_json::to_value(&min_req).unwrap(),
+        json!({
+            "memory": 2048,
+            "cores": 4.0
+        })
+    );
+}
+
+#[test]
+fn server_update_unit_rejects_empty_and_invalid_inputs() {
+    // No update flags provided
+    let err = build_update_request(&minimal_update_args("srv-1")).unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+    assert!(err.to_string().contains("at least one field"));
+
+    // --restart alone without any update field still fails
+    let mut restart_only = minimal_update_args("srv-1");
+    restart_only.restart = true;
+    assert!(matches!(
+        build_update_request(&restart_only).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // Invalid memory (0, negative, below 512 MB minimum)
+    for bad_mem in [0, -1024, 256, 511] {
+        let mut args = minimal_update_args("srv-1");
+        args.memory = Some(bad_mem);
+        let err = build_update_request(&args).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)));
+        assert!(err.to_string().contains("512"));
+    }
+
+    // Invalid cores (0, negative, NaN, infinity)
+    for bad_cores in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut args = minimal_update_args("srv-1");
+        args.cores = Some(bad_cores);
+        let err = build_update_request(&args).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)));
+        assert!(err.to_string().contains("CPU cores"));
+    }
+
+    // Invalid disk (0, negative)
+    for bad_disk in [0, -512] {
+        let mut args = minimal_update_args("srv-1");
+        args.disk = Some(bad_disk);
+        let err = build_update_request(&args).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)));
+        assert!(err.to_string().contains("Disk"));
+    }
+
+    // Invalid name, max_players, max_restarts
+    let mut empty_name = minimal_update_args("srv-1");
+    empty_name.name = Some("   ".to_string());
+    assert!(matches!(
+        build_update_request(&empty_name).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    let mut bad_players = minimal_update_args("srv-1");
+    bad_players.max_players = Some(0);
+    assert!(matches!(
+        build_update_request(&bad_players).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    let mut bad_restarts = minimal_update_args("srv-1");
+    bad_restarts.max_restarts = Some(-1);
+    assert!(matches!(
+        build_update_request(&bad_restarts).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // Invalid --env entries
+    for bad_env in [
+        "MISSING_EQUALS",
+        "=value",
+        "   =value",
+        "BAD KEY=value",
+        "KEY\nBAD=value",
+        "KEY=bad\0val",
+    ] {
+        assert!(
+            matches!(
+                parse_env_pairs(&[bad_env.to_string()]).unwrap_err(),
+                CliError::Config(_)
+            ),
+            "expected error for --env entry {bad_env:?}"
+        );
+    }
+}
+
+#[test]
+fn server_update_unit_restart_and_drain_payload_validation() {
+    // No restart -> None
+    let base = minimal_update_args("srv-1");
+    assert!(build_update_restart_payload(&base).unwrap().is_none());
+
+    // --drain / --transfer-group / --message without --restart -> Config error
+    let mut drain_no_restart = minimal_update_args("srv-1");
+    drain_no_restart.drain = true;
+    assert!(matches!(
+        build_update_restart_payload(&drain_no_restart).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    let mut tg_no_restart = minimal_update_args("srv-1");
+    tg_no_restart.transfer_group = Some("grp_1".to_string());
+    assert!(matches!(
+        build_update_restart_payload(&tg_no_restart).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // --restart without --drain -> empty object
+    let mut simple_restart = minimal_update_args("srv-1");
+    simple_restart.restart = true;
+    assert_eq!(
+        build_update_restart_payload(&simple_restart).unwrap(),
+        Some(json!({}))
+    );
+
+    // --restart + --transfer-group without --drain -> Config error
+    let mut tg_no_drain = minimal_update_args("srv-1");
+    tg_no_drain.restart = true;
+    tg_no_drain.transfer_group = Some("grp_1".to_string());
+    assert!(matches!(
+        build_update_restart_payload(&tg_no_drain).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // --restart --drain --countdown 0 -> Config error
+    let mut zero_countdown = minimal_update_args("srv-1");
+    zero_countdown.restart = true;
+    zero_countdown.drain = true;
+    zero_countdown.countdown = 0;
+    assert!(matches!(
+        build_update_restart_payload(&zero_countdown).unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    // --restart --drain full payload
+    let mut drain_restart = minimal_update_args("srv-1");
+    drain_restart.restart = true;
+    drain_restart.drain = true;
+    drain_restart.countdown = 45;
+    drain_restart.transfer_group = Some("grp_lobby".to_string());
+    drain_restart.message = Some("Applying resources".to_string());
+    assert_eq!(
+        build_update_restart_payload(&drain_restart).unwrap(),
+        Some(json!({
+            "gracefulDrain": true,
+            "countdownSeconds": 45,
+            "transferGroupId": "grp_lobby",
+            "message": "Applying resources"
+        }))
+    );
+}
+
+#[test]
+fn server_update_unit_output_formatting() {
+    assert_eq!(format_cores(4.0), "4");
+    assert_eq!(format_cores(2.5), "2.5");
+    assert_eq!(format_cores(1.25), "1.25");
+
+    let mut srv: crate::types::Server = serde_json::from_value(server_fixture("srv_1")).unwrap();
+    srv.memory = Some(4096.0);
+    srv.cores = Some(4.0);
+    srv.disk = Some(20480.0);
+
+    assert_eq!(
+        format_server_update_summary(&srv, false, false),
+        "Server 'Lobby' updated (ID: srv_1, Memory: 4096 MB, Cores: 4, Disk: 20480 MB)"
+    );
+    assert_eq!(
+        format_server_update_summary(&srv, true, false),
+        "Server 'Lobby' updated and restart command accepted (ID: srv_1, Memory: 4096 MB, Cores: 4, Disk: 20480 MB)"
+    );
+    srv.cores = Some(2.5);
+    assert_eq!(
+        format_server_update_summary(&srv, true, true),
+        "Server 'Lobby' updated and graceful drain + restart command accepted (ID: srv_1, Memory: 4096 MB, Cores: 2.5, Disk: 20480 MB)"
+    );
+}
+
+#[tokio::test]
+async fn server_update_unit_dry_run_and_path_validation_without_network() {
+    init_test_output();
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    let dry_json_ctx = dry_run_test_context("http://127.0.0.1:1".to_string(), config_path.clone());
+    let dry_human_ctx = CommandContext::new(GlobalArgs {
+        host: Some("http://127.0.0.1:1".to_string()),
+        config: Some(config_path),
+        json: false,
+        quiet: true,
+        no_color: true,
+        dry_run: true,
+        ..Default::default()
+    });
+
+    // Reject traversal / separator IDs before any network call
+    for bad_id in ["../srv", "srv/1", "srv\\1", ""] {
+        let mut args = minimal_update_args(bad_id);
+        args.memory = Some(4096);
+        assert!(matches!(
+            update(&dry_json_ctx, &args).await.unwrap_err(),
+            CliError::Config(_)
+        ));
+    }
+
+    // Dry-run without restart (JSON + human)
+    let mut args = minimal_update_args("srv_1");
+    args.memory = Some(4096);
+    args.cores = Some(4.0);
+    update(&dry_json_ctx, &args).await.unwrap();
+    update(&dry_human_ctx, &args).await.unwrap();
+
+    // Dry-run with --restart and --restart --drain
+    args.restart = true;
+    update(&dry_json_ctx, &args).await.unwrap();
+    args.drain = true;
+    args.countdown = 45;
+    update(&dry_human_ctx, &args).await.unwrap();
+}
+
+#[tokio::test]
+async fn server_update_put_and_restart_wiremock() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    let mut updated_srv = server_fixture("srv_1");
+    updated_srv["memory"] = json!(4096);
+    updated_srv["cores"] = json!(4.0);
+    updated_srv["disk"] = json!(20480);
+
+    Mock::given(method("PUT"))
+        .and(path("/api/servers/srv_1"))
+        .and(header("authorization", "Bearer stub-access-token"))
+        .and(body_json(json!({
+            "memory": 4096,
+            "cores": 4.0,
+            "disk": 20480,
+            "environment": {
+                "PAPER_ENV": "staging"
+            }
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(updated_srv.clone())),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/restart"))
+        .and(header("authorization", "Bearer stub-access-token"))
+        .and(body_json(json!({})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({ "accepted": true }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/restart"))
+        .and(header("authorization", "Bearer stub-access-token"))
+        .and(body_json(json!({
+            "gracefulDrain": true,
+            "countdownSeconds": 45,
+            "transferGroupId": "grp_lobby",
+            "message": "Applying resources"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({ "accepted": true }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/servers/srv%20missing%231"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "success": false,
+            "error": { "code": "NOT_FOUND", "message": "Server not found" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(
+        config_path.as_path(),
+        &server.uri(),
+        AuthKind::Jwt,
+        "stub-access-token",
+    );
+
+    let json_ctx = test_context(server.uri(), config_path.clone());
+    let human_ctx = human_context(server.uri(), config_path.clone());
+
+    let mut args = minimal_update_args("srv_1");
+    args.memory = Some(4096);
+    args.cores = Some(4.0);
+    args.disk = Some(20480);
+    args.env = vec!["PAPER_ENV=staging".to_string()];
+
+    // Update only (JSON + human)
+    update(&json_ctx, &args).await.unwrap();
+    update(&human_ctx, &args).await.unwrap();
+
+    // Update + simple restart (JSON)
+    let mut restart_args = args.clone();
+    restart_args.restart = true;
+    update(&json_ctx, &restart_args).await.unwrap();
+
+    // Update + graceful drain restart (human)
+    let mut drain_args = args;
+    drain_args.restart = true;
+    drain_args.drain = true;
+    drain_args.countdown = 45;
+    drain_args.transfer_group = Some("grp_lobby".to_string());
+    drain_args.message = Some("Applying resources".to_string());
+    update(&human_ctx, &drain_args).await.unwrap();
+
+    // URL-encoded ID + 404 propagation
+    let mut missing_args = minimal_update_args("srv missing#1");
+    missing_args.memory = Some(4096);
+    assert!(matches!(
+        update(&json_ctx, &missing_args).await.unwrap_err(),
+        CliError::NotFound(_)
+    ));
 
     cleanup_config(config_path.as_path());
 }

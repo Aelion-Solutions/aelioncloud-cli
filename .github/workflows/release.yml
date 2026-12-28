@@ -18,9 +18,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: cli-release-${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
@@ -33,16 +31,18 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       ref: ${{ steps.tag.outputs.ref }}
     steps:
-      - name: Check out full history
+      - name: Check out trusted repository history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag || github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve target tag and version
         id: tag
@@ -52,14 +52,29 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$INPUT_TAG" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Invalid inputs.tag '$INPUT_TAG': expected strict SemVer tag (e.g. v0.1.36 or v0.1.36-rc.1)."
+              exit 1
+            fi
             TAG="$INPUT_TAG"
             VERSION="${TAG#v}"
-            REF="$INPUT_TAG"
+            REF="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           else
-            BASE="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-            VERSION="$(bash scripts/resolve_version.sh "$BASE")"
+            REF="$(git rev-parse --verify "${EVENT_REF}^{commit}")"
+            BASE="$(git show "${REF}:Cargo.toml" | sed -n 's/^version = "\([^"]*\)".*/\1/p' | head -n1)"
+            MAJOR_MINOR="$(printf '%s' "$BASE" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/')"
+            BASE_TAG="v${MAJOR_MINOR}.0"
+            if git rev-parse --verify --quiet "refs/tags/${BASE_TAG}" >/dev/null 2>&1; then
+              PATCH="$(git rev-list --count "refs/tags/${BASE_TAG}..${REF}")"
+            else
+              PATCH="$(git rev-list --count "${REF}")"
+            fi
+            VERSION="${MAJOR_MINOR}.${PATCH}"
             TAG="v${VERSION}"
-            REF="$EVENT_REF"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Resolved tag '$TAG' failed strict SemVer validation."
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -71,6 +86,8 @@ jobs:
     if: needs.resolve-tag.outputs.tag != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +124,7 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -117,6 +135,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Build release binary
         env:
@@ -136,11 +155,12 @@ jobs:
           set -euo pipefail
           STAGE="stage"
           ARCHIVE="aecli-${TAG}-${PLATFORM}.${ARCHIVE_EXT}"
+          export STAGE ARCHIVE
           mkdir -p "$STAGE" dist
           cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE}/${BIN_NAME}"
           cp LICENSE README.md "$STAGE/"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'dist/${ARCHIVE}' -Force"
+            pwsh -NoProfile -Command 'Compress-Archive -Path (Join-Path $env:STAGE "*") -DestinationPath (Join-Path "dist" $env:ARCHIVE) -Force'
           else
             tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
           fi
@@ -155,6 +175,10 @@ jobs:
     needs: [resolve-tag, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Check out target ref
@@ -183,8 +207,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
-            echo "::warning::RELEASE_SIGNING_KEY secret is not configured; skipping SHA256SUMS.txt.sig generation. Configure secrets.RELEASE_SIGNING_KEY and vars.AELION_RELEASE_PUBKEY to enable signed self-updates."
-            exit 0
+            echo "::error::RELEASE_SIGNING_KEY secret is not configured; refusing to publish unsigned release artifacts."
+            exit 1
           fi
           node scripts/sign-release.mjs dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig
 
