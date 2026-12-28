@@ -1173,6 +1173,47 @@ pub async fn broadcast(context: &CommandContext, args: &ServerBroadcastArgs) -> 
     Ok(())
 }
 
+pub async fn release(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would release server {} from its group", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "servers.release",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Releasing server {} from group...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<Server, _>(
+            &format!("/api/servers/{}/release", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let released = result?;
+
+    if context.json_output() {
+        print_json(&released);
+    } else {
+        print_success(&format!(
+            "Server '{}' ({}) released from its group",
+            released.name, released.id
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "servers.tests.rs"]
 mod tests;

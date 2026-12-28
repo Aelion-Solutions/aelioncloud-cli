@@ -1,5 +1,5 @@
 use crate::api::ApiClient;
-use crate::cli::{CommandContext, PaginationArgs, TemplateCreateArgs};
+use crate::cli::{CommandContext, PaginationArgs, TemplateCreateArgs, TemplateUpdateArgs};
 use crate::commands::ignore::{collect_local_files, MAX_TOTAL_PACK_BYTES};
 use crate::error::{CliError, Result};
 use crate::types::{
@@ -282,6 +282,89 @@ pub async fn create(context: &CommandContext, args: &TemplateCreateArgs) -> Resu
         "Template '{}' created (ID: {})",
         created.name, created.id
     ));
+    Ok(())
+}
+
+pub async fn update(context: &CommandContext, args: &TemplateUpdateArgs) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(&args.id)?;
+    let has_allowed_nodes = !args.allowed_nodes.is_empty() || args.clear_allowed_nodes;
+    let has_update = args.name.is_some()
+        || args.description.is_some()
+        || args.software.is_some()
+        || args.mc_version.is_some()
+        || args.category.is_some()
+        || args.template_type.is_some()
+        || has_allowed_nodes;
+
+    if !has_update {
+        return Err(CliError::Config(
+            "Provide at least one field to update".to_string(),
+        ));
+    }
+
+    let mut payload = serde_json::Map::new();
+    if let Some(name) = &args.name {
+        payload.insert("name".to_string(), serde_json::json!(name));
+    }
+    if let Some(desc) = &args.description {
+        payload.insert("description".to_string(), serde_json::json!(desc));
+    }
+    if let Some(software) = &args.software {
+        payload.insert("serverSoftware".to_string(), serde_json::json!(software));
+    }
+    if let Some(version) = &args.mc_version {
+        payload.insert("minecraftVersion".to_string(), serde_json::json!(version));
+    }
+    if let Some(category) = &args.category {
+        payload.insert("category".to_string(), serde_json::json!(category));
+    }
+    if let Some(r#type) = &args.template_type {
+        payload.insert("type".to_string(), serde_json::json!(r#type));
+    }
+    if has_allowed_nodes {
+        let nodes = if args.clear_allowed_nodes {
+            Vec::new()
+        } else {
+            args.allowed_nodes.clone()
+        };
+        payload.insert("allowedNodeIds".to_string(), serde_json::json!(nodes));
+    }
+
+    let body = serde_json::Value::Object(payload);
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would update template {}", args.id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "templates.update",
+                "id": args.id,
+                "payload": body,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Updating template {}...", args.id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .put::<Template, _>(&format!("/api/templates/{}", encoded_id), &body)
+        .await;
+    spinner.finish_and_clear();
+    let updated = result?;
+
+    if context.json_output() {
+        print_json(&updated);
+    } else {
+        print_success(&format!(
+            "Template '{}' updated (ID: {})",
+            updated.name, updated.id
+        ));
+    }
     Ok(())
 }
 

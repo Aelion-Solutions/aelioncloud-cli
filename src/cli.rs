@@ -964,6 +964,12 @@ pub enum ServersCommands {
         command: Vec<String>,
     },
 
+    /// Release a group-managed server back to standalone ownership
+    Release {
+        /// Server ID
+        id: String,
+    },
+
     /// Broadcast a chat, title, or actionbar message to online players on a server
     Broadcast(ServerBroadcastArgs),
 
@@ -1000,7 +1006,7 @@ pub struct TemplateCreateArgs {
     #[arg(long, alias = "version")]
     pub mc_version: Option<String>,
 
-    /// Template category (lobby, proxy, minigame, survival, custom)
+    /// Template category (lobby, game, survival, creative, proxy, custom)
     #[arg(long)]
     pub category: Option<String>,
 
@@ -1033,6 +1039,44 @@ pub struct TemplateCreateArgs {
     pub allowed_nodes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct TemplateUpdateArgs {
+    /// Template ID
+    pub id: String,
+
+    /// New template display name
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New template description
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Server software (paper, spigot, velocity, bungeecord, forge, fabric, vanilla, custom)
+    #[arg(long)]
+    pub software: Option<String>,
+
+    /// Minecraft or software version
+    #[arg(long, alias = "version")]
+    pub mc_version: Option<String>,
+
+    /// Template category (lobby, game, survival, creative, proxy, custom)
+    #[arg(long)]
+    pub category: Option<String>,
+
+    /// Template type (java, proxy, lobby)
+    #[arg(long = "type")]
+    pub template_type: Option<String>,
+
+    /// Restrict template to specific node IDs (repeatable; replaces existing list)
+    #[arg(long = "allowed-node", value_name = "NODE_ID")]
+    pub allowed_nodes: Vec<String>,
+
+    /// Clear node restrictions so all eligible nodes can run this template
+    #[arg(long, conflicts_with = "allowed_nodes")]
+    pub clear_allowed_nodes: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TemplatesCommands {
     /// List all templates
@@ -1044,6 +1088,9 @@ pub enum TemplatesCommands {
 
     /// Create a new template
     Create(Box<TemplateCreateArgs>),
+
+    /// Update template metadata or allowed node restrictions
+    Update(Box<TemplateUpdateArgs>),
 
     /// Delete a template
     #[command(alias = "rm")]
@@ -1255,6 +1302,18 @@ pub struct GroupUpdateArgs {
     /// Role when registering instances under the parent proxy (lobby, backend, try)
     #[arg(long)]
     pub proxy_role: Option<String>,
+
+    /// Required node selector tag (repeatable; replaces existing tags, keeps preferred and excluded nodes)
+    #[arg(long = "node-tag", value_name = "TAG")]
+    pub node_tags: Vec<String>,
+
+    /// Preferred node ID (repeatable; replaces existing preferred nodes, keeps tags and excluded nodes)
+    #[arg(long = "preferred-node", value_name = "NODE_ID")]
+    pub preferred_nodes: Vec<String>,
+
+    /// Clear node selector tags and preferred node pinning (keeps excluded nodes)
+    #[arg(long, conflicts_with_all = ["node_tags", "preferred_nodes"])]
+    pub clear_node_selector: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1338,6 +1397,12 @@ pub enum GroupsCommands {
         id: String,
     },
 
+    /// Release all servers from a group back to standalone ownership
+    ReleaseServers {
+        /// Group ID
+        id: String,
+    },
+
     /// Delete a server group
     #[command(alias = "rm")]
     Delete {
@@ -1381,7 +1446,10 @@ pub enum FilesCommands {
         path: String,
     },
 
-    /// Write text content to a remote file
+    /// Write text content to a remote file (pass --content, --file, or --stdin)
+    #[command(
+        after_help = "Examples:\n  aecli files write --server <id> config.yml --content 'key: value'\n  aecli files write --server <id> config.yml --file ./config.yml\n  type config.yml | aecli files write --server <id> config.yml --stdin"
+    )]
     Write {
         #[command(flatten)]
         target: FileTargetArgs,
@@ -1412,6 +1480,31 @@ pub enum FilesCommands {
 
         /// Optional remote target directory
         remote_dir: Option<String>,
+
+        /// Override the destination filename (defaults to the local file basename)
+        #[arg(long = "name", value_name = "FILENAME")]
+        remote_name: Option<String>,
+    },
+
+    /// Upload and extract a ZIP archive into a remote server or template
+    UploadZip {
+        #[command(flatten)]
+        target: FileTargetArgs,
+
+        /// Local ZIP archive path
+        zip_path: PathBuf,
+
+        /// Optional remote target directory (servers only; template archives extract into the template root)
+        #[arg(long, value_name = "DIR", conflicts_with = "template")]
+        remote_dir: Option<String>,
+
+        /// Clear existing files in the target directory before extracting
+        #[arg(long)]
+        clear: bool,
+
+        /// Skip confirmation for this command
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Download a remote file to local disk

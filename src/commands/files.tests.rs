@@ -319,6 +319,7 @@ async fn server_file_operations_work_end_to_end() {
         &target,
         local_upload.as_path(),
         Some("plugins".to_string()),
+        None,
     )
     .await
     .unwrap();
@@ -351,6 +352,7 @@ async fn server_file_operations_work_end_to_end() {
         &target,
         local_upload.as_path(),
         Some("plugins".to_string()),
+        None,
     )
     .await
     .unwrap();
@@ -582,7 +584,8 @@ async fn files_reject_traversal_and_invalid_args_before_network() {
             &ctx,
             &srv_target,
             local_file.as_path(),
-            Some("../../escape".to_string())
+            Some("../../escape".to_string()),
+            None,
         )
         .await
         .unwrap_err(),
@@ -635,7 +638,8 @@ async fn files_reject_traversal_and_invalid_args_before_network() {
             &ctx,
             &srv_target,
             temp_dir.path().join("does-not-exist.bin").as_path(),
-            None
+            None,
+            None,
         )
         .await
         .unwrap_err(),
@@ -849,7 +853,7 @@ async fn files_handle_empty_and_large_binary_transfers_file_write_and_atomic_ove
     // 0-byte upload & large binary upload
     let empty_upload = temp_dir.path().join("empty.bin");
     fs::write(&empty_upload, b"").unwrap();
-    upload(&ctx, &tpl_target, empty_upload.as_path(), None)
+    upload(&ctx, &tpl_target, empty_upload.as_path(), None, None)
         .await
         .unwrap();
 
@@ -860,6 +864,7 @@ async fn files_handle_empty_and_large_binary_transfers_file_write_and_atomic_ove
         &tpl_target,
         large_upload.as_path(),
         Some("worlds".to_string()),
+        None,
     )
     .await
     .unwrap();
@@ -1171,9 +1176,160 @@ async fn files_streaming_download_enforces_size_cap_and_streaming_upload_preserv
     // Streamed upload sends full disk file contents cleanly.
     let local_upload = temp_dir.path().join("streamed.bin");
     fs::write(&local_upload, &upload_bytes).unwrap();
-    upload(&ctx, &target, local_upload.as_path(), None)
+    upload(&ctx, &target, local_upload.as_path(), None, None)
         .await
         .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_upload_name_override_and_upload_zip_work() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/files"))
+        .and(wiremock::matchers::body_string_contains(
+            "filename=\"renamed.yml\"",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "uploaded": 1
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/files/extract-zip"))
+        .and(wiremock::matchers::body_string_contains("name=\"zipFile\""))
+        .and(wiremock::matchers::body_string_contains("worlds"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "extracted": 3
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_files_zip");
+    let ctx = test_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: Some("srv_1".to_string()),
+        template: None,
+    };
+
+    let local_yml = temp_dir.path().join("orig.yml");
+    fs::write(&local_yml, "ok: true\n").unwrap();
+    upload(
+        &ctx,
+        &target,
+        local_yml.as_path(),
+        None,
+        Some("renamed.yml".to_string()),
+    )
+    .await
+    .unwrap();
+
+    let err = upload(
+        &ctx,
+        &target,
+        local_yml.as_path(),
+        None,
+        Some("../bad.yml".to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::Config(_)));
+
+    let zip_file = temp_dir.path().join("maps.zip");
+    fs::write(&zip_file, b"PK\x03\x04dummy").unwrap();
+    super::upload_zip(
+        &ctx,
+        &target,
+        zip_file.as_path(),
+        Some("worlds".to_string()),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_upload_zip_clear_requires_confirmation() {
+    init_test_output();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/files/extract-zip"))
+        .and(wiremock::matchers::body_string_contains(
+            "name=\"clearExisting\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(json!({}))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_zip_clear");
+    let ctx = test_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: Some("srv_1".to_string()),
+        template: None,
+    };
+    let zip_file = temp_dir.path().join("maps.zip");
+    fs::write(&zip_file, b"PK\x03\x04dummy").unwrap();
+
+    let err = super::upload_zip(&ctx, &target, &zip_file, None, true, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("--yes or --force"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    super::upload_zip(&ctx, &target, &zip_file, None, true, true)
+        .await
+        .unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn files_upload_zip_rejects_remote_dir_for_templates() {
+    init_test_output();
+    let server = MockServer::start().await;
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_zip_tpl");
+    let ctx = test_context(server.uri(), config_path.clone());
+    let target = FileTargetArgs {
+        server: None,
+        template: Some("tpl_1".to_string()),
+    };
+    let zip_file = temp_dir.path().join("plugins.zip");
+    fs::write(&zip_file, b"PK\x03\x04dummy").unwrap();
+
+    for clear in [false, true] {
+        let err = super::upload_zip(
+            &ctx,
+            &target,
+            &zip_file,
+            Some("plugins".to_string()),
+            clear,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--remote-dir"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     cleanup_config(config_path.as_path());
 }

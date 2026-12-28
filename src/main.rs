@@ -96,6 +96,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             ServersCommands::Command { id, command } => {
                 servers::command(context, &id, &command).await
             }
+            ServersCommands::Release { id } => servers::release(context, &id).await,
             ServersCommands::Broadcast(args) => servers::broadcast(context, &args).await,
             ServersCommands::ProxyChildren(sub) => match sub {
                 ProxyChildrenCommands::List { proxy_id } => {
@@ -127,6 +128,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
             TemplatesCommands::Get { id } => templates::get(context, &id).await,
             TemplatesCommands::Create(args) => templates::create(context, &args).await,
+            TemplatesCommands::Update(args) => templates::update(context, &args).await,
             TemplatesCommands::Delete { id, force } => templates::delete(context, &id, force).await,
             TemplatesCommands::UploadZip {
                 id,
@@ -159,6 +161,7 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
             }
             GroupsCommands::DrainCancel { id } => groups::drain_cancel(context, &id).await,
             GroupsCommands::HealReset { id } => groups::heal_reset(context, &id).await,
+            GroupsCommands::ReleaseServers { id } => groups::release_servers(context, &id).await,
             GroupsCommands::Delete { id, force } => groups::delete(context, &id, force).await,
         },
         Commands::Files(cmd) => match cmd {
@@ -175,7 +178,15 @@ async fn dispatch(command: Commands, context: &CommandContext) -> Result<()> {
                 target,
                 local_path,
                 remote_dir,
-            } => files::upload(context, &target, &local_path, remote_dir).await,
+                remote_name,
+            } => files::upload(context, &target, &local_path, remote_dir, remote_name).await,
+            FilesCommands::UploadZip {
+                target,
+                zip_path,
+                remote_dir,
+                clear,
+                force,
+            } => files::upload_zip(context, &target, &zip_path, remote_dir, clear, force).await,
             FilesCommands::Download {
                 target,
                 remote_path,

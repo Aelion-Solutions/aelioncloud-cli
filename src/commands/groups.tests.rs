@@ -43,6 +43,9 @@ fn empty_update_args(id: &str) -> GroupUpdateArgs {
         max_players: None,
         proxy_server: None,
         proxy_role: None,
+        node_tags: Vec::new(),
+        preferred_nodes: Vec::new(),
+        clear_node_selector: false,
     }
 }
 
@@ -531,6 +534,9 @@ async fn groups_human_rendering_full_update_merge_and_empty_list() {
         max_players: Some(32),
         proxy_server: Some("proxy_2".to_string()),
         proxy_role: Some("TRY".to_string()),
+        node_tags: Vec::new(),
+        preferred_nodes: Vec::new(),
+        clear_node_selector: false,
     };
     update(&human_ctx, &full_update).await.unwrap();
 
@@ -903,4 +909,139 @@ async fn group_drain_rollout_cancel_and_heal_reset_work_end_to_end() {
     super::heal_reset(&hctx, "grp_1").await.unwrap();
 
     cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn group_update_node_selector_and_release_servers_work() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    let grp = serde_json::json!({
+        "id": "grp_1",
+        "name": "Lobby",
+        "type": "lobby",
+        "templateId": "tpl_1",
+        "status": "active",
+        "mode": "dynamic",
+        "servers": [],
+        "createdAt": "2026-05-01T10:00:00Z"
+    });
+
+    for id in ["grp_1", "grp_2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/groups/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(grp.clone())))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("PUT"))
+        .and(path("/api/groups/grp_1"))
+        .and(body_json(json!({
+            "nodeSelector": {
+                "excludeNodes": [],
+                "preferredNodes": ["node_1"],
+                "tags": ["staging"]
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(grp.clone())))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/groups/grp_2"))
+        .and(body_json(json!({
+            "nodeSelector": {
+                "excludeNodes": [],
+                "preferredNodes": [],
+                "tags": []
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(grp)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/groups/grp_1/release-servers"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(json!({
+                "released": 2
+            }))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_grp_sel");
+    let ctx = test_context(server.uri(), config_path.clone());
+
+    let mut pin = empty_update_args("grp_1");
+    pin.node_tags = vec!["staging".to_string()];
+    pin.preferred_nodes = vec!["node_1".to_string()];
+    update(&ctx, &pin).await.unwrap();
+
+    let mut clear = empty_update_args("grp_2");
+    clear.clear_node_selector = true;
+    update(&ctx, &clear).await.unwrap();
+
+    super::release_servers(&ctx, "grp_1").await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
+
+#[tokio::test]
+async fn group_update_keeps_node_selector_fields_that_were_not_passed() {
+    init_test_output();
+    let temp_dir = tempdir().unwrap();
+
+    let mut tags_only = empty_update_args("grp_1");
+    tags_only.node_tags = vec!["eu".to_string()];
+    let mut preferred_only = empty_update_args("grp_1");
+    preferred_only.preferred_nodes = vec!["node_2".to_string()];
+    let mut clear = empty_update_args("grp_1");
+    clear.clear_node_selector = true;
+
+    let cases = [
+        (tags_only, json!(["eu"]), json!(["node_1"])),
+        (preferred_only, json!(["old"]), json!(["node_2"])),
+        (clear, json!([]), json!([])),
+    ];
+    for (index, (args, tags, preferred)) in cases.into_iter().enumerate() {
+        let server = MockServer::start().await;
+        let mut group = group_fixture("grp_1", 1, 4);
+        group["nodeSelector"] = json!({
+            "tags": ["old"],
+            "excludeNodes": ["node_9"],
+            "preferredNodes": ["node_1"]
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/groups/grp_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(group.clone())))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/groups/grp_1"))
+            .and(body_json(json!({
+                "nodeSelector": {
+                    "tags": tags,
+                    "excludeNodes": ["node_9"],
+                    "preferredNodes": preferred
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(group)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config_path = temp_dir.path().join(format!("config-{index}.json"));
+        save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_grp_keep");
+        let ctx = test_context(server.uri(), config_path.clone());
+        update(&ctx, &args).await.unwrap();
+        cleanup_config(config_path.as_path());
+    }
 }

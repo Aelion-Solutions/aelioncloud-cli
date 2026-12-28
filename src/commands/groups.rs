@@ -307,12 +307,15 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
         || args.max_players.is_some()
         || args.proxy_server.is_some()
         || args.proxy_role.is_some();
+    let has_node_selector_change =
+        !args.node_tags.is_empty() || !args.preferred_nodes.is_empty() || args.clear_node_selector;
     let has_top_level_change = args.name.is_some()
         || args.description.is_some()
         || args.group_type.is_some()
         || args.template.is_some()
         || args.status.is_some()
-        || args.player_distribution.is_some();
+        || args.player_distribution.is_some()
+        || has_node_selector_change;
 
     if !has_scaling_change && !has_server_cfg_change && !has_top_level_change {
         return Err(CliError::Config(
@@ -365,6 +368,9 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
                     "maxPlayers": args.max_players,
                     "proxyServerId": args.proxy_server,
                     "proxyRole": validated_proxy_role,
+                    "nodeTags": args.node_tags,
+                    "preferredNodes": args.preferred_nodes,
+                    "clearNodeSelector": args.clear_node_selector,
                 },
             }),
         );
@@ -397,8 +403,7 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
     if let Some(pd) = &args.player_distribution {
         payload.insert("playerDistribution".to_string(), serde_json::json!(pd));
     }
-
-    if has_scaling_change || has_server_cfg_change {
+    if has_scaling_change || has_server_cfg_change || has_node_selector_change {
         let existing_result = client
             .get::<ServerGroup>(&format!("/api/groups/{}", encoded_id))
             .await;
@@ -409,6 +414,25 @@ pub async fn update(context: &CommandContext, args: &GroupUpdateArgs) -> Result<
                 return Err(err);
             }
         };
+
+        if has_node_selector_change {
+            // The API replaces the whole selector, so start from the current one.
+            let mut selector = existing.node_selector.unwrap_or_default();
+            if args.clear_node_selector || !args.node_tags.is_empty() {
+                selector.tags = args.node_tags.clone();
+            }
+            if args.clear_node_selector || !args.preferred_nodes.is_empty() {
+                selector.preferred_nodes = args.preferred_nodes.clone();
+            }
+            payload.insert(
+                "nodeSelector".to_string(),
+                serde_json::json!({
+                    "tags": selector.tags,
+                    "excludeNodes": selector.exclude_nodes,
+                    "preferredNodes": selector.preferred_nodes,
+                }),
+            );
+        }
 
         if has_scaling_change {
             let mut scaling = existing.scaling;
@@ -915,6 +939,51 @@ pub async fn heal_reset(context: &CommandContext, id: &str) -> Result<()> {
         print_success(&format!(
             "Heal circuit breaker reset for server group '{}'",
             group.name
+        ));
+    }
+    Ok(())
+}
+
+pub async fn release_servers(context: &CommandContext, id: &str) -> Result<()> {
+    let encoded_id = ApiClient::encode_path_segment(id)?;
+    if context.dry_run() {
+        print_dry_run(
+            context,
+            &format!("Would release all servers from group {}", id),
+            &serde_json::json!({
+                "dryRun": true,
+                "command": "groups.release-servers",
+                "id": id,
+            }),
+        );
+        return Ok(());
+    }
+
+    let config = context.require_auth()?;
+    let spinner = create_spinner(
+        context.spinner_enabled(),
+        format!("Releasing servers from group {}...", id),
+    );
+    let client = ApiClient::new(config);
+    let result = client
+        .post::<serde_json::Value, _>(
+            &format!("/api/groups/{}/release-servers", encoded_id),
+            &serde_json::json!({}),
+        )
+        .await;
+    spinner.finish_and_clear();
+    let response = result?;
+
+    if context.json_output() {
+        print_json(&response);
+    } else {
+        let released = response
+            .get("released")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        print_success(&format!(
+            "Released {} server(s) from group {}",
+            released, id
         ));
     }
     Ok(())

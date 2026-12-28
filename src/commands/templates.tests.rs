@@ -991,3 +991,98 @@ async fn template_rollout_stale_validates_dry_runs_and_renders_outcomes() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn template_update_sets_and_clears_allowed_nodes() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/templates/tpl_1"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "allowedNodeIds": ["node_1"]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "id": "tpl_1",
+                "name": "Lobby",
+                "type": "lobby",
+                "revision": 3,
+                "fileCount": 2,
+                "totalSize": 10,
+                "createdAt": "2026-05-01T10:00:00Z"
+            }),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/templates/tpl_2"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "allowedNodeIds": []
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_envelope(
+            serde_json::json!({
+                "id": "tpl_2",
+                "name": "Lobby2",
+                "type": "lobby",
+                "revision": 3,
+                "fileCount": 2,
+                "totalSize": 10,
+                "createdAt": "2026-05-01T10:00:00Z"
+            }),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let work = tempdir().unwrap();
+    let config_path = work.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_upd");
+    let ctx = test_context(server.uri(), config_path.clone());
+
+    let pin_args = crate::cli::TemplateUpdateArgs {
+        id: "tpl_1".to_string(),
+        name: None,
+        description: None,
+        software: None,
+        mc_version: None,
+        category: None,
+        template_type: None,
+        allowed_nodes: vec!["node_1".to_string()],
+        clear_allowed_nodes: false,
+    };
+    super::update(&ctx, &pin_args).await.unwrap();
+
+    let clear_args = crate::cli::TemplateUpdateArgs {
+        id: "tpl_2".to_string(),
+        name: None,
+        description: None,
+        software: None,
+        mc_version: None,
+        category: None,
+        template_type: None,
+        allowed_nodes: Vec::new(),
+        clear_allowed_nodes: true,
+    };
+    super::update(&ctx, &clear_args).await.unwrap();
+
+    let empty_args = crate::cli::TemplateUpdateArgs {
+        id: "tpl_1".to_string(),
+        name: None,
+        description: None,
+        software: None,
+        mc_version: None,
+        category: None,
+        template_type: None,
+        allowed_nodes: Vec::new(),
+        clear_allowed_nodes: false,
+    };
+    assert!(matches!(
+        super::update(&ctx, &empty_args).await.unwrap_err(),
+        CliError::Config(_)
+    ));
+
+    cleanup_config(config_path.as_path());
+}

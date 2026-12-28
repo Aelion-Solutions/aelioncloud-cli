@@ -1571,3 +1571,29 @@ async fn server_update_put_and_restart_wiremock() {
 
     cleanup_config(config_path.as_path());
 }
+
+#[tokio::test]
+async fn server_release_posts_to_release_endpoint() {
+    init_test_output();
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/servers/srv_1/release"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(success_envelope(server_fixture("srv_1"))),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+    save_authenticated_config(&config_path, &server.uri(), AuthKind::Jwt, "tok_rel");
+    let dry_ctx = dry_run_test_context(server.uri(), config_path.clone());
+    super::release(&dry_ctx, "srv_1").await.unwrap();
+
+    let ctx = test_context(server.uri(), config_path.clone());
+    super::release(&ctx, "srv_1").await.unwrap();
+
+    cleanup_config(config_path.as_path());
+}
